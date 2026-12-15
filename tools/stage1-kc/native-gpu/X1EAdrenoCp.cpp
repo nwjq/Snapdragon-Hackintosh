@@ -284,12 +284,26 @@ struct IoMdSegProvider {
 
 template <uint32_t MaxPages>
 struct GpuPtArena {
+    static_assert((MaxPages & (MaxPages - 1u)) == 0u && MaxPages <= 32767u, "MaxPages must be power of two <= 32767");
+    static constexpr uint32_t kHashCap = MaxPages * 2u;
+    static constexpr uint32_t kHashMask = kHashCap - 1u;
+
     IOBufferMemoryDescriptor *md = nullptr;
     IOMemoryMap *ncMap = nullptr;
     uint64_t *base = nullptr;
     uint64_t pagePhys[MaxPages];
+    int16_t *hashIdx = nullptr; // heap-allocated in init() to keep kext __DATA compact
     uint32_t used = 0;
     uint64_t l2Blocks = 0;
+
+    static inline uint32_t physHash(uint64_t p)
+    {
+        uint64_t x = p >> 12;
+        x ^= x >> 16;
+        x *= 0x45d9f3bULL;
+        x ^= x >> 16;
+        return static_cast<uint32_t>(x) & kHashMask;
+    }
 
     bool init(bool writebackMap = false)
     {
@@ -303,11 +317,24 @@ struct GpuPtArena {
         if (!ncMap) return false;
         base = reinterpret_cast<uint64_t *>(ncMap->getVirtualAddress());
         memset(base, 0, MaxPages * 4096u);
+        if (!hashIdx)
+            hashIdx = static_cast<int16_t *>(IOMallocData(kHashCap * sizeof(int16_t)));
+        if (hashIdx) {
+            for (uint32_t i = 0; i < kHashCap; i++)
+                hashIdx[i] = -1;
+        }
         for (uint32_t i = 0; i < MaxPages; i++) {
             IOByteCount segLen = 0;
             IOPhysicalAddress pa = md->getPhysicalSegment(i * 4096u, &segLen);
             if (!pa || (pa & 4095ULL)) return false;
-            pagePhys[i] = static_cast<uint64_t>(pa);
+            const uint64_t p = static_cast<uint64_t>(pa);
+            pagePhys[i] = p;
+            if (hashIdx) {
+                uint32_t slot = physHash(p);
+                while (hashIdx[slot] >= 0)
+                    slot = (slot + 1u) & kHashMask;
+                hashIdx[slot] = static_cast<int16_t>(i);
+            }
         }
         used = 1; // page 0 = L1 root for 39-bit VA (T0SZ/T1SZ=25)
         l2Blocks = 0;
@@ -322,6 +349,18 @@ struct GpuPtArena {
 
     int findPageByPhys(uint64_t p) const
     {
+        if (hashIdx) {
+            uint32_t slot = physHash(p);
+            for (uint32_t probe = 0; probe < kHashCap; ++probe) {
+                const int16_t idx = hashIdx[slot];
+                if (idx < 0)
+                    return -1;
+                if (pagePhys[idx] == p)
+                    return (static_cast<uint32_t>(idx) < used) ? static_cast<int>(idx) : -1;
+                slot = (slot + 1u) & kHashMask;
+            }
+            return -1;
+        }
         for (uint32_t k = 0; k < used; k++) {
             if (pagePhys[k] == p) return static_cast<int>(k);
         }
