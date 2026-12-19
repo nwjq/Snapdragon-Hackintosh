@@ -213,10 +213,10 @@ index 4b42199..8d56ed8 100644
  				if (lowBatteryCondition) {
 diff --git i/osfmk/arm64/x1e_s2idle.c w/osfmk/arm64/x1e_s2idle.c
 new file mode 100644
-index 0000000..202438d
+index 0000000..de8a5e9
 --- /dev/null
 +++ w/osfmk/arm64/x1e_s2idle.c
-@@ -0,0 +1,875 @@
+@@ -0,0 +1,901 @@
 +/*
 + * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
 + *
@@ -283,6 +283,11 @@ index 0000000..202438d
 +#define X1E_ICC_EOIR1_EL1     "S3_0_C12_C12_1"
 +#define X1E_ICC_HPPIR1_EL1    "S3_0_C12_C12_2"
 +#define X1E_INTID_VTIMER      27u
++#define X1E_GICD_PHYS         0x17000000ULL
++#define X1E_WIFI_INTID        173u /* PCIe4 iMSI, SPI 141 */
++#define X1E_WIFI_MASK         (1u << (X1E_WIFI_INTID % 32u))
++#define X1E_WIFI_SET          (0x100u / 4u + X1E_WIFI_INTID / 32u)
++#define X1E_WIFI_CLEAR        (0x180u / 4u + X1E_WIFI_INTID / 32u)
 +#define X1E_INTID_SPI_IPI     1008u
 +
 +#define X1E_TLMM_GPIO92_PHYS  0x0F15C000ULL /* Lid switch (active-low: 1=open, 0=closed) */
@@ -305,6 +310,7 @@ index 0000000..202438d
 +static uint32_t x1e_sleep_kbd_wake = 1u;
 +static uint32_t x1e_sleep_wdt_en = 1u;
 +
++static volatile uint32_t *x1e_gicd;
 +static bool x1e_hw_mapped = false;
 +static volatile uint32_t *x1e_gpio92 = NULL;
 +static volatile uint32_t *x1e_gpio67 = NULL;
@@ -485,6 +491,11 @@ index 0000000..202438d
 +		return;
 +	}
 +	x1e_hw_mapped = true;
++
++	uint32_t panel = 0;
++	if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel != 0u) {
++		x1e_gicd = (volatile uint32_t *)ml_io_map(X1E_GICD_PHYS, 0x1000u);
++	}
 +
 +	x1e_gpio92 = (volatile uint32_t *)ml_io_map(X1E_TLMM_GPIO92_PHYS, 0x1000u);
 +	x1e_gpio67 = (volatile uint32_t *)ml_io_map(X1E_TLMM_GPIO67_PHYS, 0x1000u);
@@ -932,7 +943,22 @@ index 0000000..202438d
 +
 +	/* 3. Low-power poll loop on boot CPU */
 +	bool ipi = false;
++	/* The Acer keeps PCIe4 live. Defer its level IRQ until the Wi-Fi
++	 * worker can run, leaving MSI status and the pending bit intact. */
++	bool wifi_irq = x1e_gicd && (x1e_gicd[X1E_WIFI_SET] & X1E_WIFI_MASK);
++	if (wifi_irq) {
++		x1e_gicd[X1E_WIFI_CLEAR] = X1E_WIFI_MASK;
++		__builtin_arm_dsb(DSB_SY);
++		/* GICD_CTLR.RWP tracks completion of disable writes. */
++		for (unsigned i = 0; i < 10000u && (x1e_gicd[0] & (1u << 31)); i++) {
++			__asm__ volatile("yield");
++		}
++	}
 +	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
++	if (wifi_irq) {
++		x1e_gicd[X1E_WIFI_SET] = X1E_WIFI_MASK;
++		__builtin_arm_dsb(DSB_SY);
++	}
 +	const uint64_t cnt1 = x1e_cntvct();
 +
 +	/* 4. Rewind mach_absolute_time() so sleep is not billed as active uptime */
