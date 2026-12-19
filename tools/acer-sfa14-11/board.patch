@@ -1,6 +1,70 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -1301,6 +1301,9 @@
+@@ -465,9 +465,9 @@
+     void publishCursorDiag();
+ public:
+     void cursorKnobChanged();
+-    void runDpu90HzSwitchAsync(bool to90);
+-    bool triggerDpu90HzSwitch(bool to90);
+-    int dpu90HzState() const { return __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE); }
++    void runDpuHighHzSwitchAsync(bool toHigh);
++    bool triggerDpuHighHzSwitch(bool toHigh);
++    int dpuHighHzState() const { return __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE); }
+     void setDpuUbwcMode(int mode);
+     int runDpu10BitSelfTest(int mode);
+     IOReturn triggerTracePublish(int mode);
+@@ -811,12 +811,9 @@
+     uint32_t fDpuVStart = 0;        // first active line (INTF_DISPLAY_V_START_F0 / hsync period)
+     uint32_t fDpuMilliHz = 0;       // panel refresh measured from INTF_FRAME_COUNT, in mHz
+     IOLock *fDpuCtlLock = nullptr;  // leaf lock guarding CTL_0 (0x15000) writes
+-    uint32_t fDpu90HzMode = 0;      // boot-arg x1e-dpu-90hz: 0=off(60Hz), 1=desktop auto-switch, 2=90Hz
+-    uint32_t fDpu90HzMinMilliHz = 89900u;
+-    uint32_t fDpu90HzMaxMilliHz = 90100u;
+-    volatile int fDpu90HzState = 0; // 0=60Hz, 1=switching, 2=90Hz active, -1=reverted/locked
+-    bool fDpu90HzPending = false;
+-    thread_call_t fDpu90HzCall = nullptr;
++    uint32_t fAcer120Hz = 0; // acer-120hz=1 enables manual switching only
++    volatile int fDpuHighHzState = 0; // 0=60Hz, 1=switching, 2=120Hz active, -1=reverted/locked
++    thread_call_t fDpuHighHzCall = nullptr;
+     IOCommandGate *fDpuRefreshGate = nullptr;
+     uint32_t fDpuRateWinStartFrame = 0;
+     uint64_t fDpuRateWinStartNs = 0;
+@@ -1048,27 +1045,27 @@
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_arm64_mm_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+             nullptr, 0, x1eArm64MmRegsSysctl, "A",
+             "X1E M4a: read SCTLR_EL1, TCR_EL1, MAIR_EL1, MIDR_EL1");
+-static int x1eDpu90HzSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++static int x1eDpuHighHzSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)oidp;
+     (void)arg1;
+     (void)arg2;
+     XnuDisplay *display = gX1EDisplay;
+-    int value = display ? display->dpu90HzState() : 0;
++    int value = display ? display->dpuHighHzState() : 0;
+     int error = sysctl_handle_int(oidp, &value, 0, req);
+     if (error || !req->newptr)
+         return error;
+     if (!display)
+         return ENODEV;
+-    if (value != 90 && value != 60)
++    if (value != 120 && value != 60)
+         return EINVAL;
+-    if (!display->triggerDpu90HzSwitch(value == 90))
++    if (!display->triggerDpuHighHzSwitch(value == 120))
+         return EBUSY;
+     return 0;
+ }
+-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_90hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+-            nullptr, 0, x1eDpu90HzSysctl, "I",
+-            "X1E G5-3: read state (0=60Hz,1=switching,2=90Hz,-1=reverted); write 90 or 60 to switch");
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_acer_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++            nullptr, 0, x1eDpuHighHzSysctl, "I",
++            "X1E G5-3: read state (0=60Hz,1=switching,2=120Hz,-1=reverted); write 120 or 60 to switch");
+ static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)arg1;
+@@ -1301,6 +1298,9 @@
  static int gX1EBrightnessPct = 50;
  static bool gX1EBrightnessInited = false;
 
@@ -10,7 +74,7 @@
  static constexpr uint16_t kX1EOledStepTable[16] = {
      20u, 44u, 80u, 128u, 188u, 260u, 348u, 452u,
      576u, 720u, 888u, 1080u, 1296u, 1536u, 1792u, 2047u
-@@ -1365,6 +1368,8 @@
+@@ -1365,6 +1365,8 @@
      auto *display = gX1EDisplay;
      if (!display)
          return ENODEV;
@@ -19,7 +83,59 @@
      if (!gX1EEdpAuxLock)
          gX1EEdpAuxLock = IOLockAlloc();
      if (gX1EEdpAuxLock)
-@@ -4848,8 +4853,13 @@
+@@ -4601,7 +4603,7 @@
+     sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
+     sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
+     sysctl_register_oid(&sysctl__debug_x1e_input_boost);
+-    sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
++    sysctl_register_oid(&sysctl__debug_x1e_acer_refresh);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
+     sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
+     sysctl_register_oid(&sysctl__debug_x1e_surface_fence);
+@@ -4776,14 +4778,14 @@
+         IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
+     }
+     gX1ECursorSysctlsRegistered = true;
+-    IOLog("XnuDisplay: R1 cursor sysctls registered (debug.x1e_cursor_model / _test / _regs / x1e_dpu_90hz)\n");
+-}
+-
+-static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
++    IOLog("XnuDisplay: R1 cursor sysctls registered (debug.x1e_cursor_model / _test / _regs / x1e_acer_refresh)\n");
++}
++
++static void x1eDpuHighHzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
+ {
+     auto *display = static_cast<XnuDisplay *>(p0);
+     if (display)
+-        display->runDpu90HzSwitchAsync(reinterpret_cast<uintptr_t>(p1) != 0);
++        display->runDpuHighHzSwitchAsync(reinterpret_cast<uintptr_t>(p1) != 0);
+ }
+
+ #include "X1EExternalDisplay.h"
+@@ -4797,18 +4799,11 @@
+     if (fRefreshHz < 30 || fRefreshHz > 240)
+         fRefreshHz = 90;
+     fHostMaxHz = fRefreshHz;
+-    // Acer SFA14-11 uses BOE0AF2. Retain GOP timing until BOE transitions have been measured.
+-    fDpu90HzMode = 0;
+-    PE_parse_boot_argn("x1e-dpu-90hz-min-mhz", &fDpu90HzMinMilliHz, sizeof(fDpu90HzMinMilliHz));
+-    PE_parse_boot_argn("x1e-dpu-90hz-max-mhz", &fDpu90HzMaxMilliHz, sizeof(fDpu90HzMaxMilliHz));
+-    if (fDpu90HzMinMilliHz > fDpu90HzMaxMilliHz) {
+-        fDpu90HzMinMilliHz = 89900u;
+-        fDpu90HzMaxMilliHz = 90100u;
+-    }
++    PE_parse_boot_argn("acer-120hz", &fAcer120Hz, sizeof(fAcer120Hz));
++    if (fAcer120Hz != 1u || fRefreshHz != 60u)
++        fAcer120Hz = 0;
+     fDpuCtlLock = IOLockAlloc();
+-    fDpu90HzCall = thread_call_allocate(x1eDpu90HzThreadCall, this);
+-    if (fDpu90HzMode == 1u)
+-        fDpu90HzPending = true;
++    fDpuHighHzCall = thread_call_allocate(x1eDpuHighHzThreadCall, this);
+     fVBLHold = 0;
+     PE_parse_boot_argn("xnudisplay-vbl-hold", &fVBLHold, sizeof(fVBLHold));
+     {
+@@ -4850,8 +4845,13 @@
          IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
          return false;
      }
@@ -35,7 +151,7 @@
      if (memory) {
          // Bare-metal X1E80100 UEFI GOP framebuffer: write-only Write-Combining mapping.
          // Gunyah EL2 maps 0xe4800000 non-cacheable, so never read from fScanout; diff against
-@@ -4862,6 +4872,15 @@
+@@ -4864,6 +4864,15 @@
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -51,7 +167,7 @@
      uint32_t scale = 2;
      PE_parse_boot_argn("x1e-scale", &scale, sizeof(scale));
      if (scale != 2 || fVideo.v_width < 1600 || (fVideo.v_width & 1) || (fVideo.v_height & 1))
-@@ -4975,6 +4994,9 @@
+@@ -4977,6 +4986,9 @@
      // On bare-metal GOP scanout, omit CursorPlane so WindowServer composites the cursor into the main surface.
      if (useGpu)
          setProperty("CursorPlane", 1ULL, 32);
@@ -61,7 +177,44 @@
      if (!IOMobileFramebufferLegacy::start(provider)) {
          IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
          stopCopies();
-@@ -6508,6 +6530,47 @@
+@@ -5070,7 +5082,7 @@
+             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
+             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
+             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
+-            sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
++            sysctl_unregister_oid(&sysctl__debug_x1e_acer_refresh);
+             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
+             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
+             if (gX1ELidSysctlRegistered) {
+@@ -5090,10 +5102,10 @@
+         }
+         gX1EDisplay = nullptr;
+     }
+-    if (fDpu90HzCall) {
+-        thread_call_cancel_wait(fDpu90HzCall);
+-        thread_call_free(fDpu90HzCall);
+-        fDpu90HzCall = nullptr;
++    if (fDpuHighHzCall) {
++        thread_call_cancel_wait(fDpuHighHzCall);
++        thread_call_free(fDpuHighHzCall);
++        fDpuHighHzCall = nullptr;
+     }
+     if (fDpuCtlLock && !fPanel) {
+         IOLockFree(fDpuCtlLock);
+@@ -5673,12 +5685,6 @@
+             if (x1e_display_pacing::shouldPublishDiagTick(tickNum, display->fRefreshHz, 5u))
+                 display->publishDpuDiagProperties_gated();
+             display->updateG5RateAndUnderrun_gated();
+-            if (display->fDpu90HzPending && display->fDisplayOn && display->fFrames >= 60 && tickNum >= 900) {
+-                display->fDpu90HzPending = false;
+-                IOLog("[x1e-g5-3] desktop stable (frames=%llu ticks=%llu), triggering 90 Hz switch\n",
+-                      display->fFrames, tickNum);
+-                display->triggerDpu90HzSwitch(true);
+-            }
+         }
+     }
+     display->scheduleNextVBL();
+@@ -6510,6 +6516,47 @@
      fDrawnCursorValid = true;
  }
 
@@ -109,7 +262,7 @@
  void XnuDisplay::blitSwCursorLocked()
  {
      if (fDpuFlipMode >= 2u && fDpuSmmuReady && fDpuCursorReady) {
-@@ -6516,6 +6579,10 @@
+@@ -6518,6 +6565,10 @@
      }
      restoreSwCursorLocked();
      drawSwCursorLocked();
@@ -120,7 +273,7 @@
  }
 
  IOReturn XnuDisplay::moveCursor(bool image)
-@@ -6785,6 +6852,7 @@
+@@ -6787,6 +6838,7 @@
      // under a quarter of 2944x1840, so its frames were ignored and the screen froze on the previous mode. Cursor surfaces are
      // at most 256x256 (65,536 px), far below 2944*1840/16 = 338,560 px.
      if (surface && area * 16 >= static_cast<uint64_t>(fRenderWidth) * fRenderHeight) {
@@ -128,7 +281,7 @@
          if (!fFrames++ && !fPanel)
              PE_initialize_console(nullptr, kPEDisableScreen);
          uint64_t now = mach_absolute_time(), gap = 0;
-@@ -7024,6 +7092,7 @@
+@@ -7026,6 +7078,7 @@
                      return ok;
                  });
              const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
@@ -136,7 +289,7 @@
              if (!waitedOk || (seq && active != seq) || (refresh && active)) {
                  fGpuFrameSkips++;
                  if (!refresh && (!seq || active == seq) && fTraceOn)
-@@ -7057,6 +7126,14 @@
+@@ -7059,6 +7112,14 @@
                                       static_cast<uint32_t>(ioSurfaceHeight(surface)));
              }
          }
@@ -151,7 +304,7 @@
          releasePreUbwc();
          const bool current = !seq || __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
          if (seq && current) {
-@@ -7084,28 +7161,56 @@
+@@ -7086,28 +7147,56 @@
  bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, bool refresh, bool ready)
  {
      if (!surface || !fShadow || !fScanout || !fRowDirtyX0 || !fRowDirtyX1 || !fPendingDirtyX0 || !fPendingDirtyX1)
@@ -214,7 +367,7 @@
 
      if (!ready && (gpuFence || fAdrenoSvc)) {
          x1e_gpu::X1ESurfaceFenceReply reply{};
-@@ -7116,7 +7221,7 @@
+@@ -7118,7 +7207,7 @@
                  absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsed);
                  return elapsed;
              }, [&](uint64_t target, uint64_t remaining) { return adrenoWaitFence(target, remaining); }))
@@ -223,7 +376,7 @@
      }
      __asm__ volatile("dsb ish" ::: "memory");
 
-@@ -7132,19 +7237,19 @@
+@@ -7134,19 +7223,19 @@
      };
      // A refresh of a surface a newer swap has replaced (fShown moves before that swap's capture) would put an old frame back.
      if (refresh && surface != fShown)
@@ -247,7 +400,7 @@
          if (fXMapSourceWidth != width) {
              for (uint32_t x = 0; x < fRenderWidth; x++)
                  fXMap[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * width) / fRenderWidth);
-@@ -7192,6 +7297,23 @@
+@@ -7194,6 +7283,23 @@
      if (fRenderHeight > 0 && fRenderWidth > 0) {
          uint32_t cpx = *reinterpret_cast<const uint32_t *>(fShadow + static_cast<size_t>(fRenderHeight / 2) * fRenderWidth * 4u + (fRenderWidth / 2) * 4u);
          fLastCenter = cpx;
@@ -271,7 +424,153 @@
          fLastLit = (cpx & 0xffffffu) != 0 ? 1 : 0;
      }
      fLastCopiedSeed = ioSurfaceUnlockSeed(surface);
-@@ -9681,6 +9803,7 @@
+@@ -7628,10 +7734,6 @@
+     probeDisplaySmmuReadOnly();
+     initDpuSmmuStage1();
+     initDpuVsyncIrq();
+-    if (fDpu90HzMode >= 2u) {
+-        IOLog("[x1e-g5-5] boot-time default 90 Hz switch (x1e-dpu-90hz=%u)\n", fDpu90HzMode);
+-        runDpu90HzSwitchAsync(true);
+-    }
+ }
+
+ // G5-1: Read-only dump of DPU INTF_5 and eDP controller (0x0AEA0000) timing/MSA registers (zero MMIO writes).
+@@ -7713,18 +7815,18 @@
+     setProperty("X1EG51TimingDump", prop);
+ }
+
+-bool XnuDisplay::triggerDpu90HzSwitch(bool to90)
+-{
+-    if (!fDpu90HzMode || !fDpuVsyncActive || !fDpuMdp || !fDpu90HzCall)
++bool XnuDisplay::triggerDpuHighHzSwitch(bool toHigh)
++{
++    if (!fAcer120Hz || !fDpuVsyncActive || !fDpuMdp || !fDpuHighHzCall)
+         return false;
+-    int expected = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
++    int expected = __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE);
+     if (expected == 1)
+         return false;
+-    if (to90 && expected == -1)
++    if (toHigh && expected == -1)
+         return false; // locked at 60 Hz after auto-revert this boot
+-    if (!__atomic_compare_exchange_n(&fDpu90HzState, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++    if (!__atomic_compare_exchange_n(&fDpuHighHzState, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+         return false;
+-    thread_call_enter1(fDpu90HzCall, reinterpret_cast<thread_call_param_t>(to90 ? 1 : 0));
++    thread_call_enter1(fDpuHighHzCall, reinterpret_cast<thread_call_param_t>(toHigh ? 1 : 0));
+     return true;
+ }
+
+@@ -7735,13 +7837,8 @@
+         return kIOReturnBadArgument;
+     const uint32_t targetHz = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg0));
+     const uint32_t measuredMilliHz = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg1));
+-    if (targetHz == 90u) {
+-        d->fDpuVTotal = 1920u;
+-        d->fDpuVStart = 80u;
+-    } else {
+-        d->fDpuVTotal = 2880u;
+-        d->fDpuVStart = 1040u;
+-    }
++    d->fDpuVTotal = targetHz == 120u ? 1650u : 3300u;
++    d->fDpuVStart = d->fDpuVTotal - 1600u;
+     if (measuredMilliHz)
+         d->fDpuMilliHz = measuredMilliHz;
+     d->fRefreshHz = targetHz;
+@@ -7771,28 +7868,28 @@
+     return kIOReturnSuccess;
+ }
+
+-void XnuDisplay::runDpu90HzSwitchAsync(bool to90)
+-{
+-    if (!fDpu90HzMode || !fDpuMdp || !fDpuVsyncActive) {
+-        __atomic_store_n(&fDpu90HzState, 0, __ATOMIC_RELEASE);
++void XnuDisplay::runDpuHighHzSwitchAsync(bool toHigh)
++{
++    if (!fAcer120Hz || !fDpuMdp || !fDpuVsyncActive) {
++        __atomic_store_n(&fDpuHighHzState, 0, __ATOMIC_RELEASE);
+         return;
+     }
+-    int cur = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
+-    if (cur == -1 && to90) {
++    int cur = __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE);
++    if (cur == -1 && toHigh) {
+         return;
+     }
+-    __atomic_store_n(&fDpu90HzState, 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&fDpuHighHzState, 1, __ATOMIC_RELEASE);
+
+     IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
+     if (!edpMem) {
+-        __atomic_store_n(&fDpu90HzState, 0, __ATOMIC_RELEASE);
++        __atomic_store_n(&fDpuHighHzState, 0, __ATOMIC_RELEASE);
+         setProperty("X1EG5Status", "edp-range-failed");
+         return;
+     }
+     IOMemoryMap *edpMap = edpMem->map(kIOMapAnywhere | kIOMapInhibitCache);
+     edpMem->release();
+     if (!edpMap) {
+-        __atomic_store_n(&fDpu90HzState, 0, __ATOMIC_RELEASE);
++        __atomic_store_n(&fDpuHighHzState, 0, __ATOMIC_RELEASE);
+         setProperty("X1EG5Status", "edp-map-failed");
+         return;
+     }
+@@ -7843,21 +7940,21 @@
+     };
+
+     const x1e_dpu::X1EDpuSwitchResult r = x1e_dpu::x1eSwitchDpuEdpTiming(
+-        ops, fDpuIntfOff, to90, fDpu90HzMinMilliHz, fDpu90HzMaxMilliHz);
++        ops, fDpuIntfOff, toHigh, 119500u, 120500u);
+     OSSafeReleaseNULL(edpMap);
+
+     char status[256];
+     snprintf(status, sizeof(status),
+              "to=%u ok=%u reverted=%u revOk=%u reason=%s mHz=%u revMHz=%u latchUs=%u ur=%#x irqDelta=%llu pf=%#x",
+-             to90 ? 90u : 60u, r.ok ? 1u : 0u, r.reverted ? 1u : 0u, r.revertOk ? 1u : 0u,
++             toHigh ? 120u : 60u, r.ok ? 1u : 0u, r.reverted ? 1u : 0u, r.revertOk ? 1u : 0u,
+              r.reason ? r.reason : "?", r.measuredMilliHz, r.revertMilliHz, r.latchUs,
+              r.underrunMask, static_cast<unsigned long long>(r.irqDelta), r.progFetch);
+     setProperty("X1EG5Status", status);
+     IOLog("[x1e-g5-3] %s\n", status);
+
+     if (r.ok) {
+-        const uint32_t newHz = to90 ? 90u : 60u;
+-        __atomic_store_n(&fDpu90HzState, to90 ? 2 : 0, __ATOMIC_RELEASE);
++        const uint32_t newHz = toHigh ? 120u : 60u;
++        __atomic_store_n(&fDpuHighHzState, toHigh ? 2 : 0, __ATOMIC_RELEASE);
+         if (fDpuRefreshGate) {
+             fDpuRefreshGate->runAction(applyActiveRefreshGated,
+                                        reinterpret_cast<void *>(static_cast<uintptr_t>(newHz)),
+@@ -7865,7 +7962,7 @@
+                                        nullptr, nullptr);
+         }
+     } else if (r.reverted) {
+-        __atomic_store_n(&fDpu90HzState, -1, __ATOMIC_RELEASE);
++        __atomic_store_n(&fDpuHighHzState, -1, __ATOMIC_RELEASE);
+         if (r.revertMilliHz) {
+             if (fDpuRefreshGate) {
+                 fDpuRefreshGate->runAction(applyActiveRefreshGated,
+@@ -7875,8 +7972,8 @@
+             }
+         }
+     } else {
+-        __atomic_store_n(&fDpu90HzState, to90 ? 0 : 2, __ATOMIC_RELEASE);
+-        if (to90 && fRefreshHz != 60u && fDpuRefreshGate) {
++        __atomic_store_n(&fDpuHighHzState, toHigh ? 0 : 2, __ATOMIC_RELEASE);
++        if (toHigh && fRefreshHz != 60u && fDpuRefreshGate) {
+             fDpuRefreshGate->runAction(applyActiveRefreshGated,
+                                        reinterpret_cast<void *>(static_cast<uintptr_t>(60u)),
+                                        nullptr, nullptr, nullptr);
+@@ -7889,7 +7986,7 @@
+     if (!fDpuMdp || !fDpuVsyncActive)
+         return;
+
+-    const int state = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
++    const int state = __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE);
+     if (state != 1) {
+         const uint32_t stat = fDpuMdp[x1e_dpu::kMdpIntrStatOff / 4u];
+         if (stat & x1e_dpu::kIntf5UnderrunBit) {
+@@ -9683,6 +9780,7 @@
          }
      }
      if (any) {
@@ -279,7 +578,7 @@
          waitDpuSafeBeam(dirtyY0, dirtyY1);
          for (uint32_t y = dirtyY0; y <= dirtyY1; y++) {
              uint32_t x0 = fFlushDirtyX0[y], x1 = fFlushDirtyX1[y];
-@@ -9691,6 +9814,11 @@
+@@ -9693,6 +9791,11 @@
      }
      if (fScanoutLock)
          IOLockUnlock(fScanoutLock);
@@ -291,7 +590,27 @@
      if (publish && fTraceOn)
          tracePresent();   // also when nothing changed: the frame is on the panel as of now
      if (any) {
-@@ -10293,10 +10421,10 @@
+@@ -10234,14 +10337,14 @@
+         for (uint32_t index = 0; index < fTimingCount; ++index)
+             fTimingHz[index] = fExternalTimings.count ? fExternalTimings.hz(index) : fRefreshHz;
+     } else {
+-        fTimingCount = x1e_dpu::x1eBuildPanelTimings(fRefreshHz, fDpu90HzMode, fGpu.ready(), maxHz, fTimingHz, kMaxTimings);
++        fTimingCount = x1e_dpu::x1eBuildPanelTimings(fRefreshHz, fAcer120Hz, fGpu.ready(), maxHz, fTimingHz, kMaxTimings);
+     }
+     if (fTimingCount > 1u) {
+-        IOLog("[x1e-g5-2] TimingElements (%u modes, 90hz_mode=%u): %u/%u Hz\n",
+-              fTimingCount, fDpu90HzMode, fTimingHz[0], fTimingHz[1]);
++        IOLog("[x1e-g5-2] TimingElements (%u modes, acer120=%u): %u/%u Hz\n",
++              fTimingCount, fAcer120Hz, fTimingHz[0], fTimingHz[1]);
+     } else {
+-        IOLog("[x1e-g5-2] TimingElements (1 mode, 90hz_mode=%u): %u Hz\n",
+-              fDpu90HzMode, fTimingCount > 0u ? fTimingHz[0] : 0u);
++        IOLog("[x1e-g5-2] TimingElements (1 mode, acer120=%u): %u Hz\n",
++              fAcer120Hz, fTimingCount > 0u ? fTimingHz[0] : 0u);
+     }
+     bool done = false;
+     OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
+@@ -10295,10 +10398,10 @@
          }
          if (!timingsOk)
              break;
@@ -305,7 +624,32 @@
                appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
                appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
              break;
-@@ -10487,7 +10615,7 @@
+@@ -10442,16 +10545,16 @@
+             const IOReturn result = switchExternalRate(hz);
+             if (result != kIOReturnSuccess) return result;
+         }
+-    } else if (fDpuVsyncActive && fDpuMdp && fDpu90HzMode >= 1u && (hz == 60u || hz == 90u)) {
+-        const int curState = dpu90HzState();
+-        if (hz == 90u && curState == -1) {
+-            IOLog("[x1e-g5-6] set_digital_out_mode(90 Hz) ignored: locked at 60 Hz after auto-revert\n");
+-            return kIOReturnSuccess;
+-        }
+-        const bool needSwitch = (hz == 90u && curState != 2) || (hz == 60u && curState == 2);
++    } else if (fDpuVsyncActive && fDpuMdp && fAcer120Hz >= 1u && (hz == 60u || hz == 120u)) {
++        const int curState = dpuHighHzState();
++        if (hz == 120u && curState == -1) {
++            IOLog("[x1e-g5-6] set_digital_out_mode(120 Hz) ignored: locked at 60 Hz after auto-revert\n");
++            return kIOReturnNotReady;
++        }
++        const bool needSwitch = (hz == 120u && curState != 2) || (hz == 60u && curState == 2);
+         if (needSwitch) {
+             IOLog("[x1e-g5-6] set_digital_out_mode(%u Hz, timing %u) triggering hardware switch\n", hz, timingID);
+-            triggerDpu90HzSwitch(hz == 90u);
++            if (!triggerDpuHighHzSwitch(hz == 120u)) return kIOReturnBusy;
+         } else if (hz != fRefreshHz) {
+             fRefreshHz = hz;
+             fVBLDue = 0;
+@@ -10489,7 +10592,7 @@
  IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
  {
      const uint32_t dispW = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));
@@ -314,6 +658,154 @@
      return kIOReturnSuccess;
  }
 
+--- a/X1EDpuTiming.h
++++ b/X1EDpuTiming.h
+@@ -1,8 +1,8 @@
+ /*
+  * SPDX-License-Identifier: BSD-2-Clause-Patent
+  *
+- * Clean-room DPU 9.2 INTF_5 & eDP 0x0AEA0000 60 <-> 90 Hz timing switcher
+- * for Lenovo Yoga Slim 7x (Snapdragon X Elite X1E80100, Samsung ATNA45DC02-0).
++ * Clean-room DPU 9.2 INTF_5 & eDP 0x0AEA0000 60 <-> 120 Hz timing switcher
++ * for Acer SFA14-11 (BOE0AF2).
+  *
+  * Register offsets and bitmasks follow the public Linux drm/msm DPU / DP
+  * documentation as a hardware specification only, cross-checked against live
+@@ -52,11 +52,11 @@
+ static constexpr uint32_t kEdpLinkStartHvOff  = 0x020u;
+ static constexpr uint32_t kEdpLinkActiveHvOff = 0x028u;
+
+-// G5-1 verified panel invariants on Samsung ATNA45DC02-0 (2944x1840)
+-static constexpr uint32_t kExpectedHsyncCtl   = 0x05e80010u; // htotal/2=1512, hpw/2=16
+-static constexpr uint32_t kExpectedVpw        = 0x00002f40u; // 1512 * 8
++// BOE0AF2. Register values measured at 60 Hz on the Acer.
++static constexpr uint32_t kExpectedHsyncCtl   = 0x05500010u;
++static constexpr uint32_t kExpectedVpw        = 1360u * 5u;
+ static constexpr uint32_t kExpectedEdpHwVer   = 0x10040001u;
+-static constexpr uint32_t kExpectedDpActiveHv = 0x07300b80u; // 1840 << 16 | 2944
++static constexpr uint32_t kExpectedDpActiveHv = (1600u << 16) | 2560u;
+
+ struct X1EDpuTiming5 {
+     uint32_t intfVsyncPer;
+@@ -76,25 +76,19 @@
+     bool operator!=(const X1EDpuTiming5 &o) const { return !(*this == o); }
+ };
+
+-static constexpr X1EDpuTiming5 kTiming60 = {
+-    0x00427200u, // INTF_5 +0x0C: 1512 * 2880
+-    0x0017fea8u, // INTF_5 +0x1C: 1512 * 1040 + 40
+-    0x004271ffu, // INTF_5 +0x24: VSYNC_PERIOD_F0 - 1
+-    0x0b400bd0u, // dp_link +0x1C: 2880 << 16 | 3024
+-    0x04080048u  // dp_link +0x20: 1032 << 16 | 72
+-};
+-
+-static constexpr X1EDpuTiming5 kTiming90 = {
+-    0x002c4c00u, // INTF_5 +0x0C: 1512 * 1920
+-    0x0001d8a8u, // INTF_5 +0x1C: 1512 * 80 + 40
+-    0x002c4bffu, // INTF_5 +0x24: VSYNC_PERIOD_F0 - 1
+-    0x07800bd0u, // dp_link +0x1C: 1920 << 16 | 3024
+-    0x00480048u  // dp_link +0x20: 72 << 16 | 72
+-};
+-
+-// G5-2: Build TimingElements refresh list without fake 120 / 110 Hz modes.
++// 538.56 MHz eDP at 2720 pixels per line. DPU counts two pixels per tick.
++// The EDID 120 Hz mode halves GOP vertical blanking plus active to 1650 lines.
++// Link start stays at 47 lines (5 sync + 42 back porch) and 112 pixels.
++static constexpr X1EDpuTiming5 boeTiming(uint32_t lines)
++{
++    return { 1360u * lines, 1360u * (lines - 1600u) + 80u,
++             1360u * lines - 1u, (lines << 16) | 2720u, (47u << 16) | 112u };
++}
++static constexpr X1EDpuTiming5 kTiming60 = boeTiming(3300u);
++static constexpr X1EDpuTiming5 kTiming120 = boeTiming(1650u);
++
+ static inline uint32_t x1eBuildPanelTimings(uint32_t bootHz,
+-                                            uint32_t dpu90HzMode,
++                                            bool enable120,
+                                             bool isVirtioGpu,
+                                             uint32_t hostMaxHz,
+                                             uint32_t *outHz,
+@@ -115,22 +109,10 @@
+             outHz[count++] = hz;
+     };
+
+-    if (!isVirtioGpu && dpu90HzMode == 0u) {
+-        // SFA14-11: publish a single nominal cadence. Do not advertise timing changes.
++    if (!isVirtioGpu) {
+         pushUnique(bootHz);
+-        return count;
+-    }
+-    if (!isVirtioGpu) {
+-        // Bare-metal Samsung ATNA45DC02-0 EDID only supports 60 and 90 Hz.
+-        if (dpu90HzMode >= 2u || bootHz >= 90u) {
+-            pushUnique(90u);
+-            pushUnique(60u);
+-        } else if (dpu90HzMode == 1u) {
+-            pushUnique(60u);
+-            pushUnique(90u);
+-        } else {
+-            pushUnique(60u);
+-        }
++        if (enable120 && bootHz == 60u)
++            pushUnique(120u);
+         return count;
+     }
+
+@@ -285,14 +267,14 @@
+         return false;
+     }
+
+-    // 2. Catch frame boundary (INTF_FRAME_COUNT increment and line < 60, up to 35 ms)
++    // 2. Catch frame boundary (INTF_FRAME_COUNT increment and line < 24, up to 35 ms)
+     bool atBoundary = false;
+     const uint32_t fStart = ops.rdMdp(ops.ctx, intfOff + kIntfFrameCnt);
+     const uint64_t edgeBegin = ops.nowNs(ops.ctx);
+     while (ops.nowNs(ops.ctx) - edgeBegin < 35000000ULL) {
+         const uint32_t fCur = ops.rdMdp(ops.ctx, intfOff + kIntfFrameCnt);
+         const uint32_t lineCur = ops.rdMdp(ops.ctx, intfOff + kIntfLineCnt);
+-        if (fCur != fStart && lineCur < 60u) {
++        if (fCur != fStart && lineCur < 24u) {
+             atBoundary = true;
+             break;
+         }
+@@ -345,7 +327,7 @@
+
+ static inline X1EDpuSwitchResult x1eSwitchDpuEdpTiming(const X1EDpuTimingOps &ops,
+                                                        uint32_t intfOff,
+-                                                       bool target90,
++                                                       bool target120,
+                                                        uint32_t minMilliHz,
+                                                        uint32_t maxMilliHz)
+ {
+@@ -391,8 +373,8 @@
+         return res;
+     }
+
+-    const X1EDpuTiming5 &target = target90 ? kTiming90 : kTiming60;
+-    const X1EDpuTiming5 &expectedCurrent = target90 ? kTiming60 : kTiming90;
++    const X1EDpuTiming5 &target = target120 ? kTiming120 : kTiming60;
++    const X1EDpuTiming5 &expectedCurrent = target120 ? kTiming60 : kTiming120;
+     if (res.before == target) {
+         res.ok = true;
+         res.reason = "already-at-target";
+@@ -414,7 +396,7 @@
+         return res;
+     }
+
+-    if (!target90) {
++    if (!target120) {
+         // Switching back to 60 Hz: verify latch, readback, and 300 ms cadence
+         uint32_t m60 = 0u;
+         ops.sleepMs(ops.ctx, 35u);
+@@ -437,7 +419,7 @@
+         return res;
+     }
+
+-    // 90 Hz verification: skip 2 transition frames, then measure 1 s edge-aligned rate
++    // 120 Hz verification: skip 2 transition frames, then measure 1 s edge-aligned rate
+     const char *failReason = nullptr;
+     if (!latched)
+         failReason = "latch-timeout";
 --- a/AcerUsb.cpp
 +++ b/AcerUsb.cpp
 @@ -54,8 +54,16 @@

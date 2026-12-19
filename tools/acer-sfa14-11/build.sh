@@ -23,6 +23,7 @@ done
 out=build/acer-sfa14-11
 mkdir -p "$out"
 cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h "$out/"
+cp tools/stage1-kc/native-display/X1EDpuTiming.h "$out/"
 cp tools/stage1-kc/native-display/X1EGopDisplay.cpp "$out/AcerDisplay.cpp"
 cp tools/stage1-kc/native-usb/X1EUsbXhci.cpp "$out/AcerUsb.cpp"
 cp tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp "$out/NVMeAcer.cpp"
@@ -33,6 +34,8 @@ clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"
 "$out/test-pwm"
 clang++ -std=c++17 tools/acer-sfa14-11/test-panel.cpp -o "$out/test-panel"
 "$out/test-panel"
+clang++ -std=c++17 -I"$out" tools/acer-sfa14-11/test-timing.cpp -o "$out/test-timing"
+"$out/test-timing"
 
 if [[ ! -s build/ath12k/obj/objects.json ]]; then
   (cd build/ath12k/src && python3 tools/fetch-sources.py --check && bash tools/prepare.sh)
