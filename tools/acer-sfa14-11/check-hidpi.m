@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Run on the Acer desktop. Read-only, including after a display or system wake.
 #import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
+#import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
 
 static NSDictionary *panel(void)
@@ -66,14 +66,19 @@ int main(void)
                               CGDisplayModeGetPixelWidth(m), CGDisplayModeGetPixelHeight(m)];
         double hz = CGDisplayModeGetRefreshRate(m);
         CGDisplayModeRelease(m);
+        [NSApplication sharedApplication];
+        NSInteger appHz = 0;
+        for (NSScreen *screen in NSScreen.screens)
+            if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == d)
+                appHz = screen.maximumFramesPerSecond;
         NSString *viewport = info[@"AcerViewport"];
         double measured = [info[@"X1EDpuPanelMilliHz"] doubleValue] / 1000;
         NSNumber *miss = info[@"X1EDpuUnderrunCount"];
-        printf("HiDPI %s, DPU %s, %.3f Hz, underruns %s\n",
-               active.UTF8String ?: "off", viewport.UTF8String, measured,
+        printf("HiDPI %s, AppKit %ld fps, DPU %s, %.3f Hz, underruns %s\n",
+               active.UTF8String ?: "off", (long)appHz, viewport.UTF8String, measured,
                miss.stringValue.UTF8String ?: "unknown");
         return !(missing.count == 0 && active && [required containsObject:active] &&
                  [viewport isEqual:expected] && measured > 0 &&
-                 fabs(measured - hz) < 0.5 && miss && miss.unsignedLongLongValue == 0);
+                 fabs(measured - hz) < 0.5 && appHz == lround(hz) && miss && miss.unsignedLongLongValue == 0);
     }
 }
