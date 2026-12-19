@@ -555,7 +555,15 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
         int32_t finalRc = commitRc;
         BOOL allRetired = allSubmittedFencesRetired;
 """)
-    mtlb_marker = """    if (st != NM_AIR_OK || !funcs || count == 0) {
+    # Core Image stitches kernels whose names exceed the C descriptor's
+    # 255-byte limit. Use the same parser directly to keep the complete key.
+    marker = "#define NM_V2_HAS_AIR_COMPILER 1"
+    text = replace_once(text, marker, marker + '\n#include "air_to_nir/mtlb_parser.hpp"')
+    mtlb_marker = """    NmAirFunctionDesc *funcs = nullptr;
+    uint32_t count = 0;
+    const NmAirStatus st = nm_air_metallib_list_functions(
+        (const uint8_t *)compactData.bytes, compactData.length, 0, &funcs, &count);
+    if (st != NM_AIR_OK || !funcs || count == 0) {
         if (funcs) nm_air_metallib_free_functions(funcs);
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -589,35 +597,36 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
         return nil;
     }
     return lib;"""
-    text = replace_once(text, mtlb_marker, """    if (st != NM_AIR_OK || (count > 0 && !funcs)) {
-        if (funcs) nm_air_metallib_free_functions(funcs);
+    text = replace_once(text, mtlb_marker, """    nm::air::MtlbArchive archive;
+    std::string parseError;
+    if (!nm::air::parse_mtlb((const uint8_t *)compactData.bytes, compactData.length,
+                             false, archive, parseError)) {
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                   [NSString stringWithFormat:@"nm_air_metallib_list_functions failed (status=%d)", (int)st]);
+                [NSString stringWithFormat:@"parse_mtlb failed: %s", parseError.c_str()]);
         }
         return nil;
     }
     NMV2Library *lib = [[NMV2Library alloc] init];
     lib->_device = (id<MTLDevice>)self;
     lib->_metallibData = compactData;
-    lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
-    for (uint32_t i = 0; i < count; ++i) {
-        NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
+    lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:archive.functions.size()];
+    for (const auto &entry : archive.functions) {
+        NSString *fnName = [NSString stringWithUTF8String:entry.name.c_str()];
         if (!fnName || fnName.length == 0) continue;
         NMV2Function *fn = [[NMV2Function alloc] init];
         fn->_device = (id<MTLDevice>)self;
         fn->_name = fnName;
         fn->_metallibData = lib->_metallibData;
-        switch (funcs[i].stage) {
+        switch (entry.type) {
             case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
             case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
             case NM_AIR_STAGE_COMPUTE:  fn->_functionType = MTLFunctionTypeKernel; break;
             default:                    fn->_functionType = MTLFunctionTypeVisible; break;
         }
-        memcpy(fn->_bitCodeHash, funcs[i].sha256, 32);
+        memcpy(fn->_bitCodeHash, entry.sha256, 32);
         lib->_functions[fnName] = fn;
     }
-    if (funcs) nm_air_metallib_free_functions(funcs);
     return lib;""")
     dev_marker = "@implementation NativeAdrenoMetalDevice\n\n- (instancetype)initWithAcceleratorPort:(io_service_t)port {"
     text = replace_once(text, dev_marker, """#include "X1ENpuOffload.hpp"
