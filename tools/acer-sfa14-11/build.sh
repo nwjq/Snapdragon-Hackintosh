@@ -16,6 +16,10 @@ export KERNEL_SDKROOT="${KERNEL_SDKROOT:-$DVM_DIR/out/x12377/fakeroot}"
 for path in build/xnu-x1e/{kernel-x1e-kc.macho,segaddrs.json} build/efi/kc-x1e.macho.trustcache; do
   [[ -s "$path" ]] || { echo "Missing prerequisite $path" >&2; exit 1; }
 done
+efi="${ACER_DARWINBOOT:-build/efi/DarwinBoot.efi}"
+for binary in "$efi" build/xnu-x1e/kernel-x1e-kc.macho; do
+  grep -aqF x1e-efi-secs "$binary" || { echo "Rebuild $binary with the RTC patches" >&2; exit 1; }
+done
 out=build/acer-sfa14-11
 mkdir -p "$out"
 cp tools/stage1-kc/native-display/X1EGopDisplay.cpp "$out/AcerDisplay.cpp"
@@ -50,8 +54,9 @@ nodes = v['parse_adt_node'](Path(kc + '.adt').read_bytes())[0]['children']
 assert nodes['chosen']['children']['memory-map']['props']['GpuAddon'] == bytes(16)
 assert nodes['product']['props']['artwork-display-gamut'].rstrip(b'\0') == b'sRGB'
 PY
-mkdir -p "$out/Payloads"
+mkdir -p "$out/Payloads" "$out/Drivers"
+cp "$efi" "$out/Drivers/DarwinBoot-rtc.efi"
 for ext in '' .adt .trustcache .gpuaddon; do
-  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-hid.macho$ext"
+  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-time.macho$ext"
 done
-echo "Verified $out/Payloads/acer-hid.macho and sidecars"
+echo "Verified $out/Payloads/acer-time.macho and sidecars"

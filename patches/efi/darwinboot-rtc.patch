@@ -1,0 +1,62 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -20,6 +20,39 @@
+ #include "WindowSize.h"
+ #include "MemoryWindow.h"
+ #include "LoaderInputs.h"
++
++// Read the board clock before ExitBootServices. The platform owns conversion
++// of firmware local time to UTC. Never adjust or write back the firmware clock.
++STATIC
++UINT32
++AcerClockSeconds (CONST EFI_TIME *T)
++{
++  STATIC CONST UINT8 Lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
++  UINT32 Days = 0;
++  UINT32 Year;
++  UINT32 Month;
++  UINT32 Length;
++
++  if ((T->Year < 2020) || (T->Year > 2099) || (T->Month < 1) || (T->Month > 12) ||
++      (T->Hour > 23) || (T->Minute > 59) || (T->Second > 59)) {
++    return 0;
++  }
++  for (Year = 1970; Year < T->Year; ++Year) {
++    Days += ((Year % 4) == 0) ? 366 : 365;
++  }
++  for (Month = 1; Month <= T->Month; ++Month) {
++    Length = Lengths[Month - 1] + ((Month == 2) && ((Year % 4) == 0));
++    if (Month == T->Month) {
++      if ((T->Day == 0) || (T->Day > Length)) {
++        return 0;
++      }
++      Days += T->Day - 1;
++    } else {
++      Days += Length;
++    }
++  }
++  return Days * 86400U + T->Hour * 3600U + T->Minute * 60U + T->Second;
++}
+
+ #define WINDOW_SIZE  SIZE_256MB
+ #define BLOCK_SIZE   SIZE_2MB
+@@ -848,6 +881,19 @@
+       CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
+     }
+   }
++  if (AsciiStrStr (CommandLine, "x1e-efi-clock=1") != NULL) {
++    EFI_TIME T;
++    EFI_STATUS ClockStatus;
++    UINT32 Seconds;
++    UINTN Used = AsciiStrLen (CommandLine);
++    ZeroMem (&T, sizeof (T));
++    ClockStatus = gST->RuntimeServices->GetTime (&T, NULL);
++    Seconds = EFI_ERROR (ClockStatus) ? 0 : AcerClockSeconds (&T);
++    if (sizeof (CommandLine) - Used >= 64) {
++      AsciiSPrint (CommandLine + Used, sizeof (CommandLine) - Used,
++        " x1e-efi-secs=%u x1e-efi-zone=%d", Seconds, (INT32)T.TimeZone);
++    }
++  }
+   Root = NULL;
+   Image = NULL;
+   Tree = NULL;

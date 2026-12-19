@@ -24,7 +24,7 @@
    IOMemoryMap *fBatteryMap = nullptr;
    DroidVMGoldfishBattery *fBattery = nullptr;
    bool hasNVRAMProxy (IOService *provider);
-@@ -308,16 +310,23 @@
+@@ -308,16 +310,30 @@
    return "()";
  }
  
@@ -42,6 +42,13 @@
 +{
 +  uint64_t now = mach_absolute_time ();
 +  if (fClockBaseAbs == 0) {
++    // The SFA14-11 loader supplies a UTC snapshot taken before ExitBootServices.
++    // Keep the legacy fallback for older loaders and unavailable firmware clocks.
++    uint32_t seconds = 0;
++    if (PE_parse_boot_argn ("x1e-efi-secs", &seconds, sizeof (seconds)) &&
++        seconds >= 1577836800U && seconds < 4102444800U) {
++      fClockBaseSecs = static_cast<long> (seconds);
++    }
 +    fClockBaseAbs = now;
 +  }
 +  uint64_t ns = 0;
@@ -58,7 +65,7 @@
  }
  
  bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
-@@ -364,13 +373,8 @@
+@@ -364,13 +380,8 @@
        nub->release ();
        continue;
      }
@@ -73,7 +80,7 @@
                 memcmp (compatible->getBytesNoCopy (), "google,goldfish-battery", sizeof ("google,goldfish-battery")) == 0) {
        nub->getResources ();
        if (fBatteryMap == nullptr) {
-@@ -384,15 +388,6 @@
+@@ -384,15 +395,6 @@
    iterator->release ();
    armdt_platform_device_count = count;
    return true;

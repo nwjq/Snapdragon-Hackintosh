@@ -6,7 +6,7 @@
 
 ## 启动与回退
 
-[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第五项 `acer-daily` 使用 `Payloads/acer-hid.macho`，保留 Adreno 和 Wi-Fi，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
+[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第六项 `acer-time` 使用 `Payloads/acer-time.macho` 和 `Drivers/DarwinBoot-rtc.efi`。第七项使用相同内核并关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。三项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
 
 保留第四项原有的联网桌面 `Payloads/acer.macho` 和第三项无 Wi-Fi 的 `Payloads/kc-x1e.macho`。这两个回退入口都跳过偏好迁移，仅用于救援。菜单包含放宽系统保护的实验性启动参数，仅供测试机使用。
 
@@ -16,7 +16,9 @@
 
 将 `DVM_DIR`、`X1E_MACHINE_ENV`、`X1E_QCOM_FW_DIR`、`X1E_WIFI_FW_DIR` 设为绝对路径，分别指向 DroidVM、本机配置、含宏碁子目录的 Qualcomm 固件目录和含 amss.bin、m3.bin、board-2.bin 的无线固件目录。磁盘写入仅适用于已核对的 APFS 和 iSC 分区边界。
 
-运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，生成 `build/acer-sfa14-11/Payloads/acer-hid.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三、第四项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
+时间修复要求重新编译应用了仓库补丁的 DarwinBoot 和 ArmDTPlatform，并重新链接分段内核。只换启动菜单不会生效。构建引导程序见 [build-unixnu-efi.sh](../../tools/build-unixnu-efi.sh)。默认从 `build/efi/DarwinBoot.efi` 读取，也可用 `ACER_DARWINBOOT` 指定编译产物。
+
+运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-time.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第五项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
 
 ## 2026-12-19 第一轮实测
 
@@ -55,7 +57,6 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
 
 ### 尚未通过的检查
 
-- B13 已将太平洋时区改为上海，网络校时开启，与控制端相差不到一秒。联网前的登录页实际显示 12 月 2 日 16:27，符合平台驱动固定起点 1796200000。联网后自动跳至 12 月 19 日，断网时间仍需修复。
 - B02、B05 系统已枚举 I²C 键盘和触控板，尚未验证实键、手势和连续操作。
 - F01 当前 CoreGraphics 仅报告 1360×779、60 Hz 一个模式。启动日志对应每行 5440 字节，尚未显示 2560×1600。
 - I01、I14 第五项启动时已自动上报电量，首次手动开启电池与 SMC 后读到外部供电、电量 100%、循环 1 次。系统提示建议维修，最大容量百分比缺失，健康状态仍需核查。
@@ -71,3 +72,11 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
 **B01 部分通过。** 新账户首次输入密码后约 5 秒，12:28:03.366 的 loginwindow 日志记录 `UAU exited with success`。未禁用迁移程序，未改写迁移状态。随后设置向导启动，期间无线从已连接变为未关联。首次丢失远程连接后重启，第二次由控制端部署的临时网络监测恢复连接，向导从辅助功能页继续。
 
 最后一页提交后，12:36:21 系统发出桌面就绪通知，12:36:22 向导记录 `Buddy is ready to exit`，但界面仍然停在最后一页，退出动画在等下一帧。此时结束向导进程触发了注销，不能作为自动修复。再次输入密码即直接进入桌面，能在文本编辑里输入测试文本。仍需让首次向导自行退出并避免中途掉线。
+
+### B13 断网时钟
+
+原平台驱动使用固定起点。GRUB 的 `date` 实测固件保存的日期也早了约 14 天。先在宏碁 GRUB 命令行按 UTC 校准，重启再读，和控制端相差约一秒。固件用 UTC，系统时区选上海。若更换机器，先执行 `date` 确认。确需校准时用 `date YYYY-MM-DD HH:MM:SS` 输入当前 UTC，再用 `date` 复查。
+
+第六、第七项启用 `x1e-efi-clock=1`。引导程序在退出固件服务前读取时钟，传递 `x1e-efi-secs` 和供诊断的 `x1e-efi-zone`。平台首次读取日历时间时采用这个秒数。固件日期无效或使用旧引导程序时保留原有起点。此实现只读取固件，联网校时不会写回固件。
+
+**通过。** 断电再开机，选择第七项，Wi-Fi 驱动关闭。控制端 12 月 19 日 12:52:23，宏碁登录页显示 12 月 19 日星期六 12:52。随后从登录页的电源菜单重启，未人为选项，自动进入第六项。读取到固件秒数 1797656008、时区字段 0。网络时间开启，控制端和宏碁同秒读数均为 1797656056，timed 已执行网络校时，5 GHz 直连测试返回 200。
