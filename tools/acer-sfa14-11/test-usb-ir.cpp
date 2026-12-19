@@ -1,0 +1,66 @@
+// Exercise the SFA14-11 USB2 event relay with an identity-mapped 4 KiB DMA pages.
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+using vm_offset_t = uintptr_t;
+using ppnum_t = unsigned;
+using boolean_t = int;
+struct XhciTrb { uint64_t param; uint32_t status, control; };
+static XhciTrb page[1280];
+extern "C" boolean_t pmap_valid_page(ppnum_t p) { return p >= 1 && p <= 5; }
+extern "C" vm_offset_t ml_static_ptovirt(vm_offset_t pa) {
+    assert(pa >= 4096 && pa < 24576);
+    return uintptr_t(&page[(pa - 4096) / 16]);
+}
+#define SYSCTL_OUT(req, data, len) (int)(len)
+#define SYSCTL_OID_MANUAL(...)
+#define ACER_USB_IR_TEST
+#include "AcerUsbIr.h"
+
+int main()
+{
+    assert(!cameraTrb(0) && !cameraTrb(4097) && !cameraTrb(24576));
+    for (unsigned i = 0; i < 3; ++i) {
+        page[4*i] = {0x1100u + 256*i, 16, 0};
+        irQueue[i].reset(4096 + 64*i);
+    }
+    hardwareQueue = irQueue[0];
+    page[12] = {0x1c00, 16, 0};
+    irQueue[0].reset(0x10c0);
+    for (unsigned wrap = 0; wrap < 4; ++wrap) {
+        for (unsigned i = 0; i < 16; ++i)
+            page[16+i] = {16*wrap+i, 1u<<24, ((i%2 ? 3u : 1u)<<16) | (32u<<10) | (1u-wrap%2)};
+        assert(acerRoute() == 6 && acerRoute() == 0);
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto &trb = page[32+16*(i%2)+8*(wrap%2)+i/2];
+            assert(trb.param == 16*wrap+i && (trb.control & 1) == 1-wrap/2);
+        }
+    }
+    assert(!irMissed && irCount[1] == 32 && irCount[2] == 32);
+    page[16].control = (33u<<10)|1;
+    assert(acerRoute() == 1 && irCount[0] == 1 && page[192].control == ((33u<<10)|1));
+    page[4].status = 0;
+    page[17].control = (1u<<16)|(32u<<10)|1;
+    assert(acerRoute() == 0 && irMissed == 1);
+    uint32_t base[32] = {};
+    base[0x50/4] = 0x1400;
+    page[64].status = 0x1500;
+    page[82].status = 0x1601;
+    page[96] = {0, (1u<<22)|33, (2u<<10)|1};
+    page[97] = {0x1680, 0, (6u<<10)|3};
+    page[104] = {0, (2u<<22)|17, 1u<<10};
+    page[105] = {0, 1u<<22, (1u<<10)|1};
+    cameraDoorbell(base, 1, 1);
+    assert(irNormalized == 2 && page[96].status == 33 && page[104].status == 17);
+    assert(page[105].status == 1u<<22);
+    // Photo Booth requests three batches of 264 microframes at 1080p.
+    // A scan capped at 512 descriptors leaves the final batch on an absent IR.
+    page[86].status = 0x2001;
+    for (unsigned j = 0; j < 792; ++j)
+        page[256+j] = {0, (2u<<22)|3060, (5u<<10)|1};
+    cameraDoorbell(base, 1, 3);
+    assert(irNormalized == 794 && page[256+791].status == 3060);
+    puts("USB2 event routing, cycle bits and linked transfer rings passed");
+}

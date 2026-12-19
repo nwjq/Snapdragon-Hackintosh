@@ -40,7 +40,7 @@ clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/acer-sfa14-11/install-mode.sh "$out/"
-cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcSession.h "$out/"
+cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcSession.h tools/acer-sfa14-11/AcerUsbIr.h "$out/"
 cp tools/stage1-kc/native-display/X1EDpuTiming.h "$out/"
 cp tools/stage1-kc/native-display/X1EGopDisplay.cpp "$out/AcerDisplay.cpp"
 cp tools/stage1-kc/native-usb/X1EUsbXhci.cpp "$out/AcerUsb.cpp"
@@ -61,6 +61,8 @@ if [[ "${X1E_TRACKPAD_TEST:-0}" == 1 ]]; then
   clang++ -std=c++17 "$hid/test_trackpad.cpp" "$out/test-hid-ptp.o" "$out/test-hid-mt2.o" -o "$out/test-trackpad"
   "$out/test-trackpad"
 fi
+clang++ -std=c++17 tools/acer-sfa14-11/test-usb-ir.cpp -o "$out/test-usb-ir"
+"$out/test-usb-ir"
 clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"
 "$out/test-pwm"
 clang++ -std=c++17 tools/acer-sfa14-11/test-panel.cpp -o "$out/test-panel"
