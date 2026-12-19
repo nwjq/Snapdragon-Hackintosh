@@ -1383,6 +1383,24 @@
          if (kernel_thread_start(usbU3GuardianThread, nullptr, &wth) == KERN_SUCCESS)
 --- a/NVMeAcer.cpp
 +++ b/NVMeAcer.cpp
+@@ -215,7 +215,7 @@
+         uint64_t first_lba = 0;
+         uint64_t last_lba = 0;
+     };
+-    WriteRange write_ranges_[2] = {};
++    WriteRange write_ranges_[3] = {};
+     unsigned write_range_count_ = 0;
+     bool write_enabled_ = false;
+     bool write_warned_ = false;
+@@ -238,7 +238,7 @@
+     static X1ENVMeBlock *s_instance_;
+     friend void x1e_klog_flush_now(void);
+     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
+-        if (!write_enabled_ || nblks == 0) {
++        if (!write_enabled_ || nblks == 0 || nblks - 1 > ~lba) {
+             return false;
+         }
+         const uint64_t end = lba + nblks - 1;
 @@ -640,7 +640,8 @@
          }
          const uint64_t first = OSReadLittleInt64(e, 32);
@@ -1393,12 +1411,29 @@
              write_ranges_[write_range_count_].first_lba = first;
              write_ranges_[write_range_count_].last_lba = last;
              write_range_count_++;
-@@ -650,7 +651,7 @@
+@@ -650,7 +651,24 @@
          }
      }
 
 -    write_enabled_ = (write_range_count_ > 0);
 +    write_enabled_ = (write_range_count_ == 2);
++    // ACERLOCAL is the dedicated 16 GiB boot volume between APFS and iSC.
++    // The FAT driver may report cached writes as successful even when rejected here.
++    if (write_enabled_ && scan_entries >= 4) {
++        static const uint8_t basicData[16] = {
++            0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
++            0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7
++        };
++        static const uint16_t name[] = {'A','C','E','R','L','O','C','A','L',0};
++        const uint8_t *boot = pe + 3 * 128;
++        const uint64_t first = OSReadLittleInt64(boot, 32);
++        const uint64_t last = OSReadLittleInt64(boot, 40);
++        if (first == 1965828096ULL && last == 1999382527ULL &&
++            !memcmp(boot, basicData, sizeof(basicData)) && !memcmp(boot + 56, name, sizeof(name))) {
++            write_ranges_[write_range_count_++] = {first, last};
++            IOLog("[x1e-nvme] ACERLOCAL writable: LBA %llu..%llu\n", first, last);
++        }
++    }
      if (!write_enabled_) {
          IOLog("[x1e-nvme] write whitelist DISABLED (no qualifying Apple partitions); staying READ-ONLY\n");
      }
