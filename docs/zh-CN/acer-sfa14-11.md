@@ -333,6 +333,10 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 
 在独立试验项用 `acer-uvc=1` 探测第五条总线。实机读到 PORTSC=0x20206e1，端口有连接且供电。初次注册 3 个中断，改成单中断后再次启动，内核仅注册中断 0。两次 AppleUSBXHCI 均提示硬件只有 1 个 interrupter，驱动要求 3 个。IOUSB 树没有第五条总线，系统报告也没有摄像头。后续需解决单事件环的主机控制器支持。默认启动不启用这项探测。
 
+**23:56 首次读到宏碁内置摄像头。** 第十五项从第十四项复制启动参数并增加 `acer-uvc=2`，第十四项仍为默认。只在独立 USB2 控制器上用单条事件环完成端口复位、设备寻址和 EP0 描述符读取，随后停止控制器。没有启用视频流。实机读到 HCS1=0x01000140、PORTSC=0x20e03、设备 1bcf:28c4。配置描述符共 1149 字节，有视频控制与视频流两个接口，0x81 等时输入端点有 11 档。MJPEG 和 YUY2 各有 8 种尺寸，1920×1080 分别报告最高 30 和 5 帧/秒。
+
+在宏碁执行 `python3 tools/acer-sfa14-11/check-camera.py`，也可以将 `ioreg -a -r -c X1EUsbManager -d 1` 的输出传给控制端脚本并加参数 `-`。登录后复查结果一致，双输入总线、HiDPI、120 Hz 和 HTTPS 正常。系统报告仍没有摄像头，G01、E23 均未通过。
+
 ### F09 4K 播放和 F10 硬件导出
 
 在控制端运行 `bash tools/acer-sfa14-11/build-video.sh`，把生成的 `build/acer-sfa14-11-video` 目录和宏碁原机的 `qcvss8380.mbn` 传到宏碁。在这个目录中执行 `sudo bash install-video.sh ./qcvss8380.mbn`。安装器复用音频固件目录，通过 launchd 启动仓库的 VideoToolbox 服务。停止服务可用 `sudo launchctl bootout system/com.x1e.vt-encoderd`，重启后会再次加载。
