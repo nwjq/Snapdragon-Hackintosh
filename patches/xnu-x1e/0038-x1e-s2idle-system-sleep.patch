@@ -213,7 +213,7 @@ index 4b42199..8d56ed8 100644
  				if (lowBatteryCondition) {
 diff --git i/osfmk/arm64/x1e_s2idle.c w/osfmk/arm64/x1e_s2idle.c
 new file mode 100644
-index 0000000..658630b
+index 0000000..202438d
 --- /dev/null
 +++ w/osfmk/arm64/x1e_s2idle.c
 @@ -0,0 +1,875 @@
@@ -705,7 +705,7 @@ index 0000000..658630b
 +x1e_park_signal(uint32_t mask)
 +{
 +	__builtin_arm_dsb(DSB_ISH);
-+	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++	for (int cpu = 0, last = ml_get_max_cpu_number(); cpu <= last && cpu < MAX_CPUS; cpu++) {
 +		if (mask & (1u << cpu)) {
 +			(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);
 +		}
@@ -856,7 +856,7 @@ index 0000000..658630b
 +
 +	/* 1. Park secondary CPUs */
 +	uint32_t want = 0u;
-+	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++	for (int cpu = 0, last = ml_get_max_cpu_number(); cpu <= last && cpu < MAX_CPUS; cpu++) {
 +		if (cpu != boot && x1e_park_threads[cpu] != THREAD_NULL &&
 +		    cpu_to_processor(cpu) != PROCESSOR_NULL &&
 +		    cpu_to_processor(cpu)->state != PROCESSOR_OFF_LINE) {
@@ -940,7 +940,7 @@ index 0000000..658630b
 +	__builtin_arm_isb(ISB_SY);
 +	x1e_slept_abs = mach_absolute_time() - abs0;
 +	rtclock_base_abstime = abs0 - ml_get_hwclock();
-+	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++	for (int cpu = 0, last = ml_get_max_cpu_number(); cpu <= last && cpu < MAX_CPUS; cpu++) {
 +		cpu_data_t *c = cpu_datap(cpu);
 +		if (c != NULL) {
 +			c->cpu_base_timebase = rtclock_base_abstime;
