@@ -21,6 +21,11 @@ extern "C" vm_offset_t ml_static_ptovirt(vm_offset_t pa) {
 
 int main()
 {
+    // Preserve EWE as requested by AppleUSBXHCI, even when disabling EU3S.
+    assert(cameraCommand(0x40d) == 0x40d);
+    assert(cameraCommand(0xc0d) == 0x40d);
+    assert(cameraCommand(0x80d) == 0xd);
+    assert(cameraCommand(2) == 2);
     assert(!cameraTrb(0) && !cameraTrb(4097) && !cameraTrb(24576));
     for (unsigned i = 0; i < 3; ++i) {
         page[4*i] = {0x1100u + 256*i, 16, 0};
@@ -41,8 +46,11 @@ int main()
     assert(!irMissed && irCount[1] == 32 && irCount[2] == 32);
     page[16].control = (33u<<10)|1;
     assert(acerRoute() == 1 && irCount[0] == 1 && page[192].control == ((33u<<10)|1));
+    page[17].control = (39u<<10)|1;
+    assert(acerRoute() == 1 && irWrap == 1 && page[193].control == ((39u<<10)|1));
+    assert(acerRoute() == 0 && irWrap == 1);
     page[4].status = 0;
-    page[17].control = (1u<<16)|(32u<<10)|1;
+    page[18].control = (1u<<16)|(32u<<10)|1;
     assert(acerRoute() == 0 && irMissed == 1);
     uint32_t base[32] = {};
     base[0x50/4] = 0x1400;

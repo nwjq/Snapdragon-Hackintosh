@@ -397,6 +397,10 @@ rm -f "$logfile"
 
 `running=true` 只代表会话启动。检查 `size`、`frames` 和 `span` 确认实际交付的尺寸、帧数与首尾时间戳差。照片亭仍需单独验收预览、拍照和找回照片。
 
+**01:17–01:21，G01 恢复 USB2 微帧计数回绕事件。** 相机控制器请求的 USBCMD 为 `0x40d`。原先清掉了第 10 位 EWE，连带关闭计数回绕事件。按 [xHCI 寄存器定义](https://github.com/freebsd/freebsd-src/blob/main/sys/dev/usb/controller/xhcireg.h#L80-L81) 只在相机总线上改为清第 11 位 EU3S，保留系统对 EWE 的设置。控制端测试了寄存器位、回绕事件和重复读取。
+
+宏碁重新启动，`sysctl debug.acer_usb_ir` 的 `wraps` 在登录时为 13，两次取流后分别为 26、34。两档各 12 秒仍为 0 帧。临时内核分别试过合并跨页短包事件、改变事件投递队列和抑制队列耗尽后的重复通知，均未恢复视频，未保留这些试验。另一次抓到退出时系统撤销三个未完成的 0x81 请求，停止端点超时后控制器重新枚举。相机仍是独立试验项。
+
 ### F09 4K 播放和 F10 硬件导出
 
 在控制端运行 `bash tools/acer-sfa14-11/build-video.sh`，把生成的 `build/acer-sfa14-11-video` 目录和宏碁原机的 `qcvss8380.mbn` 传到宏碁。在这个目录中执行 `sudo bash install-video.sh ./qcvss8380.mbn`。安装器复用音频固件目录，通过 launchd 启动仓库的 VideoToolbox 服务。停止服务可用 `sudo launchctl bootout system/com.x1e.vt-encoderd`，重启后会再次加载。

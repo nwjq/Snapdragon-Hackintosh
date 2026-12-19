@@ -75,6 +75,12 @@ static void resetCameraEvents()
 
 #endif
 static CameraQueue irQueue[3];
+static unsigned irWrap;
+static uint32_t cameraCommand(uint32_t command)
+{
+    constexpr uint32_t stopInU3 = 1u << 11;
+    return command & ~stopInU3;
+}
 static unsigned irDispatch[3], irAck[3];
 static unsigned isochTarget[3], isochCode[4], isochED;
 static unsigned irCount[3], irMissed, irNormalized, irLast;
@@ -91,6 +97,7 @@ static unsigned acerRoute()
         if ((flags & 1u) != source.phase) break;
         __asm__ volatile("dmb oshld" ::: "memory");
         const unsigned type = (flags >> 10) & 63u;
+        if (type == 39u) ++irWrap;
         const unsigned dci = (flags >> 16) & 31u;
         const unsigned route = type != 32u ? 0u : dci == 3u ? 2u : 1u;
         if (type == 32u) {
@@ -167,11 +174,11 @@ static int acerIRStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req
     n += snprintf(buf+n, sizeof(buf)-n, " events=%u/%u/%u miss=%u cc=%u td=%u/%u fix=%u n=%u/%u/%u",
         irCount[0], irCount[1], irCount[2], irMissed, irLast, irPackets[1], irPackets[2], irNormalized,
         irQueue[0].entries, irQueue[1].entries, irQueue[2].entries);
-    snprintf(buf+n, sizeof(buf)-n, " iso=%u/%u/%u codes=%u/%u/%u/%u ed=%u erdp=%x/%x im=%x/%x sz=%x/%x fire=%u/%u ack=%u/%u",
+    snprintf(buf+n, sizeof(buf)-n, " iso=%u/%u/%u codes=%u/%u/%u/%u ed=%u erdp=%x/%x im=%x/%x sz=%x/%x fire=%u/%u ack=%u/%u wraps=%u",
         isochTarget[0], isochTarget[1], isochTarget[2], isochCode[0], isochCode[1], isochCode[2], isochCode[3], isochED,
         acerIR.shadow[6] & 0x3fff, acerIR.shadow[14] & 0x3fff,
         acerIR.shadow[0], acerIR.shadow[8], acerIR.shadow[2], acerIR.shadow[10],
-        irDispatch[1], irDispatch[2], irAck[1], irAck[2]);
+        irDispatch[1], irDispatch[2], irAck[1], irAck[2], irWrap);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, acer_usb_ir, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
