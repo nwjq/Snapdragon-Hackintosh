@@ -197,13 +197,15 @@ void SnapI2CHIDBus::advanceTrackpadTest()
     const bool ready = fPtpArmed && fPointer->fHandover && !fPointer->fSuppressed &&
                        fDev->state == I2C_HID_S_RUNNING && !fStopping;
     if (state & kTrackpadPending) {
-        const bool allowed = nowUs - (state & ~kTrackpadPending) < 1000000u && ready &&
+        const auto gesture = X1ETrackpadSwipe::requested(state);
+        const bool allowed = nowUs - X1ETrackpadSwipe::queuedAt(state) < 1000000u && ready &&
                              X1ETrackpadSwipe::compatible(fPtp, fDev->desc.vendor_id, fDev->desc.product_id) &&
                              !fMT->needsTick() && !fPointer->needsTick() && !fPointer->fEngine.pending_want &&
                              (fMT->stack() & SnapI2CHIDMultitouch::kStackConsumer);
         if (!__atomic_compare_exchange_n(&gTrackpadTestState, &state, allowed ? kTrackpadRunning : kTrackpadAborted,
                                          false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || !allowed)
             return;
+        fSwipe.gesture = gesture;
         fSwipe.startedUs = nowUs;
         fSwipe.failures = fMT->fFailures;
     }

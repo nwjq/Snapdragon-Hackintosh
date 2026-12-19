@@ -21,6 +21,16 @@ struct X1ETrackpadSchedule {
 #include "hid-ptp.h"
 
 struct X1ETrackpadSwipe {
+    enum Gesture : uint32_t { Up = 1, ScrollUp, ScrollDown, Spread, Pinch, Left, Right };
+    Gesture gesture = Up;
+    // One atomic request carries the gesture and its enqueue time. The top bit marks pending.
+    static constexpr uint64_t pending = 1ull << 63;
+    static constexpr uint64_t request(uint64_t now, uint32_t kind) {
+        return kind >= Up && kind <= Right ? pending | (now << 3) | kind : 0;
+    }
+    static constexpr uint64_t queuedAt(uint64_t state) { return (state & ~pending) >> 3; }
+    static constexpr Gesture requested(uint64_t state) { return Gesture(state & 7u); }
+
     static constexpr uint32_t kLift = 33;
     static constexpr uint32_t kMaxBytes = 30;
     uint64_t startedUs = 0;
@@ -49,22 +59,39 @@ struct X1ETrackpadSwipe {
         const uint32_t distance = index < 3 ? 0 : index > 31 ? 28 : index - 3;
         const int64_t width = int64_t(layout.x_max) - layout.x_min;
         const int64_t height = int64_t(layout.y_max) - layout.y_min;
-        for (uint32_t base = 0; base < 4; base += layout.fingers) {
+        const bool horizontal = gesture == Left || gesture == Right;
+        const bool zoom = gesture == Spread || gesture == Pinch;
+        const unsigned count = gesture == Up || horizontal ? 4 : 2;
+        const int32_t step = gesture == ScrollDown || gesture == Pinch || gesture == Left ?
+                             28 - int32_t(distance) : int32_t(distance);
+        for (uint32_t base = 0; base < count; base += layout.fingers) {
             uint8_t packet[kMaxBytes] = {};
             packet[0] = layout.report_id;
             auto put = [&](const struct hid_ptp_field &field, uint32_t value) {
                 hid_ptp_put(packet + 1, layout.report_bytes - 1, &field, value);
             };
-            put(layout.contact_count, base ? 0 : 4);
+            put(layout.contact_count, base ? 0 : count);
             put(layout.scan_time, uint32_t((nowUs - startedUs) / 100u));
-            for (uint32_t slot = 0; slot < layout.fingers && base + slot < 4; ++slot) {
+            for (uint32_t slot = 0; slot < layout.fingers && base + slot < count; ++slot) {
                 const struct hid_ptp_finger &fields = layout.finger[slot];
                 const uint32_t finger = slot + base;
                 put(fields.id, finger);
                 put(fields.tip, index != kLift);
                 put(fields.confidence, 1);
-                put(fields.x, layout.x_min + width * (35 + finger * 10) / 100);
-                put(fields.y, layout.y_min + height * (72 * 28 - 47 * distance) / 2800);
+                // Units are 1/2800 of the pad. Keep the pinch centre fixed.
+                int32_t x = (35 + int32_t(finger) * 10) * 28;
+                int32_t y = 72 * 28 - 47 * step;
+                if (horizontal) {
+                    x += 42 * (step - 14);
+                    y = 1400;
+                } else if (zoom) {
+                    x = 1400 + (finger ? 1 : -1) * (252 + 16 * step);
+                    y = 1400;
+                } else if (count == 2) {
+                    x = (finger ? 58 : 42) * 28;
+                }
+                put(fields.x, layout.x_min + width * x / 2800);
+                put(fields.y, layout.y_min + height * y / 2800);
             }
             deliver(packet, layout.report_bytes);
         }

@@ -182,7 +182,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_clickpad,
 
 #if X1E_TRACKPAD_TEST
 static uint64_t gTrackpadTestState = 0;
-static constexpr uint64_t kTrackpadPending = 1ull << 63;
+static constexpr uint64_t kTrackpadPending = X1ETrackpadSwipe::pending;
 static constexpr uint64_t kTrackpadRunning = 2, kTrackpadDone = 3, kTrackpadAborted = 4;
 
 static int x1eTrackpadTestSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -192,20 +192,21 @@ static int x1eTrackpadTestSysctl(struct sysctl_oid *oidp, void *, int, struct sy
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr)
         return error;
-    if (value != 1)
-        return EINVAL;
     uint64_t now;
     clock_get_uptime(&now);
     const uint64_t nowUs = uptimeUs(now);
-    if (state == kTrackpadRunning || ((state & kTrackpadPending) && nowUs - (state & ~kTrackpadPending) < 1000000u))
+    const uint64_t request = X1ETrackpadSwipe::request(nowUs, value);
+    if (!request)
+        return EINVAL;
+    if (state == kTrackpadRunning || ((state & kTrackpadPending) && nowUs - X1ETrackpadSwipe::queuedAt(state) < 1000000u))
         return EBUSY;
-    return __atomic_compare_exchange_n(&gTrackpadTestState, &state, nowUs | kTrackpadPending, false,
+    return __atomic_compare_exchange_n(&gTrackpadTestState, &state, request, false,
                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : EBUSY;
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_trackpad_test,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-                  nullptr, 0, x1eTrackpadTestSysctl, "I", "Lab only: one four-finger upward swipe");
+                  nullptr, 0, x1eTrackpadTestSysctl, "I", "Lab only: write 1=up 2/3=scroll up/down 4/5=spread/pinch 6/7=left/right; read 3=done -1=aborted");
 #endif
 
 static void x1eRegisterHidIrqSysctl(thread_call_param_t, thread_call_param_t)

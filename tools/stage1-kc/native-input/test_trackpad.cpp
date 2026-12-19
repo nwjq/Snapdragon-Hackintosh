@@ -93,14 +93,28 @@ struct TestTrackpad {
     uint8_t report[HID_MT2_MAX_REPORT] = {};
     uint64_t nowUs = 1000000u;
     uint32_t frames = 0;
-    int32_t lastY = 7800;
+    using Swipe = X1ETrackpadSwipe;
+    Swipe::Gesture gesture = Swipe::Up;
+    uint32_t fingers = 4;
+    int32_t lastX = 0, lastY = 0, lastSpan = 0;
+    unsigned begins = 0, ends = 0;
+    unsigned length() const { return 12 + HID_MT2_CONTACT_BYTES * fingers; }
+
+    static void scroll(void *context, int32_t v, int32_t h, uint32_t phase)
+    {
+        auto &pad = *static_cast<TestTrackpad *>(context);
+        assert(pad.gesture == Swipe::ScrollUp || pad.gesture == Swipe::ScrollDown);
+        assert(!h && (pad.gesture == Swipe::ScrollUp ? v >= 0 : v <= 0));
+        if (phase == HID_PTP_SCROLL_PHASE_BEGAN) ++pad.begins;
+        if (phase == HID_PTP_SCROLL_PHASE_ENDED) ++pad.ends;
+    }
 
     void checkStage(uint32_t expected) const
     {
         assert(report[0] == HID_MT2_REPORT_ID);
         assert(report[8] == HID_MT2_FRAME_ID);
         assert(!(report[9] & HID_MT2_FLAG_BUTTON));
-        for (unsigned finger = 0; finger < 4; ++finger) {
+        for (unsigned finger = 0; finger < fingers; ++finger) {
             const auto *contact = report + 12 + HID_MT2_CONTACT_BYTES * finger;
             assert(contact[3] >> 5 == expected);
             assert((contact[8] & 15u) == finger + 1);
@@ -111,29 +125,53 @@ struct TestTrackpad {
                         uint32_t buttons, uint32_t scan, int hasScan)
     {
         auto &pad = *static_cast<TestTrackpad *>(context);
-        assert(count == 4 && !buttons && hasScan);
+        assert(count == pad.fingers && !buttons && hasScan);
         for (uint32_t finger = 0; finger < count; ++finger) {
             assert(contacts[finger].id == finger);
             assert(contacts[finger].tip == (pad.frames < X1ETrackpadSwipe::kLift));
-            assert(contacts[finger].confident && contacts[finger].y <= pad.lastY);
+            assert(contacts[finger].confident && contacts[finger].y == contacts[0].y);
         }
-        pad.lastY = contacts[0].y;
+        const auto x = contacts[0].x, y = contacts[0].y, span = contacts[1].x - x;
+        assert(span > 0);
+        if (pad.frames) {
+            const bool moving = pad.frames >= 4 && pad.frames <= 31;
+            const int dx = x - pad.lastX, dy = y - pad.lastY, ds = span - pad.lastSpan;
+            if (!moving) assert(!dx && !dy && !ds);
+            else switch (pad.gesture) {
+            case Swipe::Up:
+            case Swipe::ScrollUp: assert(dy < 0 && !dx && !ds); break;
+            case Swipe::ScrollDown: assert(dy > 0 && !dx && !ds); break;
+            case Swipe::Left: assert(dx < 0 && !dy && ds >= -1 && ds <= 1); break;
+            case Swipe::Right: assert(dx > 0 && !dy && ds >= -1 && ds <= 1); break;
+            case Swipe::Spread:
+            case Swipe::Pinch:
+                assert(!dy && (pad.gesture == Swipe::Spread ? ds > 0 : ds < 0));
+                assert(2 * dx + ds >= -1 && 2 * dx + ds <= 1);
+                break;
+            }
+        }
+        pad.lastX = x;
+        pad.lastY = y;
+        pad.lastSpan = span;
         assert(hid_mt2_frame(&pad.sensor, contacts, count, buttons, scan, hasScan, pad.nowUs,
-                             pad.report, sizeof(pad.report)) == 48);
+                             pad.report, sizeof(pad.report)) == pad.length());
         pad.checkStage(!pad.frames ? HID_MT2_STAGE_MAKE :
                        pad.frames == X1ETrackpadSwipe::kLift ? HID_MT2_STAGE_BREAK : HID_MT2_STAGE_TOUCH);
         ++pad.frames;
     }
 };
 
-static void testFourFingerSwipe(bool interrupt, bool acer)
+static void testGesture(bool interrupt, bool acer, X1ETrackpadSwipe::Gesture kind)
 {
+    using Swipe = X1ETrackpadSwipe;
     TestTrackpad pad;
+    pad.gesture = kind;
+    pad.fingers = kind >= Swipe::ScrollUp && kind <= Swipe::Pinch ? 2 : 4;
     struct hid_ptp_engine engine = {};
     struct hid_ptp_sink sink = {
         &pad,
         [](void *, int32_t, int32_t, uint32_t) { assert(false); },
-        [](void *, int32_t, int32_t, uint32_t) { assert(false); },
+        TestTrackpad::scroll,
         TestTrackpad::decoded
     };
     auto layout = makeLayout(acer);
@@ -143,6 +181,9 @@ static void testFourFingerSwipe(bool interrupt, bool acer)
     hid_ptp_engine_init(&engine, &layout);
     assert(hid_mt2_init(&pad.sensor, &layout) == HID_MT2_OK);
     X1ETrackpadSwipe swipe;
+    const auto request = Swipe::request(pad.nowUs, kind);
+    assert((request & Swipe::pending) && Swipe::queuedAt(request) == pad.nowUs);
+    swipe.gesture = Swipe::requested(request);
     swipe.startedUs = pad.nowUs;
     while (swipe.index <= X1ETrackpadSwipe::kLift) {
         assert(pad.nowUs >= swipe.nextFrameUs);
@@ -154,26 +195,38 @@ static void testFourFingerSwipe(bool interrupt, bool acer)
             hid_mt2_reset(&pad.sensor);
             hid_ptp_engine_reset(&engine, pad.nowUs, &sink);
             pad.nowUs += 8000;
-            assert(hid_mt2_tick(&pad.sensor, pad.nowUs, pad.report, sizeof(pad.report)) == 48);
+            assert(hid_mt2_tick(&pad.sensor, pad.nowUs, pad.report, sizeof(pad.report)) == pad.length());
             pad.checkStage(HID_MT2_STAGE_BREAK);
             break;
         }
         pad.nowUs += 8000;
     }
     if (!interrupt) {
-        assert(pad.lastY == layout.y_max / 4);
-        assert(engine.stats.reports == (acer ? 34 : 68) && engine.stats.frames == 34);
-        assert(engine.stats.hybrid_partial == (acer ? 0 : 34) && !engine.stats.hybrid_dropped);
-        assert(engine.stats.max_fingers == 4 && !engine.stats.bad_length);
+        if (kind == Swipe::Up) assert(pad.lastY == layout.y_max / 4);
+        const bool split = layout.fingers < pad.fingers;
+        assert(engine.stats.reports == (split ? 68 : 34) && engine.stats.frames == 34);
+        assert(engine.stats.hybrid_partial == (split ? 34 : 0) && !engine.stats.hybrid_dropped);
+        assert(engine.stats.max_fingers == pad.fingers && !engine.stats.bad_length);
+        assert(!engine.stats.taps && !engine.stats.pointer_events);
         assert(!pad.sensor.stats.dropped && !pad.sensor.stats.jumps);
-        assert(!pad.sensor.stats.duplicate_ids && !pad.sensor.stats.vanished && pad.sensor.stats.lifts == 4);
+        assert(!pad.sensor.stats.duplicate_ids && !pad.sensor.stats.vanished && pad.sensor.stats.lifts == pad.fingers);
     } else {
         pad.nowUs += 8000;
     }
-    assert(hid_mt2_tick(&pad.sensor, pad.nowUs, pad.report, sizeof(pad.report)) == 48);
+    assert(hid_mt2_tick(&pad.sensor, pad.nowUs, pad.report, sizeof(pad.report)) == pad.length());
     pad.checkStage(HID_MT2_STAGE_OUT);
     assert(hid_mt2_tick(&pad.sensor, pad.nowUs + 8000, pad.report, sizeof(pad.report)) == 12);
     assert(!hid_mt2_busy(&pad.sensor));
+    if (kind == Swipe::ScrollUp || kind == Swipe::ScrollDown) {
+        assert(pad.begins == 1 && pad.ends == 1);
+        if (interrupt) assert(!hid_ptp_engine_busy(&engine));
+        else {
+            assert(engine.stats.momentum == 1);
+            for (unsigned i = 0; i < 400 && hid_ptp_engine_busy(&engine); ++i)
+                hid_ptp_engine_tick(&engine, pad.nowUs += 8000, &sink);
+            assert(engine.stats.momentum_events && !hid_ptp_engine_busy(&engine));
+        }
+    }
     layout.fingers = 2;
     assert(!X1ETrackpadSwipe::compatible(layout, vendor, product));
 }
@@ -248,9 +301,12 @@ int main()
     testSchedule();
     testClickpad();
     testTypingAndPalms();
-    for (int acer = 0; acer <= 1; ++acer) {
-        testFourFingerSwipe(false, acer);
-        testFourFingerSwipe(true, acer);
-    }
-    puts("trackpad PASS: palm lifetime, typing guard, click routing, idle handover, bounded kicks, four-finger PTP hybrid and single-packet, MT stages, interrupted release");
+    using Swipe = X1ETrackpadSwipe;
+    assert(!Swipe::request(1, 0) && !Swipe::request(1, 8));
+    for (bool acer : {false, true})
+        for (auto kind : {Swipe::Up, Swipe::ScrollUp, Swipe::ScrollDown, Swipe::Spread,
+                          Swipe::Pinch, Swipe::Left, Swipe::Right})
+            for (bool interrupt : {false, true})
+                testGesture(interrupt, acer, kind);
+    puts("trackpad PASS: palm lifetime, typing guard, click routing, idle handover, bounded kicks, scroll, pinch, four-finger swipes, hybrid and single-packet, MT stages, interrupted release");
 }
