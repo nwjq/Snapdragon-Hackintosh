@@ -506,7 +506,7 @@ void SnapI2CHIDBus::publishIrqTelemetry(bool force)
         cfg = reinterpret_cast<const volatile uint32_t *>(fGpio->getVirtualAddress())[kX1ETlmmRegIntrCfg / 4u];
 
     const uint64_t avgUs = fIrqWakes ? (fIrq2StepSumUs / fIrqWakes) : 0;
-    char buf[256];
+    char buf[384];
     snprintf(buf, sizeof(buf),
              "mode=%d active=%u pin=%u intid=%u irqs=%llu spur=%llu misses=%llu "
              "timerWakes=%llu fastTicks=%llu reports=%u irq2stepUs=%llu/%llu cfg=0x%x fb=%s",
@@ -550,11 +550,13 @@ void SnapI2CHIDBus::publishIrqTelemetry(bool force)
         const auto &stats = fPointer->fEngine.stats;
         snprintf(buf, sizeof(buf),
                  "stack=0x%x native=%u ptp=%u two=%u three=%u fourPlus=%u releases=%u "
-                 "hybridLost=%u bad=%u sent=%u failed=%u fallbackMoves=%u fallbackScrolls=%u",
+                 "hybridLost=%u bad=%u sent=%u failed=%u fallbackMoves=%u fallbackScrolls=%u "
+                 "ptpPalms=%u mtPalms=%u fallbackTaps=%u typingBlocked=%u",
                  fMT ? fMTStack : 0u, unsigned(fPointer->fHandover && !fPointer->fSuppressed),
                  stats.frames, fPointer->fTwoFrames, fPointer->fThreeFrames, fPointer->fFourFrames,
                  fPointer->fReleases, stats.hybrid_dropped, stats.bad_length,
-                 fMT ? fMT->fSent : 0u, fMT ? fMT->fFailures : 0u, fPointer->fMoves, fPointer->fScrolls);
+                 fMT ? fMT->fSent : 0u, fMT ? fMT->fFailures : 0u, fPointer->fMoves, fPointer->fScrolls,
+                 stats.palms, fMT ? fMT->fMT.stats.palms : 0u, stats.taps, stats.typing_blocked_taps);
         setProperty("X1ETrackpad", buf);
     }
 }

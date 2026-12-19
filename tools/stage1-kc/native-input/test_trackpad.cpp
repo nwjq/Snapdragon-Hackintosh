@@ -178,13 +178,79 @@ static void testFourFingerSwipe(bool interrupt, bool acer)
     assert(!X1ETrackpadSwipe::compatible(layout, vendor, product));
 }
 
+// Acer's 30-byte PTP report, including a lift which may be the first frame after a key-down.
+static void testTypingAndPalms()
+{
+    const auto layout = makeLayout(true);
+    struct hid_ptp_engine engine = {};
+    hid_ptp_engine_init(&engine, &layout);
+    TestTrackpad pad;
+    assert(hid_mt2_init(&pad.sensor, &layout) == HID_MT2_OK);
+    struct hid_ptp_sink sink = {
+        &pad, [](void *, int32_t, int32_t, uint32_t) {}, nullptr,
+        [](void *ctx, const struct hid_ptp_contact *c, uint32_t n, uint32_t buttons, uint32_t scan, int hasScan) {
+            auto &p = *static_cast<TestTrackpad *>(ctx);
+            assert(n == 1 && hasScan);
+            assert(hid_mt2_frame(&p.sensor, c, n, buttons, scan, hasScan, p.nowUs,
+                                 p.report, sizeof(p.report)) >= 12 + HID_MT2_CONTACT_BYTES);
+        }
+    };
+    auto send = [&](uint8_t flags, uint64_t key, uint8_t button = 0) {
+        uint8_t packet[30] = {1, flags, 200, 0, 200, 0};
+        packet[26] = ++pad.frames;
+        packet[28] = 1;
+        packet[29] = button;
+        assert(hid_ptp_engine_report(&engine, packet, sizeof(packet), pad.nowUs, key, &sink) == HID_PTP_FRAME);
+        pad.nowUs += 10000;
+    };
+    const uint8_t touch = 3, palm = 2, lift = 1;
+    send(touch, 0);
+    send(lift, pad.nowUs - 1);
+    assert(engine.stats.typing_blocked_taps == 1 && !engine.tap);
+    const auto recent = pad.nowUs - HID_PTP_TYPING_US + 1;
+    send(touch, recent);
+    send(lift, recent);
+    assert(engine.stats.typing_blocked_taps == 2 && !engine.tap);
+    const auto expired = pad.nowUs - HID_PTP_TYPING_US;
+    send(touch, expired);
+    send(lift, expired);
+    assert(engine.stats.taps == 1 && engine.tap == 1);
+    send(touch, pad.nowUs, 2);
+    assert(engine.mapped == 2 && !engine.tap);
+    send(lift, pad.nowUs);
+    assert(!engine.mapped && engine.stats.button_edges == 2 && engine.stats.typing_blocked_taps == 2);
+
+    // A confidence drop must persist through the lift in both fallback and native MT frames.
+    auto isPalm = [&](unsigned stage) {
+        // The previous contact may still be sending OUT alongside a new MAKE.
+        auto *contact = pad.report + HID_MT2_HEADER_BYTES + HID_MT2_FRAME_HEADER;
+        if (contact[3] >> 5 == HID_MT2_STAGE_OUT)
+            contact += HID_MT2_CONTACT_BYTES;
+        assert(contact[3] >> 5 == stage);
+        return ((contact[3] >> 2) & 7u) == HID_MT2_FINGER_PALM;
+    };
+    send(touch, 0);
+    assert(!isPalm(HID_MT2_STAGE_MAKE) && engine.fingers == 1);
+    send(palm, 0);
+    assert(isPalm(HID_MT2_STAGE_TOUCH) && !engine.fingers);
+    send(touch, 0);
+    assert(isPalm(HID_MT2_STAGE_TOUCH) && !engine.fingers);
+    send(lift, 0);
+    assert(isPalm(HID_MT2_STAGE_BREAK) && engine.stats.palms == 1 && pad.sensor.stats.palms == 1 && !engine.tap);
+    send(touch, 0);
+    assert(!isPalm(HID_MT2_STAGE_MAKE) && engine.fingers == 1);
+    send(lift, 0);
+    assert(engine.stats.taps == 2);
+}
+
 int main()
 {
     testSchedule();
     testClickpad();
+    testTypingAndPalms();
     for (int acer = 0; acer <= 1; ++acer) {
         testFourFingerSwipe(false, acer);
         testFourFingerSwipe(true, acer);
     }
-    puts("trackpad PASS: click routing, idle handover, bounded kicks, four-finger PTP hybrid and single-packet, MT stages, interrupted release");
+    puts("trackpad PASS: palm lifetime, typing guard, click routing, idle handover, bounded kicks, four-finger PTP hybrid and single-packet, MT stages, interrupted release");
 }

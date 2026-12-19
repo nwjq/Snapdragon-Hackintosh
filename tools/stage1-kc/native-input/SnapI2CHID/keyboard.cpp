@@ -104,6 +104,10 @@ void SnapI2CHIDKeyboard::handleReport(const uint8_t *report, uint32_t len)
     uint32_t before = fTransitions;
     int r;
     if (fSuppressed) {
+        if (hid_kbd_observe_typing(&fTypingState, report, len)) {
+            clock_get_uptime(&fNow);
+            __atomic_store_n(&gSnapLastKeyDownUs, uptimeUs(fNow), __ATOMIC_RELAXED);
+        }
 #if SNAP_I2C_HID_FNKEYS
         /* The event driver dispatches reports 54 and 55 but nothing of report 90: page 0xFF31 is no usage a
          * generic HID driver handles. So the Fn-key layer still dispatches report 90 (fFn.yielded). */
@@ -112,7 +116,6 @@ void SnapI2CHIDKeyboard::handleReport(const uint8_t *report, uint32_t len)
             (void)hid_fnkeys_translate(&fFn, &fState, report, len, emit, this, note, this);
         }
 #endif
-        /* D1: counts only, while the event driver that opened the device dispatches them. */
         if (++fYieldedReports >= fNextYieldLog) {
             IOLog(LOG_PREFIX "keyboard yielded: %u reports left to the event driver\n", fYieldedReports);
             fNextYieldLog = fNextYieldLog < 256u ? fNextYieldLog * 16u : fNextYieldLog + 4096u;
@@ -140,6 +143,7 @@ void SnapI2CHIDKeyboard::handleReport(const uint8_t *report, uint32_t len)
 
 void SnapI2CHIDKeyboard::releaseKeys()
 {
+    bzero(&fTypingState, sizeof(fTypingState));
     clock_get_uptime(&fNow);
 #if SNAP_I2C_HID_FNKEYS
     if (fFn.flags) {
@@ -154,6 +158,7 @@ void SnapI2CHIDKeyboard::suppress(const char *why)
 {
     if (fSuppressed)
         return;
+    fTypingState = fState;  /* a key held across handover is not a new press */
     IOLog(LOG_PREFIX "keyboard event service stops dispatching: %s opened the HID device\n", why);
     clock_get_uptime(&fNow);
 #if SNAP_I2C_HID_FNKEYS
@@ -181,6 +186,7 @@ void SnapI2CHIDKeyboard::resume()
 #if SNAP_I2C_HID_FNKEYS
     fFn.yielded = 0;
 #endif
+    bzero(&fTypingState, sizeof(fTypingState));
     fSuppressed = false;
 }
 

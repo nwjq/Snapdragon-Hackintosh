@@ -41,6 +41,25 @@ int main(void)
         assert(hid_kbd_translate(&state, keys, sizeof(keys), check_f14, NULL) == HID_KBD_EVENTS);
     hid_kbd_release_all(&state, check_f14, NULL);
     hid_kbd_release_all(&state, check_f14, NULL);
+    /* With system dispatch, observe new key-downs only. Keep the last good array on rollover. */
+    struct hid_kbd_state observer = {0};
+    uint8_t chord[9] = {HID_KBD_REPORT_KEYS, 2};
+    assert(!hid_kbd_observe_typing(&observer, chord, sizeof(chord)));
+    chord[3] = 4;
+    assert(!hid_kbd_observe_typing(&observer, chord, 8));
+    assert(hid_kbd_observe_typing(&observer, chord, sizeof(chord)));
+    assert(!hid_kbd_observe_typing(&observer, chord, sizeof(chord)));
+    chord[4] = 5;
+    assert(hid_kbd_observe_typing(&observer, chord, sizeof(chord)));
+    chord[3] = HID_KBD_ROLLOVER;
+    assert(!hid_kbd_observe_typing(&observer, chord, sizeof(chord)));
+    chord[3] = 5;
+    chord[4] = 0;
+    assert(!hid_kbd_observe_typing(&observer, chord, sizeof(chord)));
+    chord[3] = 0;
+    assert(!hid_kbd_observe_typing(&observer, chord, sizeof(chord)));
+    uint8_t consumer[3] = {HID_KBD_REPORT_CONSUMER, 0x70};
+    assert(!hid_kbd_observe_typing(&observer, consumer, sizeof(consumer)));
     assert(transitions == 2);
     return 0;
 }

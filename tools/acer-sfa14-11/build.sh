@@ -61,12 +61,11 @@ clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-hid-init.c "$hid/i2c-hid.c" "$h
 "$out/test-hid-init"
 clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-keyboard.c "$hid/hid-keyboard.c" -o "$out/test-keyboard"
 "$out/test-keyboard"
-if [[ "${X1E_TRACKPAD_TEST:-0}" == 1 ]]; then
-  clang -std=c11 -c "$hid/hid-ptp.c" -o "$out/test-hid-ptp.o"
-  clang -std=c11 -c "$hid/hid-mt2.c" -o "$out/test-hid-mt2.o"
-  clang++ -std=c++17 "$hid/test_trackpad.cpp" "$out/test-hid-ptp.o" "$out/test-hid-mt2.o" -o "$out/test-trackpad"
-  "$out/test-trackpad"
-fi
+# Run host regressions even when kernel-side synthetic input is disabled.
+clang -std=c11 -c "$hid/hid-ptp.c" -o "$out/test-hid-ptp.o"
+clang -std=c11 -c "$hid/hid-mt2.c" -o "$out/test-hid-mt2.o"
+clang++ -std=c++17 "$hid/test_trackpad.cpp" "$out/test-hid-ptp.o" "$out/test-hid-mt2.o" -o "$out/test-trackpad"
+"$out/test-trackpad"
 clang++ -std=c++17 tools/acer-sfa14-11/test-usb-ir.cpp -o "$out/test-usb-ir"
 "$out/test-usb-ir"
 clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"

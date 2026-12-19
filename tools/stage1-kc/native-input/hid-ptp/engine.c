@@ -360,7 +360,7 @@ static void process(struct hid_ptp_engine *e, const struct hid_ptp_contact *c, u
                 e->s_start = now;
                 e->s_max = e->s_press = e->s_scrolled = e->s_far = 0;
                 e->s_palm = t->palm;
-                e->s_typing = last_key && (last_key >= now || now - last_key < HID_PTP_TYPING_US);
+                e->s_typing = 0;
             } else if (ended_before(e, t->id)) {
                 e->stats.reused_ids++;
             }
@@ -449,6 +449,9 @@ static void process(struct hid_ptp_engine *e, const struct hid_ptp_contact *c, u
     }
     e->fingers = fingers;
     e->last_us = now;
+    /* A key-down can land between touch-down and lift, even without a motion frame. */
+    if (e->session && last_key && (last_key >= now || now - last_key < HID_PTP_TYPING_US))
+        e->s_typing = 1;
     if (!used)
         end_session(e, now, s);
 }

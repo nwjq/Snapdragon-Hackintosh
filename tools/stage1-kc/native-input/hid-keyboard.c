@@ -96,6 +96,20 @@ int hid_kbd_translate(struct hid_kbd_state *s, const uint8_t *r, uint32_t len,
     return HID_KBD_IGNORED;
 }
 
+static void note_typing(void *ctx, uint32_t page, uint32_t usage, uint32_t down)
+{
+    if (down && page == HID_KBD_PAGE_KEYBOARD && usage <= HID_KBD_MAX_KEY)
+        *(int *)ctx = 1;
+}
+
+int hid_kbd_observe_typing(struct hid_kbd_state *s, const uint8_t *report, uint32_t len)
+{
+    int pressed = 0;
+    if (report && len && report[0] == HID_KBD_REPORT_KEYS)
+        hid_kbd_translate(s, report, len, note_typing, &pressed);
+    return pressed;
+}
+
 void hid_kbd_release_all(struct hid_kbd_state *s, hid_kbd_emit_fn emit, void *ctx)
 {
     if (!s || !emit)

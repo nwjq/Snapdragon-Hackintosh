@@ -708,6 +708,7 @@ private:
     SnapI2CHIDBus *fBus = nullptr;
     OSString *fProductName = nullptr;
     struct hid_kbd_state fState;
+    struct hid_kbd_state fTypingState;  /* never used for dispatch */
     uint64_t fNow = 0;
     uint32_t fReports = 0, fTransitions = 0, fNextLog = 1, fLeds = 0, fLedRequests = 0;
     uint32_t fYieldedReports = 0, fNextYieldLog = 1;
