@@ -1,0 +1,10 @@
+--- a/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -308,4 +308,6 @@
+ const char *ArmDTPlatform::excludeList (void)
+ {
+-  return "()";
++  // publishNVRAM() already attached IODTNVRAM at /options. A second
++  // IOPlatformDevice would replace it in the device tree.
++  return "(options)";
+ }
