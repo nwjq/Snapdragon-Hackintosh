@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Reconcile the cached desktop timing with the Acer panel after wake.
-// Observe only actual display changes. Never poll or write user preferences.
+// Respond to display changes without writing user preferences.
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 static unsigned generation;
 
@@ -42,24 +43,26 @@ static CGError selectMode(CGDirectDisplayID d, CGDisplayModeRef mode)
     return CGCompleteDisplayConfiguration(c, kCGConfigureForSession);
 }
 
-// Stay at the physical refresh rate during the intermediate switch. Two
-// asynchronous DPU retimings in succession can complete out of order.
+static int refreshState(void)
+{
+    int state;
+    size_t len = sizeof(state);
+    return sysctlbyname("debug.x1e_acer_refresh", &state, &len, NULL, 0) ? -1 : state;
+}
+
+// Refresh AppKit without resizing the desktop. For a missed switch to
+// 1800x1125/60, first select the mode the panel is actually using.
 static CGDisplayModeRef intermediate(CGDisplayModeRef current, NSArray *modes,
                                      NSString *v, int state, bool staleAppKit)
 {
-    size_t width = CGDisplayModeGetWidth(current);
-    CGDisplayModeRef wider = NULL, narrower = NULL;
+    int hz = staleAppKit || state == 0 ? 60 : 120;
     for (id item in modes) {
         CGDisplayModeRef m = (__bridge CGDisplayModeRef)item;
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
         if (CGDisplayModeGetPixelWidth(m) != w * 2 || CGDisplayModeGetPixelHeight(m) != h * 2 ||
-            lround(CGDisplayModeGetRefreshRate(m)) != (state == 2 ? 120 : 60)) continue;
+            lround(CGDisplayModeGetRefreshRate(m)) != hz) continue;
         if (staleAppKit) {
-            // A no-op selection leaves the old AppKit interval cached. Prefer
-            // the next wider desktop to avoid shrinking existing windows.
-            if (w == width || w * 5 != h * 8) continue;
-            if (w > width && (!wider || w < CGDisplayModeGetWidth(wider))) wider = m;
-            if (w < width && (!narrower || w > CGDisplayModeGetWidth(narrower))) narrower = m;
+            if (w == CGDisplayModeGetWidth(current) && h == CGDisplayModeGetHeight(current)) return m;
         } else if (state == 2) {
             if (largest(m, 120)) return m;
         } else if (![v hasPrefix:@"3600x2250 "] &&
@@ -67,16 +70,15 @@ static CGDisplayModeRef intermediate(CGDisplayModeRef current, NSArray *modes,
             return m;
         }
     }
-    return wider ?: narrower;
+    return NULL;
 }
 
 static void check(CGDirectDisplayID d)
 {
     static bool correcting;
     if (correcting || !CGDisplayIsBuiltin(d) || !CGDisplayIsActive(d) || CGDisplayIsAsleep(d)) return;
-    int state = -1;
-    size_t len = sizeof(state);
-    if (sysctlbyname("debug.x1e_acer_refresh", &state, &len, NULL, 0) || (state != 0 && state != 2)) return;
+    int state = refreshState();
+    if (state != 0 && state != 2) return;
     CGDisplayModeRef m = CGDisplayCopyDisplayMode(d);
     if (!m) return;
     bool stale = false;
@@ -96,7 +98,19 @@ static void check(CGDirectDisplayID d)
             if (other) {
                 correcting = true;
                 CGError err = selectMode(d, other);
-                if (!err) err = selectMode(d, m);
+                if (!err) {
+                    // Switching to 60 Hz verifies the panel for 300 ms. At the
+                    // largest size the OS can reuse its cached 60 Hz mode, so
+                    // the driver may already be idle at 120 Hz.
+                    for (int i = 0; i < 50 && refreshState() == 1; ++i) usleep(20000);
+                    CGDisplayModeRef active = CGDisplayCopyDisplayMode(d);
+                    if (active && CGDisplayModeGetIODisplayModeID(active) == CGDisplayModeGetIODisplayModeID(other) &&
+                        !CGDisplayIsAsleep(d))
+                        err = selectMode(d, m);
+                    else
+                        err = kCGErrorCannotComplete;
+                    if (active) CGDisplayModeRelease(active);
+                }
                 NSLog(@"Acer %@ restore: %d, %@", stale ? @"AppKit" : @"1800x1125/60", err, viewport());
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
                                dispatch_get_main_queue(), ^{ correcting = false; });
