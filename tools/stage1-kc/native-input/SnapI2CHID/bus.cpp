@@ -643,8 +643,8 @@ void SnapI2CHIDBus::step(bool fromIrq)
             if (fDev->consecutive_errors) {
                 fTimer->setTimeoutUS(wake);
             } else if (fAttention && attention(this)) {
-                /* FIFO still asserting attention: drain quickly before re-arming level IRQ. */
-                fTimer->setTimeoutUS(500u);
+                /* Only a productive FIFO warrants a fast follow-up. */
+                fTimer->setTimeoutUS(fDev->input_stalled ? fCfg.poll_us : 500u);
             } else {
                 mgr.core.armSlot(fIrqSlot, ioNowUs(this));
                 const bool needsFastTick =

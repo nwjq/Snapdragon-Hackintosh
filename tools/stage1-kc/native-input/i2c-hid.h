@@ -154,7 +154,8 @@ struct i2c_hid_dev {
     int last_result;                 /* last geni_i2c result */
     uint64_t reset_at_us;
     uint32_t init_errors, consecutive_errors, reinits;
-    uint8_t have_desc, have_rdesc, published, reserved;
+    uint8_t have_desc, have_rdesc, published;
+    uint8_t input_stalled;           /* read completed without a usable input report */
     uint8_t desc_raw[I2C_HID_DESC_BYTES];
     struct i2c_hid_desc desc;
     uint32_t rdesc_len;

@@ -10,6 +10,8 @@ static uint8_t data[I2C_HID_DESC_BYTES] = {
 static uint8_t report[] = {5,1,9,6,0xa1,1,5,7,9,4,0x75,1,0x95,1,0x81,2,0xc0};
 static unsigned int reads, selected, input_reads;
 static int pending;
+static uint16_t length = 3;
+static unsigned good_prefix;
 static int asserted(void *ctx) { (void)ctx; return pending != 0; }
 int geni_i2c_write(struct geni_i2c *c, uint8_t addr, const uint8_t *p, uint32_t n, int stretch)
 {
@@ -25,8 +27,9 @@ int geni_i2c_read(struct geni_i2c *c, uint8_t addr, uint8_t *p, uint32_t n)
             return GENI_I2C_NACK;
         assert(pending > 0);
         --pending;
-        p[0] = 3;
-        p[1] = 0;
+        uint16_t size = input_reads <= good_prefix ? 3 : length;
+        p[0] = (uint8_t)size;
+        p[1] = (uint8_t)(size >> 8);
         p[2] = pending & 1;
         return 0;
     }
@@ -98,6 +101,33 @@ int main(void)
     pending = cfg.max_reads_per_tick + 1;
     assert(i2c_hid_drain(&dev) == cfg.poll_us && pending == 0);
     assert(dev.stats.reports == cfg.max_reads_per_tick + 1 && !dev.consecutive_errors);
+
+    // Holding attention without a usable frame must not monopolize the shared bus.
+    const uint16_t invalid[] = {0, 2, 0xffff, 1, 33, 4};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        length = invalid[i];
+        pending = 20;
+        input_reads = 0;
+        assert(i2c_hid_drain(&dev) == cfg.poll_us);
+        assert(input_reads == 1 && pending == 19 && dev.input_stalled);
+        assert(!dev.consecutive_errors && dev.state == I2C_HID_S_RUNNING);
+    }
+    assert(dev.stats.empty == 2 && dev.stats.bogus == 1);
+    assert(dev.stats.bad_length == 2 && dev.stats.wrong_size == 1);
+    // Stop at the first empty frame even after useful data in the same group.
+    pending = 20;
+    input_reads = 0;
+    good_prefix = 2;
+    length = 0;
+    unsigned delivered = dev.stats.reports;
+    assert(i2c_hid_drain(&dev) == cfg.poll_us && dev.input_stalled);
+    assert(input_reads == 3 && dev.stats.reports == delivered + 2);
+    good_prefix = 0;
+    // A full valid burst can still drain up to four groups in one IRQ.
+    length = 3;
+    pending = 4 * cfg.max_reads_per_tick + 1;
+    assert(i2c_hid_drain(&dev) == cfg.poll_us && pending == 1 && !dev.input_stalled);
+    assert(i2c_hid_drain(&dev) == cfg.poll_us && !pending);
 
     input_reads = 0;
     pending = -1;

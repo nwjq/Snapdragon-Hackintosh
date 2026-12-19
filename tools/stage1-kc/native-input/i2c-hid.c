@@ -430,6 +430,7 @@ static uint32_t step_rdesc(struct i2c_hid_dev *d)
 
 static uint32_t step_running(struct i2c_hid_dev *d)
 {
+    d->input_stalled = 0;
     for (uint32_t i = 0; i < d->cfg.max_reads_per_tick; i++) {
         struct i2c_hid_input in;
         int r;
@@ -487,6 +488,9 @@ static uint32_t step_running(struct i2c_hid_dev *d)
             d->rejected_len = d->desc.max_input;
             break;
         }
+        /* An empty or invalid frame is not a bus error. Yield the shared
+         * controller even if the device keeps its attention line asserted. */
+        d->input_stalled = 1;
         break;
     }
     return d->cfg.poll_us;
@@ -541,7 +545,7 @@ uint32_t i2c_hid_drain(struct i2c_hid_dev *d)
         wake = step_running(d);
         /* A held GPIO after a NACK must not spend the retry budget in one
          * interrupt, or run DESC / POWER_ON before the reinit delay. */
-        if (d->state != I2C_HID_S_RUNNING || d->consecutive_errors)
+        if (d->state != I2C_HID_S_RUNNING || d->consecutive_errors || d->input_stalled)
             break;
     }
     return wake;
