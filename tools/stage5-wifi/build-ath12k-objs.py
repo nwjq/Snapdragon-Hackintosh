@@ -25,6 +25,7 @@ SRC = ROOT / "build/ath12k/src"
 OBJ = ROOT / "build/ath12k/obj"
 CLANG = os.environ.get("CLANG", "clang-23")
 AWDL_UNIT = "src/nw_awdl_bridge.c"
+MAINLINE_UNIT = "src/nw_mainline.c"
 WMI_UNIT = "ath12k:wmi.c"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 
@@ -110,13 +111,40 @@ def scan_priority_source(source):
     return text.replace(event, assign + "\n\t" + event)
 
 
+def wake_scan_source(source):
+    # Keep pending scan requests in the existing queue while WMI is down.
+    # Returning success to the supplicant here loses the first wake scan.
+    text = source.read_text()
+    anchor = '  if (pending.operation) {'
+    include = '#include "lx_pci.h"'
+    if text.count(anchor) != 1 or text.count(include) != 1:
+        raise ValueError("unexpected mainline control queue")
+    gate = """  if (pending.operation == NW_CONTROL_SCAN_REQUEST && scan_dev && scan_dev->ieee80211_ptr) {
+    struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(scan_dev->ieee80211_ptr->wiphy);
+    if (hw && hw->priv) {
+      struct ath12k_base *ab = ath12k_ah_to_ar(hw->priv, 0)->ab;
+      if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
+          test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags)) {
+        memzero_explicit(&pending, sizeof(pending));
+        nw_mainline_poll();
+        return;
+      }
+    }
+  }
+"""
+    return text.replace(include, include + '\n#include "ath12k-src/core.h"').replace(anchor, gate + anchor)
+
+
 def compile_one(j):
     source, dest, extra = j
     unit = [str(source)]
     contents = None
-    if source in (SRC / AWDL_UNIT, SRC / "out/ath12k-src/wmi.c"):
+    if source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / "out/ath12k-src/wmi.c"):
         try:
-            contents = patched_bridge(source) if source == SRC / AWDL_UNIT else scan_priority_source(source)
+            if source == SRC / MAINLINE_UNIT:
+                contents = wake_scan_source(source)
+            else:
+                contents = patched_bridge(source) if source == SRC / AWDL_UNIT else scan_priority_source(source)
         except ValueError as error:
             return str(error)
         unit = ["-x", "c", "-"]
@@ -228,7 +256,7 @@ def build(incremental):
     objects = [str(dest) for _, dest, _ in jobs]
     if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
         if all(dest.is_file() or source == SRC / AWDL_UNIT for source, dest, _ in jobs):
-            return refresh_unit(AWDL_UNIT) or refresh_unit(WMI_UNIT)
+            return refresh_unit(AWDL_UNIT) or refresh_unit(WMI_UNIT) or refresh_unit(MAINLINE_UNIT)
     patch_bhie_hooks()
     patch_reg_freq_range()
     patch_dp_peer_id_zero()
