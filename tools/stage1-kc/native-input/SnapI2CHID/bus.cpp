@@ -313,6 +313,22 @@ void SnapI2CHIDBus::unregisterSleepHooks()
     if (gHidSleepListLock) IOLockUnlock(gHidSleepListLock);
 }
 
+/* A reset can drop the matching key-up or final touch report. Run after
+ * queued reports and outside the shared GENI lock on the device work loop. */
+void SnapI2CHIDBus::releaseInputState()
+{
+    if (fKeyboardStarted)
+        fKeyboardStarted->releaseKeys();
+    if (fPointer)
+        fPointer->releaseButtons();
+    if (fMT && fMT->needsTick()) {
+        fMT->reset();
+        // The poll timer can stop here. Finish BREAK, OUT and the empty frame now.
+        for (unsigned i = 0; i < 3 && fMT->needsTick(); ++i)
+            fMT->frame(nullptr, 0, 0, 0, 0);
+    }
+}
+
 IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, void *)
 {
     auto *self = static_cast<SnapI2CHIDBus *>(owner);
@@ -322,8 +338,7 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
     __atomic_store_n(&self->fSystemSuspended, true, __ATOMIC_RELEASE);
     if (self->fTimer)
         self->fTimer->cancelTimeout();
-    if (self->fKeyboardStarted)
-        self->fKeyboardStarted->releaseKeys();
+    self->releaseInputState();
     {
         /* Unconditional barrier under leaf gGeniBusLock: wait for any in-flight request()
          * to finish GENI I2C before sleep, drain asserted attention, and discard pre-sleep reports. */
@@ -730,6 +745,8 @@ void SnapI2CHIDBus::noteState()
     if (fDev->state == fLastState)
         return;
     fLastState = fDev->state;
+    if (previous == I2C_HID_S_RUNNING)
+        releaseInputState();
     IOLog(LOG_PREFIX "addr 0x%02x %s -> %s at %llu ms\n", fCfg.address,
           previous == ~0u ? "start" : i2c_hid_state_name(previous), i2c_hid_state_name(fDev->state),
           (ioNowUs(this) - fStartUs) / 1000u);

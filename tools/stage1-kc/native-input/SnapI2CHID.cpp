@@ -438,6 +438,7 @@ private:
 
     void step(bool fromIrq = false);
     void flushPendingReports();
+    void releaseInputState();
     void syncIrqMode(uint64_t nowUs);
     void publishIrqTelemetry(bool force = false);
 #if SNAP_I2C_HID_LATENCY
