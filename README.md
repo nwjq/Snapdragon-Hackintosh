@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>在骁龙 X Elite 笔记本上，从 UEFI 直接启动 macOS 27</b><br>
-  联想 Yoga Slim 7x · X1E-78-100 · 12 核 Oryon · Adreno X1-85 · macOS 27.3（26C60）
+  宏碁 SFA14-11 · X1E-78-100 · 32 GB · 1 TB · macOS 27.3（26C62）
 </p>
 
 <p align="center">
@@ -14,8 +14,9 @@
 </p>
 
 <p align="center">
-  <a href="https://apple.sqlsec.com/">官网</a> ·
-  <a href="docs/zh-CN/install.md">安装教程</a> ·
+  <a href="MILESTONES.md">宏碁适配里程碑</a> ·
+  <a href="https://apple.sqlsec.com/">上游官网</a> ·
+  <a href="docs/zh-CN/install.md">Yoga 安装教程</a> ·
   <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
   <a href="docs/zh-CN/architecture.md">工作原理</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a>
@@ -26,7 +27,11 @@
 > [!WARNING]
 > 这是实验性软件，按现状提供。安装可能导致设备无法启动或数据丢失，请先备份，只在备用机上尝试。本项目由社区独立开展，开源、非营利，与 Apple、高通、联想均无隶属关系。项目**不分发**任何 Apple 系统文件和高通、联想固件。
 
-[宏碁 SFA14-11 分支的实测结果、重建与回退](docs/zh-CN/acer-sfa14-11.md)
+## 宏碁 SFA14-11
+
+**已从内置 NVMe 进入加速桌面，外接键鼠和内置 Wi-Fi 通过实测。** 下一步是远程诊断和内置输入。查看[适配里程碑与自动化能力](MILESTONES.md)及[实机基线、重建与回退](docs/zh-CN/acer-sfa14-11.md)。
+
+下文保留上游 Yoga Slim 7x 的技术说明、成绩和安装流程。宏碁使用不同的屏幕、相机、启动配置和磁盘布局，请以本分支文档为准。
 
 ## 这是什么
 
@@ -49,7 +54,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 
 流畅度：在 Safari 起始页拖动带毛玻璃效果的窗口，平均 **90.02 FPS**，1% low 87.58 FPS，0% 的帧超过 16 ms。同时启动地图和照片时拖窗平均 **86.35 FPS**。GPU 显存带宽 **97 GB/s**，CPU 内存带宽 **115 GB/s**（与 Win11 持平）。测试方法和逐版本优化见[跑分与优化](docs/zh-CN/benchmarks.md)。
 
-## 硬件支持
+## 上游 Yoga 硬件支持
 
 | 功能 | 状态 | 说明 |
 | --- | :---: | --- |
@@ -75,7 +80,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 
 ✅ 已在实机验证 · 🔧 调试中 · ⏳ 待验证。目前只在 Yoga Slim 7x（83ED，32 GB）上验证过，其他骁龙 X 机型尚未确认兼容。
 
-## 快速开始
+## 上游 Yoga 快速开始
 
 完整步骤见 **[安装教程](docs/zh-CN/install.md)**。大致流程如下：
 
