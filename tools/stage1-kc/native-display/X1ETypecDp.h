@@ -1615,7 +1615,7 @@ static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, ui
     return true;
 }
 
-static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
+static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts, uint32_t cursorSpace = 0)
 {
     if (opts & (kIndependentFetch | kRetiming)) return;
     if (!(opts & kMirOptCursor) || (opts & (kMirOptDma1 | kMirOptBorderOnly))) return;
@@ -1626,7 +1626,10 @@ static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
     const uint32_t outputSize = mdp[(kMdpVig3 + kSsppOutSize) / 4u];
     const uint32_t halves = (opts & kMirOptDualFetch) ? 2u : 1u;
     const uint32_t offset = mdp[((halves == 2u ? kMdpVig2 : kMdpVig3) + kSsppSrcXy) / 4u];
-    const uint32_t srcWidth = (sourceSize & 0xffffu) * halves, srcHeight = sourceSize >> 16;
+    // A hardware cursor can be downstream of the internal panel scaler.
+    const uint32_t srcWidth = cursorSpace ? cursorSpace & 0xffffu : (sourceSize & 0xffffu) * halves;
+    const uint32_t srcHeight = (cursorSpace ? cursorSpace : sourceSize) >> 16;
+    const uint32_t origin = mdp[((halves == 2u ? kMdpVig2 : kMdpVig3) + kSsppOutXy) / 4u];
     const uint32_t width = (outputSize & 0xffffu) * halves, height = outputSize >> 16;
     if (!srcWidth || !srcHeight || !width || !height) return;
     const uint32_t pos = inner[kSsppOutXy / 4u];
@@ -1657,17 +1660,35 @@ static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
         outer[kSsppImgSize / 4u] = inner[kSsppImgSize / 4u];
         outer[kSsppSrcXy / 4u] = inner[kSsppSrcXy / 4u] + (clipTop << 16) + clipLeft;
         outer[kSsppOutSize / 4u] = size;
-        outer[kSsppOutXy / 4u] = (destTop << 16) | destLeft;
+        outer[kSsppOutXy / 4u] = origin + ((destTop << 16) | destLeft);
         for (uint32_t channel = 0; channel < 3u; ++channel)
             outer[(0x108u + channel * 0x10u) / 4u] = size;
     }
     dpuExternalCursorLayer(mdp, opts, show);
 }
 
+static inline void dpuMirrorRect(volatile uint32_t *mdp, uint32_t pipe, uint32_t srcSize, uint32_t image,
+                                 uint32_t srcXy, uint32_t outSize, uint32_t outXy)
+{
+    auto W = [&](uint32_t off, uint32_t v) { mdp[off / 4u] = v; };
+    W(pipe + kSsppSrcSize, srcSize);
+    W(pipe + kSsppImgSize, image);
+    W(pipe + kSsppSrcXy, srcXy);
+    W(pipe + kSsppOutSize, outSize);
+    W(pipe + kSsppOutXy, outXy);
+    if (pipe != kMdpDma1) dpuMirrorScaler(mdp, pipe, srcSize, outSize);
+    for (uint32_t c = 0; c < 3u; ++c) {            /* SW pixel extension: none, fetch the rectangle */
+        W(pipe + 0x100u + 0x10u * c, 0u);
+        W(pipe + 0x104u + 0x10u * c, 0u);
+        W(pipe + 0x108u + 0x10u * c, srcSize);
+    }
+}
+
 /* Programs the external mirror and starts the selected timing engine.
  * mdp: MDP 0x0AE01000 words, vbif: 0x0AEB0000 words (may be null). */
 static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vbif, const VideoMode &m,
-                                   uint32_t opts, MirrorReport &rep, const DpHardware &hw = kDpPorts[0])
+                                   uint32_t opts, MirrorReport &rep, const DpHardware &hw = kDpPorts[0],
+                                   uint32_t fittedWidth = 0)
 {
     auto R = [&](uint32_t off) -> uint32_t { return mdp[off / 4u]; };
     auto W = [&](uint32_t off, uint32_t v) { mdp[off / 4u] = v; };
@@ -1694,13 +1715,15 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
     /* UEFI source split leaves VIG_0 IMG_SIZE at 0 and fetches the left half (SRC_SIZE 1472x1840): the scanned-out
      * image is then twice VIG_0's source width (5.43 live dump). */
     rep.imgSize = R(kMdpVig0 + kSsppImgSize);
-    if ((rep.imgSize & 0xFFFFu) == 0u || (rep.imgSize >> 16) == 0u) {
+    // With a fixed-pitch workspace the live split identifies the visible rectangle.
+    if (fittedWidth || (rep.imgSize & 0xFFFFu) == 0u || (rep.imgSize >> 16) == 0u) {
         const uint32_t src = R(kMdpVig0 + kSsppSrcSize);
         rep.imgSize = ((src >> 16) << 16) | ((src & 0xFFFFu) * 2u);
     }
     const uint32_t imgW = rep.imgSize & 0xFFFFu, imgH = rep.imgSize >> 16;
     dpuMirrorCrop(imgW, imgH, m.hdisplay, m.vdisplay, !(opts & kMirOptCropOrigin), rep.sx, rep.sy, rep.w, rep.h);
-    const bool scale = !dma && (opts & kMirOptScale) && dpuMirrorFit(imgW, imgH, m.hdisplay, m.vdisplay);
+    const bool scale = !dma && (opts & kMirOptScale) &&
+                       (fittedWidth || dpuMirrorFit(imgW, imgH, m.hdisplay, m.vdisplay));
     if (scale) {
         rep.sx = rep.sy = 0u;
         rep.w = imgW;
@@ -1708,7 +1731,8 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
     }
     const uint32_t pipeCount = dual ? 2u : 1u;
     const uint32_t srcWidth = rep.w / pipeCount;
-    const uint32_t dstWidth = (scale ? m.hdisplay : rep.w) / pipeCount;
+    const uint32_t left = fittedWidth ? (m.hdisplay - fittedWidth) / 2u : 0u;
+    const uint32_t dstWidth = (fittedWidth ? fittedWidth : scale ? m.hdisplay : rep.w) / pipeCount;
     const uint32_t srcSize = (rep.h << 16) | srcWidth;
     const uint32_t outSize = ((scale ? uint32_t(m.vdisplay) : rep.h) << 16) | dstWidth;
     for (uint32_t part = 0; !borderOnly && part < pipeCount; ++part) {
@@ -1717,17 +1741,8 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
         for (uint32_t off : kSsppFetchRegs) W(pipe + off, R(kMdpVig0 + off));
         if (!(opts & kMirOptNoQos))
             for (uint32_t off : kSsppQosRegs) W(pipe + off, R(kMdpVig0 + off));
-        W(pipe + kSsppSrcSize, srcSize);
-        W(pipe + kSsppImgSize, rep.imgSize);
-        W(pipe + kSsppSrcXy, (rep.sy << 16) | (rep.sx + part * srcWidth));
-        W(pipe + kSsppOutSize, outSize);
-        W(pipe + kSsppOutXy, part * dstWidth);
-        if (!dma) dpuMirrorScaler(mdp, pipe, srcSize, outSize);
-        for (uint32_t c = 0; c < 3u; ++c) {            /* SW pixel extension: none, fetch the rectangle */
-            W(pipe + 0x100u + 0x10u * c, 0u);
-            W(pipe + 0x104u + 0x10u * c, 0u);
-            W(pipe + 0x108u + 0x10u * c, srcSize);
-        }
+        dpuMirrorRect(mdp, pipe, srcSize, rep.imgSize, (rep.sy << 16) | (rep.sx + part * srcWidth),
+                      outSize, left + part * dstWidth);
     }
 
     /* LM_2: LM_0's blend configuration, full-width output, left mixer */
