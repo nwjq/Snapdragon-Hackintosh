@@ -20,7 +20,7 @@
 
 运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-m4.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第十项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
 
-可选的 Hexagon 试验使用 `ACER_CDSP=1 bash tools/acer-sfa14-11/build.sh`，单独生成 `Payloads/acer-dsp.macho` 和配套文件。普通构建保持关闭。两种内核均已在控制端重建，分别包含 104 和 105 项。加载前在宏碁准备本机的 CDSP 固件，沿用音频固件目录链接。
+可选的 Hexagon 试验使用 `ACER_CDSP=1 bash tools/acer-sfa14-11/build.sh`，单独生成 `Payloads/acer-dsp.macho` 和配套文件。菜单第十二项使用这套独立文件，普通构建保持关闭。两种内核均已在控制端重建，分别包含 104 和 105 项。加载前在宏碁准备本机的 CDSP 固件，沿用音频固件目录链接。
 
 在控制端用 `bash tools/cdsp-npu/build.sh` 构建 macOS 服务，再用 `ZIG=/path/to/zig bash tools/acer-sfa14-11/build-hexagon.sh` 交叉编译 DSP 模块。实测 Zig 0.15.2。26C62 的运行时安装脚本仅接受宏碁设备树和对应的固件目录。保留上游 IOSurface 内核版本检查。构建成功不计入 F11。
 
@@ -161,6 +161,10 @@ xcrun clang++ -arch arm64 -O2 -std=c++17 -fobjc-arc -framework Metal -framework 
 ### F11 实况文本
 
 **未通过。** 在照片中可看清中英文样图，拖动未选中文字。对同一图片分别用 Vision 默认模式和 CPU 模式识别，均返回 unknownError，日志显示文字检测和方向校正模型编译失败，E5RT 报错 11。临时打开内核的 ANE 兼容标识，两个测试均读到了新标识，仍无法识别，已恢复原值。
+
+**Hexagon 试验。** 第十二项使用宏碁自有驱动包，固件、设备树与 CDSP 文件夹按同一版本部署。较早的 c2-00051 能完成通信，调用 apps_mem 返回 5，推理模块加载失败。换成 c1-00046 后，服务报告架构 0x73、HMX 可用、VTCM 8192 KB。长测中出现超时，已停止测试并恢复系统服务。
+
+第一次启动沿用第十一项设备树，漏掉了 arm-io/ane，系统日志仍报 ANECompiler 不支持当前架构。调整后构建脚本同时核对驱动和设备树，试验包需一并更新 .adt。识别成功与计算加速分别验证。
 
 ### B10 内屏背光
 

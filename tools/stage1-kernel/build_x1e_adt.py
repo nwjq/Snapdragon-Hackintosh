@@ -337,7 +337,8 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ],
     )
     devices = [intc_node, gpu_node, kbd_node, tpd_node, bt_node]
-    if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
+    if (os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control")
+            or os.environ.get("ACER_CDSP") == "1"):
         devices.append(adt_node(
             "ane",
             properties=[

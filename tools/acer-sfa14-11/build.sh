@@ -61,6 +61,11 @@ root, end = v['parse_adt_node'](adt)
 assert end == len(adt) and root['props']['model'].rstrip(b'\0') == b'Mac16,8'
 assert root['props']['target-sub-type'].rstrip(b'\0') == b'J614sAP'
 nodes = root['children']
+ane = nodes['arm-io']['children'].get('ane')
+assert (ane is not None) == (sys.argv[2] == '1')
+if ane:
+    assert ane['props']['compatible'].rstrip(b'\0') == b'ane,t8132'
+    assert int.from_bytes(ane['props']['ane-type'], 'little') == 0xd0
 assert nodes['chosen']['children']['memory-map']['props']['GpuAddon'] == bytes(16)
 assert not {'partially-occluded-display', 'front-cam-offset-from-center', 'oled-display',
             'has-round-cornered-mac-display', 'supports-burnin-mitigation'} & nodes['product']['props'].keys()
