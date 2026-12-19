@@ -30,6 +30,8 @@ cp tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp "$out/NVMeAcer.cpp"
 cp tools/stage1-kc/build-kc-x1e.sh "$out/build.sh"
 git apply --directory="$out" tools/acer-sfa14-11/board.patch
 python3 tools/acer-sfa14-11/test-display.py
+clang -std=c11 tools/acer-sfa14-11/test-ptp.c tools/stage1-kc/native-input/hid-ptp.c -o "$out/test-ptp"
+"$out/test-ptp"
 clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"
 "$out/test-pwm"
 clang++ -std=c++17 tools/acer-sfa14-11/test-panel.cpp -o "$out/test-panel"

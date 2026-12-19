@@ -208,7 +208,10 @@ int hid_ptp_layout(const uint8_t *d, uint32_t len, struct hid_ptp_layout *out)
         } else if (tag == 0x8 || tag == 0xb || tag == 0x9) { /* Input, Feature, Output */
             uint32_t id = g.id, total = g.size * g.count;
             uint16_t *bits = tag == 0x8 ? p->in_bits : tag == 0xb ? p->feat_bits : NULL;
-            uint32_t limit = tag == 0x8 ? MAX_INPUT_BITS : MAX_FEATURE_BITS;
+            /* Track all feature offsets without wrapping. The SFA14-11 has a separate
+             * 1026-byte vendor feature. Apply the PTP limit only to IDs we use,
+             * after all collections contributing to each report have been seen. */
+            uint32_t limit = tag == 0x8 ? MAX_INPUT_BITS : UINT16_MAX;
             if (!depth || !g.size || g.size > 4096u || g.count > 4096u || id >= MAX_IDS)
                 return HID_PTP_MALFORMED;
             if (bits && (uint32_t)bits[id] + total > limit)
@@ -319,9 +322,14 @@ int hid_ptp_layout(const uint8_t *d, uint32_t len, struct hid_ptp_layout *out)
     {
         struct hid_ptp_feature *fs[6] = {&l->input_mode, &l->surface_switch, &l->button_switch,
                                          &l->contact_max, &l->pad_type, &l->blob};
-        for (uint32_t i = 0; i < 6; i++)
-            if (fs[i]->report_id)
-                fs[i]->report_bytes = (uint16_t)((p->feat_bits[fs[i]->report_id] + 7u) / 8u + 1u);
+        for (uint32_t i = 0; i < 6; i++) {
+            uint8_t id = fs[i]->report_id;
+            if (!id)
+                continue;
+            if (p->feat_bits[id] > MAX_FEATURE_BITS)
+                return HID_PTP_MALFORMED;
+            fs[i]->report_bytes = (uint16_t)((p->feat_bits[id] + 7u) / 8u + 1u);
+        }
     }
     if (l->input_mode.report_bytes < 2u)
         return HID_PTP_NO_INPUT_MODE;

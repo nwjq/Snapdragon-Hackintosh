@@ -95,9 +95,11 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
 
 M4 Pro 配置下，亮度键实测 11% → 17% → 11%，内置无线直连 HTTPS 200，Metal 可用。复跑 FP16 图层、sinpi、图层链、回调顺序和提交等待五项测试，均通过。移除两个试验项后重启，自动选中第十一项。再次登录，仍为 Mac16,8、1512×945 点，顶部暗像素数仍为 0，直连 HTTPS 200。
 
-### 尚未通过的检查
+### B02、B05–B09 内置输入
 
-- B02、B05 系统已枚举 I²C 键盘和触控板，尚未验证实键、手势和连续操作。
+内置 I²C 键盘已枚举，待验证实键。触控板描述符末尾有独立的 1026 字节厂商特性报告（ID 12）。原解析器因此拒绝整个描述符，系统只挂载通用 HID 设备。改为仅对 PTP 使用的特性报告执行 1024 字节上限，同一 ID 跨集合累加。用本机 625 字节描述符复测，解析到 113 × 76 mm、5 个触点、30 字节输入报告，模式切换使用 ID 7。
+
+测试内核上，SnapI2CHIDMultitouch 挂载 AppleMultitouchTrackpadHIDEventDriver 和 AppleMultitouchDevice，系统设置出现点按、滚动缩放和更多手势三页。空闲时 X1ETrackpad 报告 native=1、failed=0、ptp=0。尚未采到实指输入，定位、滚动、捏合、多指手势及防误触均待实测。
 
 ### B01 首次登录排查
 
