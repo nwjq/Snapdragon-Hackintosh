@@ -236,3 +236,13 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 **未通过。** Ubuntu 在 a200000.usb 下识别到 480 Mb/s 的 Sunplus PC Camera（1bcf:28c4），uvcvideo 绑定了两个接口。它独占 USB 2.0 控制器，和 USB-A 集线器、控制端 iPhone 无关。
 
 在独立试验项用 `acer-uvc=1` 探测第五条总线。实机读到 PORTSC=0x20206e1，端口有连接且供电。初次注册 3 个中断，改成单中断后再次启动，内核仅注册中断 0。两次 AppleUSBXHCI 均提示硬件只有 1 个 interrupter，驱动要求 3 个。IOUSB 树没有第五条总线，系统报告也没有摄像头。后续需解决单事件环的主机控制器支持。默认启动不启用这项探测。
+
+### F09 4K 播放和 F10 硬件导出
+
+在控制端运行 `bash tools/acer-sfa14-11/build-video.sh`，把生成的 `build/acer-sfa14-11-video` 目录和宏碁原机的 `qcvss8380.mbn` 传到宏碁。在这个目录中执行 `sudo bash install-video.sh ./qcvss8380.mbn`。安装器复用音频固件目录，通过 launchd 启动仓库的 VideoToolbox 服务。停止服务可用 `sudo launchctl bootout system/com.x1e.vt-encoderd`，重启后会再次加载。
+
+实测前，系统能播放网页视频，VPU 仍空闲，VideoToolbox 的 host 和 dec 均为 0。装入原机固件后，VPU 自检 20 帧通过，服务接入后 host 和 dec 均为 1。重新执行安装脚本后能恢复服务。用 `sysctl debug.x1e_vpu_status debug.x1e_vtpv_status` 读取计数，配合 `/var/log/x1e-vt-encoderd.log` 核对编解码会话。
+
+**F10 通过。** AVAssetExportSession 使用 HEVC 3840×2160 预设，将本地 90 秒 H.264 样片转为 HEVC。耗时 45.46 秒，视频 30 fps，音频和视频均为 90 秒。VPU 编码计数从 20 到 2720，日志记录输入和输出均为 2700 帧，丢帧 0。成片在宏碁上从头播到尾，HEVC 硬件解码计数从 5400 到 8100。
+
+**F09 通过。** 用 AVPlayer 持续播放 3840×2160、30 fps 的原片和成片。AVPlayerItemVideoOutput 均取得连续 2700 帧，视频时间戳与播放器时钟偏差的第 99 百分位分别为 8.05 和 7.09 毫秒。每两秒闪白三帧并播放 100 毫秒短音。两次都检出 45 次闪白和 45 次短音，音画起点在媒体时间线上的最大偏差小于 0.05 毫秒。VPU 服务的 drop 和 err 均为 0。以上是播放器输出和文件时间戳的测量，未测面板扫描和扬声器的物理延迟。
