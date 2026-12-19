@@ -53,17 +53,29 @@ constexpr bool validPresets() {
 }
 static_assert(validPresets(), "unsupported GOP canvas");
 
-inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned stride = 0, bool resize = false)
+inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned stride = 0, bool resize = false,
+                             unsigned left = 0x100002d, unsigned right = 0x100002d, bool flip = false)
 {
     auto reg = [mdp](unsigned offset) -> volatile uint32_t & { return mdp[offset / 4]; };
     constexpr unsigned flush = 0x15018, half = (height << 16) | (width / 2);
-    if (reg(flush) || reg(0x15000) != 0x100002d || reg(0x15004) != 0x100002d ||
+    if (flip)
+        for (unsigned i = 0; i < 40 && reg(flush); ++i) IOSleep(1);
+    if (reg(flush) || reg(0x15000) != left || reg(0x15004) != right ||
         reg(0x44004) != half || reg(0x45004) != half)
         return "unexpected mixer";
 
     if (!stride) stride = canvas.stride();
     if (stride < canvas.stride() || stride > largest.stride() || canvas.h > largest.h)
         return "invalid canvas";
+    // Preserve the live linear slot and its pitch across a viewport switch.
+    unsigned addr = base;
+    if (resize && flip && reg(0x4014) != base) {
+        addr = reg(0x4014);
+        stride = reg(0x4024);
+        if (addr < 0x10000000 || addr >= 0x18000000 || (addr & 0x1ffffff) ||
+            stride < largest.stride() || stride > (32u << 20) / largest.h)
+            return "unexpected slot";
+    }
     const bool scale = canvas.w != width;
     const uint32_t src = (canvas.h << 16) | (canvas.w / 2);
     // QSEED 3.3 RGB bilinear filter, 21 fractional bits. Identical phase
@@ -86,7 +98,7 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned str
         for (unsigned j = 0; j < count; ++j)
             saved[i][j] = reg(p + settings[j].offset);
         if (resize) {
-            if (reg(p+12) != half || reg(p+16) != i*1280 || reg(p+20) != base ||
+            if (reg(p+12) != half || reg(p+16) != i*1280 || reg(p+20) != addr ||
                 reg(p+36) != stride || reg(p+48) != 0x237ff)
                 return "unexpected canvas";
         } else if (reg(p) != 0x030b02a8 || reg(p+8) != i*680 || reg(p+12) != 0x05ba0500 ||

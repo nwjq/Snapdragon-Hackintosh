@@ -81,6 +81,36 @@ int main()
     assert(!scanRows(5, 5, 0).end && !scanRows(5, 4, 1430).end);
     const auto saved = mdp;
     assert(configure(mdp.data(), largest, hidpi.stride(), true) && mdp == saved);
+    // A live flip can change the stride and enable overlays on both mixers.
+    constexpr unsigned cursor = 0x100002d | 6u << 18;
+    mdp[0x15000/4] = mdp[0x15004/4] = cursor;
+    auto resize = [&]() {
+        return configure(mdp.data(), largest, largest.stride(), true, cursor, cursor, true);
+    };
+    for (unsigned slot = 0; slot < 4; ++slot) {
+        const unsigned address = 0x10000000 + (slot << 25);
+        mdp[0x4014/4] = mdp[0x6014/4] = address;
+        mdp[0x4024/4] = mdp[0x6024/4] = 14592;
+        mdp[0x15018/4] = 3;
+        ticks = 0;
+        assert(!resize());
+        for (auto pipe : {0x4000, 0x6000}) {
+            assert(mdp[(pipe+20)/4] == address && mdp[(pipe+36)/4] == 14592);
+        }
+    }
+    auto reject = [&]() {
+        const auto before = mdp;
+        assert(resize() && mdp == before);
+    };
+    mdp[0x6014/4] = 0x12000000;
+    reject();
+    mdp[0x4014/4] = mdp[0x6014/4] = 0x18000000; // cursor allocation
+    reject();
+    mdp[0x4014/4] = mdp[0x6014/4] = 0x10001000;
+    reject();
+    mdp[0x4014/4] = mdp[0x6014/4] = 0x10000000;
+    mdp[0x4024/4] = mdp[0x6024/4] = 16384;
+    reject();
     mdp = initial;
     mdp[0x6014/4] = 0;
     const auto unknown = mdp;

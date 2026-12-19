@@ -2,18 +2,17 @@ from pathlib import Path
 import tempfile,subprocess
 cc=(Path(__file__).resolve().parents[2] / 'build/acer-sfa14-11/AcerDisplay.cpp').read_text()
 a=cc.index('static uint64_t losslessLinearRowBytes(')
-b=cc.index('\n}',a)+2
-c=cc.index('        const bool linearMetal =')
-d=cc.index('        base+=off;',c)
+b=cc.index('\n}',cc.index('static bool acerLosslessPlane(',a))+2
 test=cc[a:b]+'''
 bool accepted(uint64_t width, uint64_t height, uint32_t planes, uint64_t bpe, uint64_t bpr, uint64_t alloc, uint64_t off=0, uint64_t base=0) {
  const uint64_t pitch=losslessLinearRowBytes(bpr,width);
- auto failFrame=[](const char *){return false;};
-'''+cc[c:d]+'''
+ if (!acerLosslessPlane(planes,bpe,bpr,pitch,base,off,alloc)) return false;
  return width && height && width<=pitch/4u && height<=(alloc-base-off)/pitch;
 }
 int main(){
  testVBL();
+ assert(accepted(3600,2250,1,1024,14400*16,32400000));
+ assert(!accepted(3600,2250,1,1024,14400*16,32399999));
  constexpr uint64_t w=1360,h=779,row=w*4,n=h*row;
  assert(accepted(w,h,1,4,row,n));
  assert(accepted(1360,779,1,1024,87040,4333568));
@@ -75,4 +74,4 @@ with tempfile.TemporaryDirectory() as t:
  p.write_text('#include <cstdint>\n#include <cassert>\n'+test)
  subprocess.run(['clang++','-std=c++17','-fsanitize=address,undefined',str(p),'-o',t+'/test'],check=True)
  subprocess.run([t+'/test'],check=True)
-print('16 pitch and bounds checks plus 4950 scan lines passed')
+print('18 pitch and bounds checks plus 4950 scan lines passed')
