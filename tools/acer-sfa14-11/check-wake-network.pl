@@ -16,6 +16,23 @@ sub routed {
     return `/sbin/route -n get default 2>/dev/null` =~ /interface: en0\b/ ? 1 : 0;
 }
 
+# Station counters are cached. Capture macOS link and resolver changes
+# independently, without logging addresses, domain names or the SSID.
+sub network {
+    my $interface = `/sbin/ifconfig en0 2>/dev/null`;
+    my ($link) = $interface =~ /\bstatus:\s+(\w+)/;
+    $link //= 'unknown';
+    my $ip = length(`/usr/sbin/ipconfig getifaddr en0 2>/dev/null`) ? 1 : 0;
+    my $route = routed();
+    my $dns = `/usr/sbin/scutil --dns 2>/dev/null`;
+    my $servers = 'unknown';
+    if ($? == 0) {
+        my ($primary) = $dns =~ /^resolver #1\s*\n(.*?)(?=^resolver #|^DNS configuration|\z)/ms;
+        $servers = () = ($primary // '') =~ /^\s*nameserver\[\d+\]/mg;
+    }
+    return "address=$ip route=$route link=$link dns=$servers";
+}
+
 # Keep the same record format with or without the optional AWDL driver.
 # Do not log the raw counters, which include peer identifiers.
 sub awdl {
@@ -94,11 +111,11 @@ while (time - $t < 32 || !defined $success) {
         $success = $? == 0 if $pid == $http;
     }
     my $line = station();
-    my $ip = length(`/usr/sbin/ipconfig getifaddr en0 2>/dev/null`) ? 1 : 0;
-    my $msg = "$line address=$ip route=" . routed() . " " . awdl();
+    my $msg = "$line " . network() . " " . awdl();
     note($msg) if $last ne $msg;
     $last = $msg;
-    sleep 0.15;
+    # A short re-association can remove the resolver for less than 150 ms.
+    sleep(time - $t < 3 ? 0.04 : 0.15);
 }
 waitpid($ping, 0);
 note($success ? 'done' : 'failed');
