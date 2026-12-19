@@ -522,7 +522,10 @@ void hid_ptp_engine_tick(struct hid_ptp_engine *e, uint64_t now, const struct hi
         int64_t speed, dv, dh;
         if (dt > 100000u)
             dt = 100000u;
-        for (uint64_t ms = 0; ms < dt / 1000u; ms++) {
+        /* Count millisecond boundaries since lift. Truncating each interval separately
+         * loses the fractional part, or all decay on repeated sub-millisecond ticks. */
+        const uint64_t decay_ms = (dt + (e->mom_at - e->mom_start) % 1000u) / 1000u;
+        for (uint64_t ms = 0; ms < decay_ms; ms++) {
             e->mom_v = e->mom_v * HID_PTP_MOMENTUM_DECAY_Q16 / 65536;
             e->mom_h = e->mom_h * HID_PTP_MOMENTUM_DECAY_Q16 / 65536;
         }

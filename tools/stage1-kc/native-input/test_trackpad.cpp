@@ -296,8 +296,44 @@ static void testTypingAndPalms()
     assert(engine.stats.taps == 2);
 }
 
+// The timer may fire early or after a FIFO follow-up. Fractional ticks must
+// neither keep the wheel moving at full speed nor prolong an active swipe.
+static uint64_t momentumDuration(uint32_t periodUs)
+{
+    struct hid_ptp_engine engine = {};
+    engine.momentum = 1;
+    engine.mom_start = engine.mom_at = 1000573;
+    engine.mom_v = 1200ll << 16;
+    unsigned ends = 0;
+    const struct hid_ptp_sink sink = {
+        &ends, nullptr,
+        [](void *ctx, int32_t v, int32_t h, uint32_t phase) {
+            assert(!h && v >= 0);
+            if (phase == HID_PTP_SCROLL_MOMENTUM_END) ++*static_cast<unsigned *>(ctx);
+        }, nullptr
+    };
+    uint64_t elapsed = 0;
+    while (hid_ptp_engine_busy(&engine) && elapsed < HID_PTP_MOMENTUM_MAX_US) {
+        elapsed += periodUs;
+        hid_ptp_engine_tick(&engine, engine.mom_start + elapsed, &sink);
+    }
+    assert(!hid_ptp_engine_busy(&engine) && ends == 1);
+    return elapsed;
+}
+
+static void testMomentum()
+{
+    const auto reference = momentumDuration(1000);
+    assert(reference > 1150000 && reference < 1250000);
+    for (uint32_t step : {500u, 1250u, 1500u, 8000u}) {
+        const auto elapsed = momentumDuration(step);
+        assert(elapsed >= reference && elapsed < reference + step);
+    }
+}
+
 int main()
 {
+    testMomentum();
     testSchedule();
     testClickpad();
     testTypingAndPalms();
