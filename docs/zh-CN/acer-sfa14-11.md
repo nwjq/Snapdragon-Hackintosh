@@ -379,6 +379,22 @@ sudo ./camera capture 20 | ./camera preview
 
 **00:56，独立硬件事件队列。** 驱动分配独立事件环，把命令、控制传输和视频传输各交给一个系统队列，避免同一视频事件在主队列与视频队列被重复处理。重新启动后仍识别为 PC Camera。照片亭再次提交首批请求，收到 585 个成功事件和 792 个短包，转发丢失计数为零，之后仍停在完成码 15。退出照片亭可以停止传输。G01 可用范围仍为第十六项的独立预览，E23 未通过。
 
+**01:01–01:06，G01 系统相机取流未通过。** 对比照片亭和独立的 AVFoundation 程序。先用临时内核记录等时传输长度，1080p 和 640×480 各有一批 792 个微帧只有 12 字节的 UVC 头，随后均停在环末尾。另一次重启将首次视频请求延迟约 275 个轮询周期。部分传输已有负载迹象，照片亭仍黑屏。该试验只延迟首次打开，没有并入驱动。此后两次直接调用系统接口，均已授权并且会话报告运行，640×480 和 1920×1080 各测 12 秒，交给应用的有效视频帧都为 0。
+
+在控制端运行 `bash tools/acer-sfa14-11/build-capture.sh`，将 `build/acer-sfa14-11/AcerCapture.app` 复制到宏碁的 `/Applications`。使用 `acer-uvc=5` 登录后退出其他相机程序，执行以下命令。只统计 PC Camera 的递增时间戳，不保存图像。首次运行或重新签名后可能需要允许使用相机。
+
+```sh
+logfile=$(mktemp)
+open -n -W --stdout "$logfile" /Applications/AcerCapture.app
+cat "$logfile"
+: > "$logfile"
+open -n -W --stdout "$logfile" /Applications/AcerCapture.app --args --1080p
+cat "$logfile"
+rm -f "$logfile"
+```
+
+`running=true` 只代表会话启动。检查 `size`、`frames` 和 `span` 确认实际交付的尺寸、帧数与首尾时间戳差。照片亭仍需单独验收预览、拍照和找回照片。
+
 ### F09 4K 播放和 F10 硬件导出
 
 在控制端运行 `bash tools/acer-sfa14-11/build-video.sh`，把生成的 `build/acer-sfa14-11-video` 目录和宏碁原机的 `qcvss8380.mbn` 传到宏碁。在这个目录中执行 `sudo bash install-video.sh ./qcvss8380.mbn`。安装器复用音频固件目录，通过 launchd 启动仓库的 VideoToolbox 服务。停止服务可用 `sudo launchctl bootout system/com.x1e.vt-encoderd`，重启后会再次加载。
