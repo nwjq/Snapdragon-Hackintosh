@@ -20,6 +20,10 @@
 
 运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-m4.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第十项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
 
+可选的 Hexagon 试验使用 `ACER_CDSP=1 bash tools/acer-sfa14-11/build.sh`，单独生成 `Payloads/acer-dsp.macho` 和配套文件。普通构建保持关闭。两种内核均已在控制端重建，分别包含 104 和 105 项。加载前在宏碁准备本机的 CDSP 固件，沿用音频固件目录链接。
+
+在控制端用 `bash tools/cdsp-npu/build.sh` 构建 macOS 服务，再用 `ZIG=/path/to/zig bash tools/acer-sfa14-11/build-hexagon.sh` 交叉编译 DSP 模块。实测 Zig 0.15.2。26C62 的运行时安装脚本仅接受宏碁设备树和对应的固件目录。保留上游 IOSurface 内核版本检查。构建成功不计入 F11。
+
 ## 2026-12-19 第一轮实测
 
 ### B11 容量与 E22 磁盘工具

@@ -737,7 +737,8 @@
 +BT_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EBluetooth"
  export BT_DIR BT_OUT
  mkdir -p "$BT_OUT"
- if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
+-if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
++if [[ "${ACER_CDSP:-0}" == 1 ]]; then
    CDSP_DIR="$ROOT/tools/stage1-kc/native-cdsp"
 -  CDSP_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ECdspNpu"
 +  CDSP_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1ECdspNpu"
@@ -823,11 +824,10 @@
  # stage 5 W4: X1EWifi board kext + Ath12kWifi objects + firmware blobs
  root = Path(os.environ["ROOT"])
  wsrc = root / "tools/stage1-kc/native-wifi"
-@@ -818,46 +793,6 @@
-     }
+@@ -819,47 +794,7 @@
  }, indent=2) + "\n")
  print(f"  X1EWifi: {len(ath)} Ath12kWifi objects + board (firmware comes from the DarwinBoot addon)")
--
+
 -# stage 5 P2.1 (B0+B1+B2): X1EBluetooth (clean-room BSD GENI UART SE6 + WCN7850 QCA BT + /dev/cu.BLTH + H4)
 -bt_dir = Path(os.environ["BT_DIR"]).resolve()
 -bt_out = Path(os.environ["BT_OUT"]).resolve()
@@ -867,9 +867,12 @@
 -        }
 -    }
 -}, indent=2) + "\n")
-
- if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
+-
+-if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
++if os.environ.get("ACER_CDSP") == "1":
      # Stage 6 N1+: X1ECdspNpu (clean-room Hexagon CDSP 45 TOPS NPU PAS + GLINK FastRPC + APPS SMMU driver)
+     cdsp_dir = Path(os.environ["CDSP_DIR"]).resolve()
+     cdsp_out = Path(os.environ["CDSP_OUT"]).resolve()
 @@ -968,7 +903,7 @@
 
  echo "==> [5/5] Assembling MH_FILESET Kernel Collection in $OUT_EFI..."
@@ -879,6 +882,15 @@
  EXTRA_DI=(
    com.apple.driver.DiskImages
    com.apple.driver.DiskImages.FileBackingStore
+@@ -980,7 +915,7 @@
+
+ KC_OUT="$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho"
+ EXTRA_NATIVE=()
+-if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
++if [[ "${ACER_CDSP:-0}" == 1 ]]; then
+   EXTRA_NATIVE+=("$CDSP_OUT/X1ECdspNpu.json")
+ fi
+ if [[ -n "${X1E_CAMERA_LINUX:-}" ]]; then
 @@ -990,10 +925,10 @@
    python3 "$ROOT/tools/stage1-kc/kc_build_x1e.py" \
    "$KC27_BIN" "$KC_KERNEL" "$KC_OUT" \

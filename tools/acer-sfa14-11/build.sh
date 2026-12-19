@@ -44,7 +44,7 @@ bundle="$ROOT/build/stage5-wifi/bundle"
 codesign --verify --strict "$bundle/x1e-wpa_supplicant"
 python3 -I tools/stage5-wifi/make-wifi-addon.py --fw-dir "$X1E_WIFI_FW_DIR" \
   --bt-fw-dir /nonexistent --join /nonexistent --bundle "$bundle" "$out/kc-x1e.macho.gpuaddon"
-python3 - "$out/kc-x1e.macho" <<'PY'
+python3 - "$out/kc-x1e.macho" "${ACER_CDSP:-0}" <<'PY'
 import runpy
 import sys
 from pathlib import Path
@@ -54,6 +54,7 @@ kc = sys.argv[1]
 raw = Path(kc).read_bytes()
 v['verify_kc'](raw)
 v['verify_trustcache'](Path(kc + '.trustcache').read_bytes())
+assert (b'com.x1e.driver.CdspNpu' in raw) == (sys.argv[2] == '1')
 assert b'com.x1e.driver.Wifi' in raw and b'[acer-session]' in raw
 adt = Path(kc + '.adt').read_bytes()
 root, end = v['parse_adt_node'](adt)
@@ -67,7 +68,9 @@ assert nodes['product']['props']['artwork-display-gamut'].rstrip(b'\0') == b'sRG
 PY
 mkdir -p "$out/Payloads" "$out/Drivers"
 cp "$efi" "$out/Drivers/DarwinBoot-rtc.efi"
+payload=acer-m4
+if [[ ${ACER_CDSP:-0} == 1 ]]; then payload=acer-dsp; fi
 for ext in '' .adt .trustcache .gpuaddon; do
-  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-m4.macho$ext"
+  cp "$out/kc-x1e.macho$ext" "$out/Payloads/$payload.macho$ext"
 done
-echo "Verified $out/Payloads/acer-m4.macho and sidecars"
+echo "Verified $out/Payloads/$payload.macho and sidecars"
