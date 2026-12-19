@@ -101,6 +101,10 @@ M4 Pro 配置下，亮度键实测 11% → 17% → 11%，内置无线直连 HTTP
 
 测试内核上，SnapI2CHIDMultitouch 挂载 AppleMultitouchTrackpadHIDEventDriver 和 AppleMultitouchDevice，系统设置出现点按、滚动缩放和更多手势三页。空闲时 X1ETrackpad 报告 native=1、failed=0、ptp=0。尚未采到实指输入，定位、滚动、捏合、多指手势及防误触均待实测。
 
+**B02 启动时偶发失联。** 相同内置盘的 Ubuntu Live 启动记录中，一次 I²C 设备列表出现 FFC6:FFFF，未见正常的键盘 ID。另一次读到正确的 048D:8987，但 Linux 在 176 字节报告描述符的第 113 字节解析失败，未创建键盘输入设备。macOS 正常枚举时同一键盘有完整的 176 字节描述符。尚未证明两种异常具有相同原因。
+
+原驱动在第一次描述符异常时即停止。改为复用现有初始化重试次数，间隔 100 ms，最多重读三次，设备标识正确后才发送命令。已挂载设备若描述符变更仍拒绝替换。主机模拟了暂时读错、持续读错、报告截断和重连后标识改变，均得到预期结果。尚未在 macOS 捕获到实机重试恢复，不据此确认 B02 通过。
+
 ### B01 首次登录排查
 
 恢复 UserAccountUpdater 后登录再次卡住。分别对迁移进程、ScreenTimeUAUTool 和 ScreenTimeSettingsAgent 取样，定位到迁移插件等待子进程，设置代理又在等待后台任务调度。此时 launchd 每 10 秒尝试启动一次 dasd，内核按旧启动参数拒绝执行。仅在本次启动卸载这个排队的任务后，系统日志明确记录迁移成功退出，随即启动 Finder 和 Dock。

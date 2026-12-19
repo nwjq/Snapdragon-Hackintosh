@@ -32,6 +32,9 @@ git apply --directory="$out" tools/acer-sfa14-11/board.patch
 python3 tools/acer-sfa14-11/test-display.py
 clang -std=c11 tools/acer-sfa14-11/test-ptp.c tools/stage1-kc/native-input/hid-ptp.c -o "$out/test-ptp"
 "$out/test-ptp"
+hid=tools/stage1-kc/native-input
+clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-hid-init.c "$hid/i2c-hid.c" "$hid/hid-rdesc.c" -o "$out/test-hid-init"
+"$out/test-hid-init"
 clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"
 "$out/test-pwm"
 clang++ -std=c++17 tools/acer-sfa14-11/test-panel.cpp -o "$out/test-panel"
