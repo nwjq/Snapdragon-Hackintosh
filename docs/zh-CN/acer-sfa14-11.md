@@ -6,7 +6,7 @@
 
 ## 启动与回退
 
-[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第九项 `acer-panel` 使用 `Payloads/acer-panel.macho` 和 `Drivers/DarwinBoot-rtc.efi`，开启原生全屏与 PWM 调光。若画面异常，选第八项 `acer-pwm` 回退至 1360×779。若调光异常，选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第九项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
+[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第十项 `acer-hidpi` 使用 `Payloads/acer-hidpi.macho` 和 `Drivers/DarwinBoot-rtc.efi`，开启 1512×945 HiDPI、全屏与 PWM 调光。要查看 1∶1 物理像素，选第九项 `acer-panel`（1280×800 HiDPI）。若画面异常，选第八项 `acer-pwm` 回退至 1360×779。若调光异常，选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第十项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
 
 保留第四项原有的联网桌面 `Payloads/acer.macho` 和第三项无 Wi-Fi 的 `Payloads/kc-x1e.macho`。这两个回退入口都跳过偏好迁移，仅用于救援。菜单包含放宽系统保护的实验性启动参数，仅供测试机使用。
 
@@ -18,7 +18,7 @@
 
 时间修复要求重新编译应用了仓库补丁的 DarwinBoot 和 ArmDTPlatform，并重新链接分段内核。只换启动菜单不会生效。构建引导程序见 [build-unixnu-efi.sh](../../tools/build-unixnu-efi.sh)。默认从 `build/efi/DarwinBoot.efi` 读取，也可用 `ACER_DARWINBOOT` 指定编译产物。
 
-运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-panel.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第八项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
+运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-hidpi.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第九项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
 
 ## 2026-12-19 第一轮实测
 
@@ -65,6 +65,14 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
 **通过。** 第九项 `acer-panel=1` 在 BOE NE140QDM-NX2 实测。固件最高只提供 1360×779，原先两路各把 680×779 放大至 1280×1466，上下各留 67 行。macOS 显示驱动接管后保持 eDP 时序，在保留显存内将两路改为各 1280×1600，行跨度 10240 字节。仅匹配本机固件布局时切换。GRUB 和早期启动文字仍用固件分辨率。
 
 26C62 的 I/O 注册表报告 `AcerPanel=2560x1600`，VIG0 读回源与目标均为 1280×1600、纵向偏移 0。CoreGraphics 默认 1280×800 点、2560×1600 像素、60 Hz。全屏测试图在实屏可见四角不同色块、四边白线、同心圆和跨越中缝的水平线。内核包 SHA-256 前缀 `e7b2fb4409a7`。
+
+### F02 追加验证 · 14 英寸等效缩放
+
+以 [2021 款 14 英寸 MacBook Pro](https://support.apple.com/zh-cn/111902) 的 254 ppi、两倍缩放为参照，每英寸 127 点。宏碁有效区 301.824 × 188.64 mm，对应 1509.12 × 943.2 点。取最近的整点 16∶10 档 **1512×945**，同一控件的物理尺寸比参照小约 0.19%。
+
+第十项 `acer-panel=2` 使用独立的 3024×1890 渲染画布。两路 QSEED 各将 1512×1890 等比缩至 1280×1600，合成 2560×1600。系统设置和截屏反映画布大小。面板保持 60 Hz。与第九项相比，文字更小，双线性缩放也会略微柔化细线。无需额外安装显示覆盖文件。
+
+26C62 实测 CoreGraphics 为 `1512x945 3024x1890 @60.00`，系统截图 3024×1890，VIG0 源尺寸 `0x076205e8`、目标 `0x06400500`、行跨度 12096。实屏四角和边线可见，中心水平线连续，上下无黑边。顶部中央仍有系统绘制的胶囊。亮度键可从 35% 调至 21% 和 13%。内核包 SHA-256 前缀 `9b5bf25d452b`。仅验证指定档位，未验收多档热切换。
 
 ### 尚未通过的检查
 

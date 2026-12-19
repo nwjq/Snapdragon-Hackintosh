@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+// Simulate the SFA14-11 boot framebuffer on the arm64 control Mac.
+#include <array>
+#include <cassert>
+#include <cstdint>
+
+static std::array<uint32_t, 0x46000/4> mdp;
+static unsigned ticks;
+static void IOSleep(unsigned) {
+    if (++ticks >= 2) mdp[0x15018/4] = 0;
+}
+#define ACER_PANEL_TEST
+#include "AcerPanel.h"
+
+int main()
+{
+    using namespace acer_panel;
+    mdp[0x15000/4] = mdp[0x15004/4] = 0x100002d;
+    mdp[0x44004/4] = mdp[0x45004/4] = 0x06400500;
+    for (unsigned i = 0; i < 2; i++) {
+        auto p = mdp.data() + (0x4000 + i*0x2000)/4;
+        p[0] = 0x030b02a8;
+        p[2] = i*680;
+        p[3] = 0x05ba0500;
+        p[4] = (67 << 16) | (i*1280);
+        p[5] = base;
+        p[9] = 5440;
+        p[12] = 0x237ff;
+    }
+    const auto initial = mdp;
+    for (Canvas c : {native, hidpi}) {
+        mdp = initial;
+        ticks = 0;
+        assert(!configure(mdp.data(), c));
+        assert(ticks == 2);
+        for (unsigned i = 0; i < 2; ++i) {
+            auto p = mdp.data() + (0x4000 + i*0x2000)/4;
+            assert(p[0] == ((c.h << 16) | (c.w/2)) && p[2] == i*(c.w/2));
+            assert(p[3] == 0x06400500 && p[4] == i*1280);
+            assert(p[5] == base && p[9] == c.stride());
+            assert((p[0xa04/4] & 1) == (c.w != width));
+            if (c.w != width) {
+                assert(p[0xa40/4] == p[0] && p[0xa48/4] == p[3]);
+                assert(p[0xa10/4] == p[0xa14/4] && p[0xa10/4] == (189u << 21)/160);
+            }
+        }
+    }
+    mdp = initial;
+    mdp[0x6014/4] = 0;
+    const auto unknown = mdp;
+    assert(configure(mdp.data(), hidpi) && mdp == unknown);
+}

@@ -31,6 +31,8 @@ git apply --directory="$out" tools/acer-sfa14-11/board.patch
 python3 tools/acer-sfa14-11/test-display.py
 clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"
 "$out/test-pwm"
+clang++ -std=c++17 tools/acer-sfa14-11/test-panel.cpp -o "$out/test-panel"
+"$out/test-panel"
 
 if [[ ! -s build/ath12k/obj/objects.json ]]; then
   (cd build/ath12k/src && python3 tools/fetch-sources.py --check && bash tools/prepare.sh)
@@ -60,6 +62,6 @@ PY
 mkdir -p "$out/Payloads" "$out/Drivers"
 cp "$efi" "$out/Drivers/DarwinBoot-rtc.efi"
 for ext in '' .adt .trustcache .gpuaddon; do
-  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-panel.macho$ext"
+  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-hidpi.macho$ext"
 done
-echo "Verified $out/Payloads/acer-panel.macho and sidecars"
+echo "Verified $out/Payloads/acer-hidpi.macho and sidecars"
