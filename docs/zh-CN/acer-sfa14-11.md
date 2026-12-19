@@ -649,6 +649,10 @@ swiftc -parse-as-library tools/acer-sfa14-11/check-dictation.swift -o /tmp/check
 
 随 27.3 构建复制 `install-dp.sh`、`org.x1e.dp0.plist` 和 `x1e-dp0d` 到宏碁同一目录。在内屏桌面执行 `sudo bash install-dp.sh`，重启选 `acer-ext`。服务记录写在 `/var/log/x1e-dp0.log`。拔掉外屏后可运行 `sudo bash install-dp.sh remove` 移除服务。
 
+**12 月 20 日 07:20–07:30，第二十项内屏启动。** 原配置两次进入早期异常画面，错误码均为 0x96000047。同一套第十二项镜像两次正常启动。第二十项恢复 `-v vc-text=1`，省略默认关闭的 `x1e-gpu-slumber=0`，启动参数从 960 缩至 955 字节。两处同时调整，尚未单独判定原因。
+
+改后用 ESP32 选第二十项并登录。两个内置输入总线运行正常，HTTPS 200，内屏 1512×945、120.010 Hz、欠载 0。驱动公布两个显示端口，直接翻帧模式为 2，`x1e-dp0d` 已运行，未接线时 `hdmiHPD=0`、`debug.x1e_dp0_port=0`。G11–G13 仍需接屏验证。
+
 **接屏时核对。** 在启用 `acer-panel` 和 `x1e-batt` 的启动项上读取 `sysctl debug.x1e_typec_status debug.x1e_dp0_port debug.x1e_dp0_changes`。HDMI 看 `hdmiHPD`，−1 表示未取得稳定读数。USB-C 需要启用 `debug.x1e_typec_pan`，观察 p0。端口值低八位 1、2 表示 USB-C 两个方向，5 表示 HDMI。选中端口不代表外屏出画。仍需实测链路训练、画面、拔出恢复和扩展桌面。
 
 ### F04 刷新率切换 · F03 内屏高刷
