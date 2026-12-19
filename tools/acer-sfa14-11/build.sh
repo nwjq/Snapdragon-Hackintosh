@@ -55,7 +55,11 @@ raw = Path(kc).read_bytes()
 v['verify_kc'](raw)
 v['verify_trustcache'](Path(kc + '.trustcache').read_bytes())
 assert b'com.x1e.driver.Wifi' in raw and b'[acer-session]' in raw
-nodes = v['parse_adt_node'](Path(kc + '.adt').read_bytes())[0]['children']
+adt = Path(kc + '.adt').read_bytes()
+root, end = v['parse_adt_node'](adt)
+assert end == len(adt) and root['props']['model'].rstrip(b'\0') == b'Mac16,8'
+assert root['props']['target-sub-type'].rstrip(b'\0') == b'J614sAP'
+nodes = root['children']
 assert nodes['chosen']['children']['memory-map']['props']['GpuAddon'] == bytes(16)
 assert not {'partially-occluded-display', 'front-cam-offset-from-center', 'oled-display',
             'has-round-cornered-mac-display', 'supports-burnin-mitigation'} & nodes['product']['props'].keys()
@@ -64,6 +68,6 @@ PY
 mkdir -p "$out/Payloads" "$out/Drivers"
 cp "$efi" "$out/Drivers/DarwinBoot-rtc.efi"
 for ext in '' .adt .trustcache .gpuaddon; do
-  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-hidpi.macho$ext"
+  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-m4.macho$ext"
 done
-echo "Verified $out/Payloads/acer-hidpi.macho and sidecars"
+echo "Verified $out/Payloads/acer-m4.macho and sidecars"

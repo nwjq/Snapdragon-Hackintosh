@@ -111,6 +111,10 @@ def empty_nvram_proxy():
 # AppleTopCaseDriverV2 actuator revisions, which follow the M4 Pro/Max order (Mac16,5..8 = 16" Max, 14" Max, 16" Pro, 14" Pro,
 # revisions 11/10/11/10) for Mac17,6..9 (11/10/11/10). The model / regulatory numbers of the M5 Pro are not known: kept from Mac16,1.
 IDENTITIES = {
+    "Mac16,8": dict(
+        desc="MacBook Pro (14-inch, M4 Pro, 2024)", soc="Apple M4 Pro", gpu="Apple M4 Pro GPU (Adreno X1-85)",
+        target_type="J614s", target_sub_type="J614sAP", unique_model="J614sAP", regulatory="A3401",
+    ),
     "Mac16,1": dict(desc="MacBook Pro (14-inch, Nov 2024)", soc="Apple M4 Pro", gpu="Apple M4 Pro GPU (Adreno X1-85)"),
     "Mac17,9": dict(desc="MacBook Pro (14-inch, M5 Pro)", soc="Apple M5 Pro", gpu="Apple M5 Pro GPU (Adreno X1-85)"),
     # 4.86/4.94 (2026-12-09): 完整 Mac17,11 / K114cAP (14-inch PROLED XDR Display) 外形与 MobileGestalt 属性，

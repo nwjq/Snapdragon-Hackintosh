@@ -6,7 +6,7 @@
 
 ## 启动与回退
 
-[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第十项 `acer-hidpi` 使用 `Payloads/acer-hidpi.macho` 和 `Drivers/DarwinBoot-rtc.efi`，开启 1512×945 HiDPI、全屏与 PWM 调光。要查看 1∶1 物理像素，选第九项 `acer-panel`（1280×800 HiDPI）。若画面异常，选第八项 `acer-pwm` 回退至 1360×779。若调光异常，选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第十项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
+[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第十一项 `acer-m4` 使用 `Payloads/acer-m4.macho` 和 `Drivers/DarwinBoot-rtc.efi`，开启 1512×945 HiDPI、全屏与 PWM 调光。第十项 `acer-hidpi` 保留相同分辨率和原机型。要查看 1∶1 物理像素，选第九项 `acer-panel`（1280×800 HiDPI）。若画面异常，选第八项 `acer-pwm` 回退至 1360×779。若调光异常，选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第十一项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
 
 保留第四项原有的联网桌面 `Payloads/acer.macho` 和第三项无 Wi-Fi 的 `Payloads/kc-x1e.macho`。这两个回退入口都跳过偏好迁移，仅用于救援。菜单包含放宽系统保护的实验性启动参数，仅供测试机使用。
 
@@ -18,7 +18,7 @@
 
 时间修复要求重新编译应用了仓库补丁的 DarwinBoot 和 ArmDTPlatform，并重新链接分段内核。只换启动菜单不会生效。构建引导程序见 [build-unixnu-efi.sh](../../tools/build-unixnu-efi.sh)。默认从 `build/efi/DarwinBoot.efi` 读取，也可用 `ACER_DARWINBOOT` 指定编译产物。
 
-运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-hidpi.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第九项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
+运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-m4.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第十项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
 
 ## 2026-12-19 第一轮实测
 
@@ -70,11 +70,26 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
 
 以 [2021 款 14 英寸 MacBook Pro](https://support.apple.com/zh-cn/111902) 的 254 ppi、两倍缩放为参照，每英寸 127 点。宏碁有效区 301.824 × 188.64 mm，对应 1509.12 × 943.2 点。取最近的整点 16∶10 档 **1512×945**，同一控件的物理尺寸比参照小约 0.19%。
 
-第十项 `acer-panel=2` 使用独立的 3024×1890 渲染画布。两路 QSEED 各将 1512×1890 等比缩至 1280×1600，合成 2560×1600。系统设置和截屏反映画布大小。面板保持 60 Hz。与第九项相比，文字更小，双线性缩放也会略微柔化细线。无需额外安装显示覆盖文件。
+第十、十一项 `acer-panel=2` 使用独立的 3024×1890 渲染画布。两路 QSEED 各将 1512×1890 等比缩至 1280×1600，合成 2560×1600。系统设置和截屏反映画布大小。面板保持 60 Hz。与第九项相比，文字更小，双线性缩放也会略微柔化细线。无需额外安装显示覆盖文件。
 
 26C62 实测 CoreGraphics 为 `1512x945 3024x1890 @60.00`，系统截图 3024×1890，VIG0 源尺寸 `0x076205e8`、目标 `0x06400500`、行跨度 12096。实屏四角和边线可见，中心水平线连续，上下无黑边。顶部中央仍有系统绘制的胶囊。亮度键可从 35% 调至 21% 和 13%。内核包 SHA-256 前缀 `9b5bf25d452b`。仅验证指定档位，未验收多档热切换。
 
 设备树使用 `--flat-lcd` 去除机型模板中的屏内摄像头、圆角、遮挡、OLED 和防烧屏属性。第十项更新 .adt 后重启，确认五项已从 IODeviceTree 移除，登录后仍为 1512×945，背光初值 13%。蓝底测试图上四边满屏，顶部中央的系统胶囊仍在，菜单栏高 45 点。截图也包含胶囊，属于系统界面。未修改 MenuBarAgent。
+
+### F02 机型对照 · 顶部遮挡
+
+**第十一项采用 14 英寸 M4 Pro 配置。** 这是系统识别用的[机型与板型](https://asahilinux.org/docs/hw/devices/device-list/)，硬件仍为骁龙和 Adreno。保留同一内核、面板和缩放比例，仅换设备树。没有安装显示覆盖文件，也没有改动系统菜单栏程序。
+
+| 机型 | 实机结果 |
+| --- | --- |
+| 原机型 Mac17,11 | 桌面正常，顶部黑色胶囊覆盖测试图，菜单栏高 45 点 |
+| 13 英寸 M1 MacBookPro17,1 | 蓝屏，启动 40 秒时显示提交数为零，第 90 秒 WindowServer 和 loginwindow 仍在 |
+| 14 英寸 M1 Max MacBookPro18,4 | 停在蓝屏，未出现登录界面 |
+| 14 英寸 M4 Pro Mac16,8 / J614sAP | 登录页、桌面和全屏均无胶囊，菜单栏高 30 点。CoreGraphics 仍为 1512×945 点、3024×1890 像素、60 Hz |
+
+同一张蓝底测试图，原始截图顶端居中 260×100 像素内，RGB 三通道均小于 70 的像素数从 6104 降至 0。相机确认白色中线直达上边框。两个 M1 试验项均未保留。设备树还涉及平台能力字段，蓝屏原因未确定。
+
+M4 Pro 配置下，亮度键实测 11% → 17% → 11%，内置无线直连 HTTPS 200，Metal 可用。复跑 FP16 图层、sinpi、图层链、回调顺序和提交等待五项测试，均通过。移除两个试验项后重启，自动选中第十一项。再次登录，仍为 Mac16,8、1512×945 点，顶部暗像素数仍为 0，直连 HTTPS 200。
 
 ### 尚未通过的检查
 
