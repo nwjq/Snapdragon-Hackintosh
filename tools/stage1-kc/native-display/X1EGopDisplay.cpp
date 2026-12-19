@@ -2919,6 +2919,7 @@ static void x1eBattPublishServicesLocked()
         gX1ESmartBatteryPack = OSTypeAlloc(AppleSmartBatteryPack);
         if (gX1ESmartBatteryPack) {
             if (gX1ESmartBatteryPack->init() && gX1ESmartBatteryPack->attach(gX1ESmartBattery)) {
+                gX1ESmartBatteryPack->publishSnapshot(gX1EBattSnap);
                 gX1ESmartBatteryPack->registerService();
                 IOLog("X1EBattery: published AppleSmartBatteryPack ID=0\n");
             } else {
@@ -2933,6 +2934,7 @@ static void x1eBattPublishServicesLocked()
             gX1ESmartBatteryBank = OSTypeAlloc(AppleSmartBatteryBank);
             if (gX1ESmartBatteryBank) {
                 if (gX1ESmartBatteryBank->init() && gX1ESmartBatteryBank->attach(gX1ESmartBatteryPack)) {
+                    gX1ESmartBatteryBank->publishSnapshot(gX1EBattSnap);
                     gX1ESmartBatteryBank->registerService();
                     IOLog("X1EBattery: published AppleSmartBatteryBank[0]\n");
                 } else {

@@ -299,14 +299,19 @@ static inline bool dictionarySetBool(OSDictionary *dictionary, const char *key, 
 
 static inline OSDictionary *createBatteryData(const BattSnapshot &s)
 {
-    OSDictionary *data = OSDictionary::withCapacity(12);
+    OSDictionary *data = OSDictionary::withCapacity(14);
     if (!data) return nullptr;
     const uint32_t remaining = capacityMah(s.curCap, s);
     const uint32_t maximum = capacityMah(s.fullCap, s);
     const uint32_t design = capacityMah(s.designCap, s);
     bool ok = dictionarySetString(data, "Serial", s.stableSerial[0] ? s.stableSerial : "X1E-BATTERY") &&
         dictionarySetNumber(data, "RemainingCapacity", remaining) &&
-        dictionarySetNumber(data, "MaxCapacity", maximum) &&
+        // CurrentCapacity and MaxCapacity are percentages. The charge
+        // and raw capacity fields carry mAh, including on the pack.
+        dictionarySetNumber(data, "CurrentCapacity", s.percent) &&
+        dictionarySetNumber(data, "MaxCapacity", 100) &&
+        dictionarySetNumber(data, "AppleRawCurrentCapacity", remaining) &&
+        dictionarySetNumber(data, "FullChargeCapacity", maximum) &&
         dictionarySetNumber(data, "AppleRawMaxCapacity", maximum) &&
         dictionarySetNumber(data, "DesignCapacity", design) &&
         dictionarySetNumber(data, "Voltage", s.voltageMv) &&
@@ -364,6 +369,7 @@ public:
     }
     void publishSnapshot(const x1e_batt::BattSnapshot &s) {
         setBatteryInstalled(true);
+        setNum("BatteryPackCount", 1);
         setExternalConnected(s.external);
         setExternalChargeCapable(s.external);
         setIsCharging(s.charging);
@@ -479,6 +485,8 @@ class AppleSmartBatteryPack : public IOService {
 public:
     void publishSnapshot(const x1e_batt::BattSnapshot &s) {
         setProperty("ID", 0ULL, 32u);
+        if (s.stableSerial[0]) setProperty("Serial", s.stableSerial);
+        setProperty("BankCount", 1ULL, 32u);
         setProperty("FeatureFlags", 1024ULL, 32u);
         OSDictionary *batteryData = x1e_batt::createBatteryData(s);
         if (batteryData) {
