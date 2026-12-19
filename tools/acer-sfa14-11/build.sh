@@ -22,6 +22,9 @@ for binary in "$efi" build/xnu-x1e/kernel-x1e-kc.macho; do
 done
 out=build/acer-sfa14-11
 mkdir -p "$out"
+clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
+  tools/acer-sfa14-11/restore-mode.m -o "$out/restore-mode"
+cp tools/acer-sfa14-11/install-mode.sh "$out/"
 cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h "$out/"
 cp tools/stage1-kc/native-display/X1EDpuTiming.h "$out/"
 cp tools/stage1-kc/native-display/X1EGopDisplay.cpp "$out/AcerDisplay.cpp"
