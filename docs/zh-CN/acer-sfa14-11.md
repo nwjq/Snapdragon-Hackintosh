@@ -48,6 +48,8 @@ LABEL=ACERLOCAL none auto rw,noauto 0 0
 
 重启后核对 `mount` 不含该卷，两个进程均不再阻塞。按卷 UUID 配合 `msdos` 的写法在此系统上仍会自动挂载。该设置只影响 macOS 运行期间的挂载，固件仍能读取启动文件。
 
+**已直接更新第十四项。** 在宏碁确认内置盘的 `disk0s4` 为 ACERLOCAL 后，执行 `diskutil mount nobrowse disk0s4`。在卷内 `EFI/UniXNU/Payloads` 用上述方法替换 `acer-bt.macho`，保留匹配的配套文件。23:20 从内置盘重启后，实机内核打印了新增的无线扫描记录。重新挂载，读回的 SHA-256 与控制端构建结果一致。本次没有启动 Ubuntu。
+
 [在线扩容工具](../../tools/acer-sfa14-11/grow-apfs.m)适用于这台机器的 26C62 原始镜像和既定 p2 边界。控制端在仓库根目录构建。
 
 ```sh
