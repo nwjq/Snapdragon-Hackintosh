@@ -1,8 +1,10 @@
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 
 #define X1E_TRACKPAD_TEST 1
 #include "X1ETrackpad.h"
+#include "X1EClickpad.h"
 #include "hid-mt2.h"
 
 static void testSchedule()
@@ -54,6 +56,36 @@ static struct hid_ptp_layout makeLayout(bool acer)
     for (uint16_t i = 0; i < layout.buttons; ++i)
         layout.button[i] = {uint16_t((acer ? 224 : 144) + i), 1, 0, 0, 1};
     return layout;
+}
+
+static void testClickpad()
+{
+    const auto layout = makeLayout(true);
+    X1EClickpad pad;
+    const uint32_t expected[] = {1, 3, 2, 0, 4, 0, 2, 0};
+    unsigned count = 0;
+    auto emit = [&](uint32_t mask) {
+        assert(count < sizeof(expected) / sizeof(expected[0]));
+        assert(mask == expected[count++]);
+    };
+    // Acer report 1: primary, secondary and middle are independent bits.
+    for (unsigned mask : {1u, 1u, 3u, 2u, 0u, 4u}) {
+        uint8_t packet[30] = {1};
+        packet[29] = mask;
+        struct hid_ptp_frame frame = {};
+        assert(hid_ptp_decode(&layout, packet, sizeof(packet), &frame) == HID_PTP_FRAME);
+        assert(frame.buttons == mask);
+        assert(!pad.frame(frame.buttons, 2, layout.buttons, true, emit));
+    }
+    pad.reset(emit); // Interrupted middle drag must release exactly once.
+    pad.reset(emit);
+    // Keep the chosen route through a drag. Single-button pads still infer right click.
+    assert(!pad.frame(1, 2, 1, true, emit));
+    assert(!pad.frame(1, 1, 1, false, emit));
+    assert(!pad.frame(0, 0, 1, false, emit));
+    assert(pad.frame(2, 1, 3, false, emit) == 2);
+    assert(!pad.frame(0, 0, 3, true, emit));
+    assert(count == sizeof(expected) / sizeof(expected[0]));
 }
 
 struct TestTrackpad {
@@ -149,9 +181,10 @@ static void testFourFingerSwipe(bool interrupt, bool acer)
 int main()
 {
     testSchedule();
+    testClickpad();
     for (int acer = 0; acer <= 1; ++acer) {
         testFourFingerSwipe(false, acer);
         testFourFingerSwipe(true, acer);
     }
-    puts("trackpad PASS: idle handover, bounded kicks, four-finger PTP hybrid and single-packet, MT stages, interrupted release");
+    puts("trackpad PASS: click routing, idle handover, bounded kicks, four-finger PTP hybrid and single-packet, MT stages, interrupted release");
 }

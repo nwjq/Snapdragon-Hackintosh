@@ -193,9 +193,10 @@ void SnapI2CHIDPointer::ptpFrame(void *ctx, const struct hid_ptp_contact *c, uin
     self->fReleases += self->fTouching && !tips;
     self->fTouching = tips != 0;
     uint32_t mtButtons = buttons;
-    if (self->fHandover && self->fEngine.l.buttons == 1u) {
+    // MT2 has a single click bit. Preserve independent PTP buttons on the pointer path.
+    if (self->fHandover && self->fEngine.l.buttons) {
         const bool separate = __atomic_load_n(&gX1EClickpadMode, __ATOMIC_ACQUIRE) != 0;
-        mtButtons = self->fClickpad.frame(buttons, confident, separate, [&](uint32_t mask) {
+        mtButtons = self->fClickpad.frame(buttons, confident, self->fEngine.l.buttons, separate, [&](uint32_t mask) {
             self->dispatchRelativePointerEvent(self->fNow, 0, 0, mask);
         });
     }

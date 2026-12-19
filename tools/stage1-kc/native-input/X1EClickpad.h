@@ -7,7 +7,7 @@ struct X1EClickpad {
     bool separate = false;
 
     template <typename Dispatch>
-    uint32_t frame(uint32_t physical, uint32_t fingers, bool enabled, Dispatch dispatch)
+    uint32_t frame(uint32_t physical, uint32_t fingers, uint32_t buttonCount, bool enabled, Dispatch dispatch)
     {
         if (!pressed && physical)
             separate = enabled;
@@ -16,7 +16,8 @@ struct X1EClickpad {
             return physical;
         }
         if (physical != pressed) {
-            forwarded = physical == 1 && fingers >= 2 ? 2 : physical;
+            // Only a single-button pad needs a secondary click inferred from contacts.
+            forwarded = buttonCount == 1 && physical == 1 && fingers >= 2 ? 2 : physical;
             dispatch(forwarded);
             pressed = physical;
         }
