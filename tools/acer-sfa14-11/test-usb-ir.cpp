@@ -108,12 +108,36 @@ int main()
 
     // A stopped endpoint cannot retain a link to a previous transfer ring.
     page[22] = {0, 27u << 24, (3u << 16) | (32u << 10) | 1};
-    assert(acerRoute() == 4 && cameraTail == 0);
+    assert(acerRoute() == 4 && videoTail == 0);
     page[129].control = link;
     page[144] = {0, ir2 | 50, isoch};
     page[86].status = 0x1a01;
     page[160] = {0, ir2 | 12, isoch | 1};
+    page[161] = {0x1a80, ir2, link};
     cameraDoorbell(base, 1, 3);
     assert(page[144].status == (ir2 | 50) && page[160].status == 12);
+    const auto videoLink = videoTail;
+    assert(videoLink);
+
+    // EP0's completed segment is recycled before the next doorbell.
+    // The endpoint context still points at the old, now unowned link.
+    constexpr uint32_t ir1 = 1u << 22;
+    page[82].status = 0x1b01;
+    page[176] = {0x1e00, ir1, link | 1};
+    page[224] = {0, ir1 | 8, (2u << 10) | 1};
+    page[225] = {0x1f00, ir1, link};
+    cameraDoorbell(base, 1, 1);
+    assert(!page[176].status && page[224].status == 8 && controlTail);
+    page[176].control = link;
+    page[225].control |= 1;
+    page[240] = {0, ir1 | 64, (3u << 10) | 1};
+    page[241] = {0x1b00, ir1, link};
+    cameraDoorbell(base, 1, 1);
+    assert(!page[225].status && page[240].status == 64 && controlTail);
+    page[23] = {0, 6u << 24, (1u << 16) | (32u << 10) | 1};
+    page[4].status = 16;
+    assert(acerRoute() == 2 && !controlTail && videoTail == videoLink);
+    page[24] = {0, 1u << 24, (34u << 10) | 1};
+    assert(acerRoute() == 1 && !videoTail);
     puts("USB2 event routing, cycle bits and linked transfer rings passed");
 }
