@@ -70,5 +70,29 @@ int main()
         page[256+j] = {0, (2u<<22)|3060, (5u<<10)|1};
     cameraDoorbell(base, 1, 3);
     assert(irNormalized == 794 && page[256+791].status == 3060);
+    // The first segment gets recycled before the host updates the context.
+    // Link ownership passes to hardware on append. Its TC bit toggles phase.
+    constexpr uint32_t link = 6u << 10, isoch = 5u << 10, ir2 = 2u << 22;
+    page[86].status = 0x1701;
+    page[112] = {0, ir2 | 10, isoch | 1};
+    page[113] = {0x1800, ir2, link | 2};
+    page[128] = {0, ir2 | 22, isoch};
+    page[129] = {0x1900, ir2, link | 1};
+    cameraDoorbell(base, 1, 3);
+    assert(page[112].status == 10 && page[113].status == ir2 && page[128].status == (ir2 | 22));
+    page[112] = {0, ir2 | 11, isoch}; // old context no longer reaches the new TDs
+    page[113].control |= 1;
+    cameraDoorbell(base, 1, 3);
+    assert(page[112].status == (ir2 | 11) && !page[113].status && page[128].status == 22);
+
+    // A stopped endpoint cannot retain a link to a previous transfer ring.
+    page[19] = {0, 27u << 24, (3u << 16) | (32u << 10) | 1};
+    assert(acerRoute() == 4 && cameraTail == 0);
+    page[129].control = link;
+    page[144] = {0, ir2 | 50, isoch};
+    page[86].status = 0x1a01;
+    page[160] = {0, ir2 | 12, isoch | 1};
+    cameraDoorbell(base, 1, 3);
+    assert(page[144].status == (ir2 | 50) && page[160].status == 12);
     puts("USB2 event routing, cycle bits and linked transfer rings passed");
 }

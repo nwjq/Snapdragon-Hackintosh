@@ -46,6 +46,14 @@ struct CameraQueue {
 };
 
 static CameraQueue hardwareQueue;
+// The USB2 bus has one fixed camera. Keep the last link and expected cycle
+// only while its video endpoint remains configured and running.
+static uint64_t cameraTail;
+static void resetCameraTail()
+{
+    __atomic_store_n(&cameraTail, 0, __ATOMIC_RELEASE);
+}
+
 #ifndef ACER_USB_IR_TEST
 // Use one private hardware ring. Relaying directly from the system's IR0
 // exposes every transfer to both the command and the transfer handlers.
@@ -65,6 +73,7 @@ static bool prepareCameraEvents()
 
 static void resetCameraEvents()
 {
+    resetCameraTail();
     bzero(cameraEvents->getBytesNoCopy(), 32768);
     auto *table = cameraTrb(cameraTable);
     table->param = cameraTable - 16384;
@@ -97,6 +106,8 @@ static unsigned acerRoute()
         if ((flags & 1u) != source.phase) break;
         __asm__ volatile("dmb oshld" ::: "memory");
         const unsigned type = (flags >> 10) & 63u;
+        // A command completion or port change can invalidate the endpoint.
+        if (type == 33u || type == 34u) resetCameraTail();
         if (type == 39u) ++irWrap;
         const unsigned dci = (flags >> 16) & 31u;
         const unsigned route = type != 32u ? 0u : dci == 3u ? 2u : 1u;
@@ -105,6 +116,7 @@ static unsigned acerRoute()
             if (dci == 3) {
                 ++isochCode[irLast == 1 ? 0 : irLast == 13 ? 1 : irLast == 23 ? 2 : 3];
                 if (flags & 4) ++isochED;
+                if (irLast != 1 && irLast != 13) resetCameraTail();
             }
         }
         CameraQueue &q = irQueue[route];
@@ -138,15 +150,36 @@ static void cameraDoorbell(volatile uint32_t *base, unsigned slot, unsigned dci)
     auto *ctx = cameraTrb(device + dci * stride);
     if (!ctx) return;
     uint64_t ptr = reinterpret_cast<volatile uint64_t *>(ctx)[1];
+    // The running endpoint context can still refer to the first batch.
+    // AppleUSBXHCI recycles those segments. On append, continue at the
+    // link that just changed ownership, before DWC3 reaches the new TDs.
+    if (dci == 3) {
+        const uint64_t tail = __atomic_exchange_n(&cameraTail, 0, __ATOMIC_ACQ_REL);
+        if ((tail >> 56) == slot) {
+            auto *link = cameraTrb(tail & 0x0000000ffffffff0ULL);
+            if (link) {
+                const uint32_t flags = link->control;
+                if (((flags >> 10) & 63u) == 6 && (flags & 1) == (tail & 1))
+                    ptr = tail & 0xfffffffffULL;
+            }
+        }
+    }
     unsigned phase = ptr & 1;
     ptr &= ~15ULL;
     for (unsigned j = 0; j < 4096; ++j) {
         auto *td = cameraTrb(ptr);
         if (!td) break;
         uint32_t flags = td->control;
-        if ((flags & 1) != phase) break;
         const unsigned type = (flags >> 10) & 63u;
+        if ((flags & 1) != phase) {
+            if (dci == 3 && type == 6)
+                __atomic_store_n(&cameraTail, (uint64_t(slot) << 56) | ptr | phase, __ATOMIC_RELEASE);
+            break;
+        }
         if (type == 6) {
+            // DWC3 can stop on a link as well as a data TRB.
+            if (dci == 3 && (td->status >> 22) == 2)
+                td->status = td->status & 0x3fffffu;
             phase ^= (flags >> 1) & 1;
             ptr = td->param & ~15ULL;
             continue;
