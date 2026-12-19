@@ -219,7 +219,9 @@ xcrun clang++ -arch arm64 -O2 -std=c++17 -fobjc-arc -framework Metal -framework 
 sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 ```
 
-驱动目录使用 ACER/SFA14-11。旧内核默认按 LENOVO/83ED 查找固件，安装时用符号链接指向宏碁目录。安装器恢复镜像中被禁用的 coreaudiod 和 audiomxd 服务，安装 CoreAudio 插件和一次性开机任务。切回第十项可跳过自动加载完整 ADSP。只停用开机任务可执行 `sudo launchctl disable system/local.acer.sfa14-11.audio` 后重启。
+驱动目录使用 ACER/SFA14-11。旧内核默认按 LENOVO/83ED 查找固件，安装时用符号链接指向宏碁目录。安装器依次恢复镜像中被禁用的 bluetoothd、coreaudiod 和 audiomxd 服务，安装 CoreAudio 插件和一次性开机任务。切回第十项可跳过自动加载完整 ADSP。只停用开机任务可执行 `sudo launchctl disable system/local.acer.sfa14-11.audio` 后重启。
+
+即使蓝牙关闭，CoreAudio 也会查找由 bluetoothd 提供的 `com.apple.BTAudioHALPlugin.xpc`。禁用该服务时，4 秒内记录到 37 条查找失败日志，另有大量重复日志被系统合并。取两次 8 秒空闲样本，恢复服务前 launchd 和 coreaudiod 的累计 CPU 时间分别增加 7.34 和 3.19 秒，恢复后分别增加 0.04 和 0 秒，4 秒内未再记录该查找错误。重新运行安装器并重启，开机任务退出码为 0，音频阶段 70。再观察 8 秒未见该错误，系统默认输入和输出仍为 48 kHz 的内置设备。50% 音量下左、右声道分时播放测得 −39.8 和 −42.5 dBFS。只恢复系统服务，未验证蓝牙配对或蓝牙音频。
 
 内核原先只有电池用的精简固件，音频初始化停在 -20。原机固件通过校验，切到完整 ADSP 耗时 259 毫秒。两路 SoundWire 各枚举 2 颗功放，音频进入阶段 70。系统报告 Acer SFA14-11 Audio 为内置默认输入、输出和提示音设备，双向均为双声道 48 kHz。
 

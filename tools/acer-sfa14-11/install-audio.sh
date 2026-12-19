@@ -43,7 +43,9 @@ EOF
 chown root:wheel "$plist"
 chmod 644 "$plist"
 plutil -lint "$plist"
-for svc in com.apple.audio.coreaudiod com.apple.audiomxd; do
+# Even with the radio off, CoreAudio repeatedly looks up the Bluetooth HAL
+# endpoint if the image disabled its provider. Register it before coreaudiod.
+for svc in com.apple.bluetoothd com.apple.audio.coreaudiod com.apple.audiomxd; do
     launchctl enable "system/$svc"
     if ! launchctl print "system/$svc" >/dev/null 2>&1; then
         launchctl bootstrap system "/System/Library/LaunchDaemons/$svc.plist"
