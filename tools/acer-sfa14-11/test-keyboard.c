@@ -20,23 +20,19 @@ int main(void)
         [48] = 0x95, 6, 0x75, 8, 0x15, 0, 0x25, 101,
         0x05, 7, 0x19, 0, 0x29, 221, 0x81, 0
     };
-    uint8_t copy[sizeof(original)];
-    memcpy(copy, original, sizeof(copy));
-    hid_kbd_fix_ite_range(0x048d, 0x8987, copy, 55);
-    hid_kbd_fix_ite_range(0x048d, 0x8988, copy, sizeof(copy));
-    hid_kbd_fix_ite_range(0x36b6, 0x8987, copy, sizeof(copy));
-    assert(!memcmp(copy, original, sizeof(copy)));
+    uint8_t copy[HID_KBD_ITE_DESC_BYTES];
+    assert(!hid_kbd_fix_ite_range(0x048d, 0x8987, original, 55, copy));
+    assert(!hid_kbd_fix_ite_range(0x048d, 0x8988, original, sizeof(original), copy));
+    assert(!hid_kbd_fix_ite_range(0x36b6, 0x8987, original, sizeof(original), copy));
     for (unsigned i = 48; i < 64; i++) {
-        copy[i] ^= 1;
-        hid_kbd_fix_ite_range(0x048d, 0x8987, copy, sizeof(copy));
-        copy[i] ^= 1;
-        assert(!memcmp(copy, original, sizeof(copy)));
+        original[i] ^= 1;
+        assert(!hid_kbd_fix_ite_range(0x048d, 0x8987, original, sizeof(original), copy));
+        original[i] ^= 1;
     }
-    hid_kbd_fix_ite_range(0x048d, 0x8987, copy, sizeof(copy));
-    hid_kbd_fix_ite_range(0x048d, 0x8987, copy, sizeof(copy));
-    assert(copy[55] == 221);
-    copy[55] = 101;
-    assert(!memcmp(copy, original, sizeof(copy)));
+    assert(hid_kbd_fix_ite_range(0x048d, 0x8987, original, sizeof(original), copy) == sizeof(copy));
+    assert(original[55] == 101 && !memcmp(copy, original, 54));
+    assert(copy[54] == 0x26 && copy[55] == 221 && copy[56] == 0);
+    assert(!memcmp(copy + 57, original + 56, sizeof(original) - 56));
 
     /* The fallback keyboard must emit one down/up even on repeat or reset. */
     struct hid_kbd_state state = {0};

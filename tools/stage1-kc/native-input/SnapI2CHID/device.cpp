@@ -18,7 +18,11 @@ bool SnapI2CHIDDevice::initWithBus(SnapI2CHIDBus *bus)
     if (!ok)
         return false;
     fBus = bus;
-    fDescriptor = OSData::withBytes(dev->rdesc, dev->rdesc_len);
+    uint8_t corrected[HID_KBD_ITE_DESC_BYTES];
+    const uint32_t length = hid_kbd_fix_ite_range(dev->desc.vendor_id, dev->desc.product_id,
+                                                  dev->rdesc, dev->rdesc_len, corrected);
+    fDescriptor = length ? OSData::withBytes(corrected, length) :
+                           OSData::withBytes(dev->rdesc, dev->rdesc_len);
     fProduct = bus->copyProduct();
     fReport = IOBufferMemoryDescriptor::withCapacity(dev->desc.max_input, kIODirectionOutIn);
     fVendor = dev->desc.vendor_id;
@@ -47,8 +51,6 @@ IOReturn SnapI2CHIDDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) 
         fDescriptor->getBytesNoCopy(), fDescriptor->getLength(), kIODirectionOutIn);
     if (!md)
         return kIOReturnNoMemory;
-    hid_kbd_fix_ite_range(fVendor, fProductID, static_cast<uint8_t *>(md->getBytesNoCopy()),
-                          fDescriptor->getLength());
     *descriptor = md;
     return kIOReturnSuccess;
 }

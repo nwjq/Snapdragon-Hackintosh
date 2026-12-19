@@ -41,8 +41,10 @@ struct hid_kbd_state {
     uint16_t consumer;
 };
 
-/* Update only the descriptor copy for IOHIDFamily, never the transport's identity. */
-void hid_kbd_fix_ite_range(uint16_t vendor, uint16_t product, uint8_t *desc, uint32_t len);
+/* Return the replacement length for IOHIDFamily, or zero to keep the original. */
+#define HID_KBD_ITE_DESC_BYTES 177u
+uint32_t hid_kbd_fix_ite_range(uint16_t vendor, uint16_t product, const uint8_t *desc, uint32_t len,
+                               uint8_t out[HID_KBD_ITE_DESC_BYTES]);
 
 /* One key transition: down 1 or 0. */
 typedef void (*hid_kbd_emit_fn)(void *ctx, uint32_t page, uint32_t usage, uint32_t down);
