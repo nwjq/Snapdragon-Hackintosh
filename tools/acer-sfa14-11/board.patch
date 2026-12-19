@@ -1,13 +1,14 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -33,5 +33,5 @@
+@@ -33,5 +33,6 @@
  #include "X1EDpuTiming.h"
  #include "X1EEdpAux.h"
 -#include "X1ETypecDp.h"
 +#include "AcerDp.h"
++#include "AcerBattery.h"
  #include "X1EDpuPcc.h"
  #include "X1EDpu10Bit.h"
-@@ -141,5 +141,7 @@
+@@ -141,5 +142,7 @@
  static uint32_t gX1EDpRecoveries = 0;
  static bool gX1ESecondPort = false;
 -static x1e_typec_dp::DpConnectors gX1EDpConnectors{};
@@ -16,7 +17,7 @@
 +static volatile uint8_t *gAcerHpd = nullptr;
  static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
  static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
-@@ -421,7 +423,12 @@
+@@ -421,7 +424,12 @@
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -30,7 +31,7 @@
      uint32_t fTimingCount;
      uint32_t fTimingHz[kMaxTimings];
      // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
-@@ -465,9 +472,9 @@
+@@ -465,9 +473,9 @@
      void publishCursorDiag();
  public:
      void cursorKnobChanged();
@@ -43,13 +44,13 @@
      void setDpuUbwcMode(int mode);
      int runDpu10BitSelfTest(int mode);
      IOReturn triggerTracePublish(int mode);
-@@ -676,4 +683,5 @@
+@@ -676,4 +684,5 @@
      uint64_t fStripeSrcHeight = 0;
      bool fStripeScaled = false;
 +    uint32_t fAcerClip = UINT32_MAX;  // fixed for the entire worker batch
      bool fStripeB3A8 = false;
      bool fStripeStop = false;
-@@ -811,12 +819,9 @@
+@@ -811,12 +820,9 @@
      uint32_t fDpuVStart = 0;        // first active line (INTF_DISPLAY_V_START_F0 / hsync period)
      uint32_t fDpuMilliHz = 0;       // panel refresh measured from INTF_FRAME_COUNT, in mHz
      IOLock *fDpuCtlLock = nullptr;  // leaf lock guarding CTL_0 (0x15000) writes
@@ -65,7 +66,7 @@
      IOCommandGate *fDpuRefreshGate = nullptr;
      uint32_t fDpuRateWinStartFrame = 0;
      uint64_t fDpuRateWinStartNs = 0;
-@@ -1048,27 +1053,27 @@
+@@ -1048,27 +1054,27 @@
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_arm64_mm_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
              nullptr, 0, x1eArm64MmRegsSysctl, "A",
              "X1E M4a: read SCTLR_EL1, TCR_EL1, MAIR_EL1, MIDR_EL1");
@@ -100,7 +101,7 @@
  static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
  {
      (void)arg1;
-@@ -1301,6 +1306,9 @@
+@@ -1301,6 +1307,9 @@
  static int gX1EBrightnessPct = 50;
  static bool gX1EBrightnessInited = false;
 
@@ -110,7 +111,7 @@
  static constexpr uint16_t kX1EOledStepTable[16] = {
      20u, 44u, 80u, 128u, 188u, 260u, 348u, 452u,
      576u, 720u, 888u, 1080u, 1296u, 1536u, 1792u, 2047u
-@@ -1365,6 +1373,8 @@
+@@ -1365,6 +1374,8 @@
      auto *display = gX1EDisplay;
      if (!display)
          return ENODEV;
@@ -119,7 +120,7 @@
      if (!gX1EEdpAuxLock)
          gX1EEdpAuxLock = IOLockAlloc();
      if (gX1EEdpAuxLock)
-@@ -3003,6 +3013,6 @@
+@@ -3003,6 +3014,6 @@
                      ps.events++;
                      const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
 -                    gX1EDpConnectors.update(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
@@ -128,6 +129,40 @@
 +                                                                    ps.svid, ps.hpd), restarting);
                      tp->pendingAckMask |= (1u << port);
                      IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
+@@ -3105,7 +3116,3 @@
+         gX1EBattSnap.tempDeciK = st.temperature;
+-
+-        bool disch = (st.battery_state & 1u) != 0;
+-        bool chg   = (st.battery_state & 2u) != 0;
+-        bool ext   = (st.charging_source != 0u) || ((st.power_state & 1u) != 0);
+         uint32_t denom = gX1EBattSnap.fullCap > 0u ? gX1EBattSnap.fullCap : gX1EBattSnap.designCap;
+         int pct = 50;
+@@ -3115,4 +3122,7 @@
+             if (pct < 0) pct = 0;
+         }
++        const auto flow = acer_battery::flow(st.battery_state, st.power_state,
++                                             st.charging_source, st.rate, pct,
++                                             gX1EBattSnap.appliedStop);
+         int ma = 0;
+         if (st.rate != 0xFFFFFFFFu && st.rate < 0x80000000u) {
+@@ -3122,12 +3132,12 @@
+                 ma = (int)st.rate;
+             }
+-            if (disch && ma > 0) ma = -ma;
++            if (flow.discharging && ma > 0) ma = -ma;
+         }
+         gX1EBattSnap.percent = pct;
+-        gX1EBattSnap.external = ext;
+-        gX1EBattSnap.charging = chg;
+-        gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
++        gX1EBattSnap.external = flow.external;
++        gX1EBattSnap.charging = flow.charging;
++        gX1EBattSnap.full = flow.external && !flow.charging && !flow.discharging && (pct >= 98);
+         gX1EBattSnap.amperageMa = ma;
+-        gX1EBattSnap.limitHeld = ext && pct >= static_cast<int>(gX1EBattSnap.appliedStop) && !chg && !disch;
++        gX1EBattSnap.limitHeld = flow.held;
+         gX1EBattNeedStatus = false;
+         x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
 @@ -3400,4 +3410,6 @@
      if (gX1EBattLock) IOLockLock(gX1EBattLock);
      x1eBattPollStepLocked();
