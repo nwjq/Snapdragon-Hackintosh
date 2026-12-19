@@ -321,7 +321,16 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 
 **未通过。** 已在键盘设置添加中国大陆普通话，麦克风从自动改为明确选择 Acer SFA14-11 Audio。文本编辑首次启动听写提示找不到麦克风，指定设备后可启动，驱动有输入，切换到中文后未得到文字。
 
-系统目录已有约 584 MiB 的中文语音识别资源，但本地识别服务报告无法获取 zh-CN Assistant 资源。同期 MobileAsset 日志中 Siri Understanding 资源集请求返回 409，标记为版本降级冲突，错误 86。尚未确认系统能否重新取得可用的整套资源。
+用同一段普通话录音做无声对照，绕开麦克风和文本编辑。控制端在 48 kHz 和 16 kHz 单声道 WAV 下都返回“今天下午我们一起去公园散步”。宏碁两次都报音频格式不支持，但听写模块给出的可用采样率列表为空，支持的 20 个地区中没有已安装项。控制端已安装 zh_CN，可用采样率为 8 和 16 kHz。
+
+宏碁已有约 584 MiB 的中文识别文件。首次取得资源时，Siri Understanding 资源集中的中文唤醒资源三次未能完成个性化（6535，底层 AuthInstall 3194）。随后通过系统接口请求安装，Speech 返回网络错误，MobileAsset 同期记录 HTTP 409 和版本降级冲突（86）。尚未取得系统可用的听写资源。恢复后仍需在文本编辑实测普通话听写和继续编辑。
+
+从仓库根目录编译[无声检查工具](../../tools/acer-sfa14-11/check-dictation.swift)，传入一段有已知原文的录音。默认不请求安装。需要重试安装时，在文件名前加 `--install`。
+
+```sh
+swiftc -parse-as-library tools/acer-sfa14-11/check-dictation.swift -o /tmp/check-dictation
+/tmp/check-dictation sample.wav
+```
 
 ### D13 应用权限
 
