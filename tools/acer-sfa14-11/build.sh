@@ -22,7 +22,7 @@ for binary in "$efi" build/xnu-x1e/kernel-x1e-kc.macho; do
 done
 out=build/acer-sfa14-11
 mkdir -p "$out"
-cp tools/acer-sfa14-11/AcerPwm.h "$out/"
+cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h "$out/"
 cp tools/stage1-kc/native-display/X1EGopDisplay.cpp "$out/AcerDisplay.cpp"
 cp tools/stage1-kc/native-usb/X1EUsbXhci.cpp "$out/AcerUsb.cpp"
 cp tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp "$out/NVMeAcer.cpp"
@@ -60,6 +60,6 @@ PY
 mkdir -p "$out/Payloads" "$out/Drivers"
 cp "$efi" "$out/Drivers/DarwinBoot-rtc.efi"
 for ext in '' .adt .trustcache .gpuaddon; do
-  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-pwm.macho$ext"
+  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-panel.macho$ext"
 done
-echo "Verified $out/Payloads/acer-pwm.macho and sidecars"
+echo "Verified $out/Payloads/acer-panel.macho and sidecars"

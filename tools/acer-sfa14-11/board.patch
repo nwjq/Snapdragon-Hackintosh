@@ -1,20 +1,57 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -1301,4 +1301,6 @@
+@@ -1301,6 +1301,9 @@
  static int gX1EBrightnessPct = 50;
  static bool gX1EBrightnessInited = false;
-+
-+#include "AcerPwm.h"
 
++#include "AcerPwm.h"
++#include "AcerPanel.h"
++
  static constexpr uint16_t kX1EOledStepTable[16] = {
-@@ -1366,4 +1368,6 @@
+     20u, 44u, 80u, 128u, 188u, 260u, 348u, 452u,
+     576u, 720u, 888u, 1080u, 1296u, 1536u, 1792u, 2047u
+@@ -1365,6 +1368,8 @@
+     auto *display = gX1EDisplay;
      if (!display)
          return ENODEV;
 +    if (acer_pwm::requested)
 +        return acer_pwm::apply(display, raw, saveForWake);
      if (!gX1EEdpAuxLock)
          gX1EEdpAuxLock = IOLockAlloc();
-@@ -4976,4 +4980,7 @@
+     if (gX1EEdpAuxLock)
+@@ -4848,8 +4853,12 @@
+         IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
+         return false;
+     }
+-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fVideo.v_baseAddr & ~3UL, fVideo.v_rowBytes * fVideo.v_height,
+-                                                                         kIODirectionInOut);
++    uint32_t panel = 0;
++    PE_parse_boot_argn("acer-panel", &panel, sizeof(panel));
++    const bool native = panel == 1 && !fPanel && (fVideo.v_baseAddr & ~3UL) == acer_panel::base &&
++                        fVideo.v_width == 1360 && fVideo.v_height == 779 && fVideo.v_rowBytes == 5440;
++    const size_t bytes = native ? acer_panel::stride * acer_panel::height : fVideo.v_rowBytes * fVideo.v_height;
++    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fVideo.v_baseAddr & ~3UL, bytes, kIODirectionInOut);
+     if (memory) {
+         // Bare-metal X1E80100 UEFI GOP framebuffer: write-only Write-Combining mapping.
+         // Gunyah EL2 maps 0xe4800000 non-cacheable, so never read from fScanout; diff against
+@@ -4862,6 +4871,15 @@
+         return false;
+     }
+     fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
++    if (native) {
++        const char *error = acer_panel::activate();
++        setProperty("AcerPanel", error ? error : "2560x1600");
++        if (!error) {
++            fVideo.v_width = acer_panel::width;
++            fVideo.v_height = acer_panel::height;
++            fVideo.v_rowBytes = acer_panel::stride;
++        }
++    }
+     uint32_t scale = 2;
+     PE_parse_boot_argn("x1e-scale", &scale, sizeof(scale));
+     if (scale != 2 || fVideo.v_width < 1600 || (fVideo.v_width & 1) || (fVideo.v_height & 1))
+@@ -4975,6 +4993,9 @@
+     // On bare-metal GOP scanout, omit CursorPlane so WindowServer composites the cursor into the main surface.
      if (useGpu)
          setProperty("CursorPlane", 1ULL, 32);
 +    // Superclass startup can create X1EBacklight synchronously. It must
@@ -22,7 +59,8 @@
 +    acer_pwm::start(this);
      if (!IOMobileFramebufferLegacy::start(provider)) {
          IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
-@@ -6508,6 +6508,47 @@
+         stopCopies();
+@@ -6508,6 +6529,47 @@
      fDrawnCursorValid = true;
  }
 
@@ -70,18 +108,18 @@
  void XnuDisplay::blitSwCursorLocked()
  {
      if (fDpuFlipMode >= 2u && fDpuSmmuReady && fDpuCursorReady) {
-@@ -6516,6 +6557,10 @@
+@@ -6516,6 +6578,10 @@
      }
      restoreSwCursorLocked();
      drawSwCursorLocked();
-+    if (!fPanel && fDpuFlipMode==0u) {
++    if (!fPanel && fDpuFlipMode==0u && fVideo.v_width == 1360) {
 +        __atomic_store_n(&acerStats.moves,(uint32_t)fCursorMoves,__ATOMIC_RELAXED);
 +        acerHud(fScanout,fVideo.v_width,fVideo.v_height,fVideo.v_rowBytes);
 +    }
  }
 
  IOReturn XnuDisplay::moveCursor(bool image)
-@@ -6785,6 +6830,7 @@
+@@ -6785,6 +6851,7 @@
      // under a quarter of 2944x1840, so its frames were ignored and the screen froze on the previous mode. Cursor surfaces are
      // at most 256x256 (65,536 px), far below 2944*1840/16 = 338,560 px.
      if (surface && area * 16 >= static_cast<uint64_t>(fRenderWidth) * fRenderHeight) {
@@ -89,7 +127,7 @@
          if (!fFrames++ && !fPanel)
              PE_initialize_console(nullptr, kPEDisableScreen);
          uint64_t now = mach_absolute_time(), gap = 0;
-@@ -7024,6 +7070,7 @@
+@@ -7024,6 +7091,7 @@
                      return ok;
                  });
              const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
@@ -97,7 +135,7 @@
              if (!waitedOk || (seq && active != seq) || (refresh && active)) {
                  fGpuFrameSkips++;
                  if (!refresh && (!seq || active == seq) && fTraceOn)
-@@ -7057,6 +7104,14 @@
+@@ -7057,6 +7125,14 @@
                                       static_cast<uint32_t>(ioSurfaceHeight(surface)));
              }
          }
@@ -112,7 +150,7 @@
          releasePreUbwc();
          const bool current = !seq || __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
          if (seq && current) {
-@@ -7084,28 +7139,56 @@
+@@ -7084,28 +7160,56 @@
  bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, bool refresh, bool ready)
  {
      if (!surface || !fShadow || !fScanout || !fRowDirtyX0 || !fRowDirtyX1 || !fPendingDirtyX0 || !fPendingDirtyX1)
@@ -175,7 +213,7 @@
 
      if (!ready && (gpuFence || fAdrenoSvc)) {
          x1e_gpu::X1ESurfaceFenceReply reply{};
-@@ -7116,7 +7199,7 @@
+@@ -7116,7 +7220,7 @@
                  absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsed);
                  return elapsed;
              }, [&](uint64_t target, uint64_t remaining) { return adrenoWaitFence(target, remaining); }))
@@ -184,7 +222,7 @@
      }
      __asm__ volatile("dsb ish" ::: "memory");
 
-@@ -7132,19 +7215,19 @@
+@@ -7132,19 +7236,19 @@
      };
      // A refresh of a surface a newer swap has replaced (fShown moves before that swap's capture) would put an old frame back.
      if (refresh && surface != fShown)
@@ -208,7 +246,7 @@
          if (fXMapSourceWidth != width) {
              for (uint32_t x = 0; x < fRenderWidth; x++)
                  fXMap[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * width) / fRenderWidth);
-@@ -7192,6 +7275,23 @@
+@@ -7192,6 +7296,23 @@
      if (fRenderHeight > 0 && fRenderWidth > 0) {
          uint32_t cpx = *reinterpret_cast<const uint32_t *>(fShadow + static_cast<size_t>(fRenderHeight / 2) * fRenderWidth * 4u + (fRenderWidth / 2) * 4u);
          fLastCenter = cpx;
@@ -232,7 +270,7 @@
          fLastLit = (cpx & 0xffffffu) != 0 ? 1 : 0;
      }
      fLastCopiedSeed = ioSurfaceUnlockSeed(surface);
-@@ -9681,6 +9781,7 @@
+@@ -9681,6 +9802,7 @@
          }
      }
      if (any) {
@@ -240,7 +278,7 @@
          waitDpuSafeBeam(dirtyY0, dirtyY1);
          for (uint32_t y = dirtyY0; y <= dirtyY1; y++) {
              uint32_t x0 = fFlushDirtyX0[y], x1 = fFlushDirtyX1[y];
-@@ -9691,6 +9792,11 @@
+@@ -9691,6 +9813,11 @@
      }
      if (fScanoutLock)
          IOLockUnlock(fScanoutLock);
@@ -252,6 +290,29 @@
      if (publish && fTraceOn)
          tracePresent();   // also when nothing changed: the frame is on the panel as of now
      if (any) {
+@@ -10293,10 +10420,10 @@
+         }
+         if (!timingsOk)
+             break;
+-        if (!(appendString(product, "ManufacturerID", fPanel ? "CYS" : "APP") &&
+-              appendNumber(product, "ProductID", fPanel ? 0xbc5a : 0xa068) &&
++        if (!(appendString(product, "ManufacturerID", fPanel ? "CYS" : "BOE") &&
++              appendNumber(product, "ProductID", fPanel ? 0xbc5a : 0x0af2) &&
+               appendNumber(product, "SerialNumber", displaySerial) &&
+-              appendString(product, "ProductName", fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
++              appendString(product, "ProductName", fPanel ? "TYPEC" : "Acer SFA14-11") &&
+               appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
+               appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
+             break;
+@@ -10487,7 +10614,7 @@
+ IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
+ {
+     const uint32_t dispW = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));
+-    *pitch = static_cast<unsigned int>(dispW * 25.46 / (fPanel ? 344u : kWidthMM) + 0.5);
++    *pitch = static_cast<unsigned int>(dispW * 25.4 / (fPanel ? 344.0 : 301.824) + 0.5);
+     return kIOReturnSuccess;
+ }
+
 --- a/AcerUsb.cpp
 +++ b/AcerUsb.cpp
 @@ -54,8 +54,11 @@

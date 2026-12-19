@@ -6,7 +6,7 @@
 
 ## 启动与回退
 
-[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第八项 `acer-pwm` 使用 `Payloads/acer-pwm.macho` 和 `Drivers/DarwinBoot-rtc.efi`，支持内屏 PWM 调光。需要回退时选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第八项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
+[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第九项 `acer-panel` 使用 `Payloads/acer-panel.macho` 和 `Drivers/DarwinBoot-rtc.efi`，开启原生全屏与 PWM 调光。若画面异常，选第八项 `acer-pwm` 回退至 1360×779。若调光异常，选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第九项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
 
 保留第四项原有的联网桌面 `Payloads/acer.macho` 和第三项无 Wi-Fi 的 `Payloads/kc-x1e.macho`。这两个回退入口都跳过偏好迁移，仅用于救援。菜单包含放宽系统保护的实验性启动参数，仅供测试机使用。
 
@@ -18,7 +18,7 @@
 
 时间修复要求重新编译应用了仓库补丁的 DarwinBoot 和 ArmDTPlatform，并重新链接分段内核。只换启动菜单不会生效。构建引导程序见 [build-unixnu-efi.sh](../../tools/build-unixnu-efi.sh)。默认从 `build/efi/DarwinBoot.efi` 读取，也可用 `ACER_DARWINBOOT` 指定编译产物。
 
-运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-pwm.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第七项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
+运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-panel.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第八项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
 
 ## 2026-12-19 第一轮实测
 
@@ -60,10 +60,15 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
 | E24 | 通过 | 搜索 Appearance 切至深色，退出并重开系统设置后窗口仍为深色，用户偏好值为 Dark。测完已切回浅色。 |
 | D11 | 通过 | 在预览中逐一打开并检查全屏 1360×779、Safari 窗口 1436×797（含阴影）和截图工具框选的 1020×585 区域。 |
 
+### F01 原生分辨率
+
+**通过。** 第九项 `acer-panel=1` 在 BOE NE140QDM-NX2 实测。固件最高只提供 1360×779，原先两路各把 680×779 放大至 1280×1466，上下各留 67 行。macOS 显示驱动接管后保持 eDP 时序，在保留显存内将两路改为各 1280×1600，行跨度 10240 字节。仅匹配本机固件布局时切换。GRUB 和早期启动文字仍用固件分辨率。
+
+26C62 的 I/O 注册表报告 `AcerPanel=2560x1600`，VIG0 读回源与目标均为 1280×1600、纵向偏移 0。CoreGraphics 默认 1280×800 点、2560×1600 像素、60 Hz。全屏测试图在实屏可见四角不同色块、四边白线、同心圆和跨越中缝的水平线。内核包 SHA-256 前缀 `e7b2fb4409a7`。
+
 ### 尚未通过的检查
 
 - B02、B05 系统已枚举 I²C 键盘和触控板，尚未验证实键、手势和连续操作。
-- F01 早期 CoreGraphics 仅报告 1360×779、60 Hz。第八项的显示设置列出 1360×779 与 1186×740。仍未显示 2560×1600，且内建屏模式顶部菜单栏占 91 像素。
 - I01、I14 第五项启动时已自动上报电量，首次手动开启电池与 SMC 后读到外部供电、电量 100%、循环 1 次。系统提示建议维修，最大容量百分比缺失，健康状态仍需核查。
 
 ### B01 首次登录排查
