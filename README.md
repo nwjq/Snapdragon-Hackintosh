@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="MILESTONES.md">宏碁适配里程碑</a> ·
+  <a href="MILESTONES.md">宏碁产品里程碑</a> ·
   <a href="https://apple.sqlsec.com/">上游官网</a> ·
   <a href="docs/zh-CN/install.md">Yoga 安装教程</a> ·
   <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
@@ -29,7 +29,7 @@
 
 ## 宏碁 SFA14-11
 
-**已从内置 NVMe 进入加速桌面，外接键鼠和内置 Wi-Fi 通过实测。** 下一步是远程诊断和内置输入。查看[适配里程碑与自动化能力](MILESTONES.md)及[实机基线、重建与回退](docs/zh-CN/acer-sfa14-11.md)。
+**已从内置 NVMe 进入加速桌面，外接键鼠和内置 Wi-Fi 通过实测。** 查看[产品里程碑](MILESTONES.md)及[实机基线、重建与回退](docs/zh-CN/acer-sfa14-11.md)。
 
 下文保留上游 Yoga Slim 7x 的技术说明、成绩和安装流程。宏碁使用不同的屏幕、相机、启动配置和磁盘布局，请以本分支文档为准。
 
