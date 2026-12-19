@@ -28,7 +28,8 @@ int main()
         p[12] = 0x237ff;
     }
     const auto initial = mdp;
-    for (Canvas c : {native, hidpi}) {
+    assert(canvasFor(1).w == hidpi.w && canvasFor(1512).h == 1890);
+    for (Canvas c : {native, hidpi, canvasFor(1800), canvasFor(1352), canvasFor(1144)}) {
         mdp = initial;
         ticks = 0;
         assert(!configure(mdp.data(), c));
@@ -41,10 +42,24 @@ int main()
             assert((p[0xa04/4] & 1) == (c.w != width));
             if (c.w != width) {
                 assert(p[0xa40/4] == p[0] && p[0xa48/4] == p[3]);
-                assert(p[0xa10/4] == p[0xa14/4] && p[0xa10/4] == (189u << 21)/160);
+                assert(p[0xa10/4] == p[0xa14/4] && p[0xa10/4] == (uint64_t(c.w) << 21)/width);
             }
         }
     }
+    // One fixed-pitch allocation with the active image anchored at the top left.
+    mdp = initial;
+    assert(!configure(mdp.data(), hidpi, largest.stride()));
+    for (auto c : {presets[1], presets[3], presets[2], presets[0]}) {
+        ticks = 0;
+        assert(!configure(mdp.data(), c, largest.stride(), true));
+        for (unsigned i = 0; i < 2; ++i) {
+            auto p = mdp.data() + (0x4000 + i*0x2000)/4;
+            assert(p[0] == ((c.h << 16) | c.w/2) && p[2] == i*c.w/2);
+            assert(p[9] == 14400 && p[3] == 0x06400500 && p[4] == i*1280);
+        }
+    }
+    const auto saved = mdp;
+    assert(configure(mdp.data(), largest, hidpi.stride(), true) && mdp == saved);
     mdp = initial;
     mdp[0x6014/4] = 0;
     const auto unknown = mdp;

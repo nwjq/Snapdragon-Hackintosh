@@ -13,11 +13,26 @@ struct Canvas {
     constexpr unsigned stride() const { return w * 4; }
 };
 constexpr Canvas native{width, height}, hidpi{3024, 1890};
-static_assert(hidpi.w * height == hidpi.h * width, "square pixels");
+// Logical widths follow the four reference presets, rounded to multiples
+// of eight so both axes have integral points and an exact 16:10 aspect.
+constexpr Canvas presets[] = {hidpi, {3600, 2250}, {2704, 1690}, {2288, 1430}};
+constexpr unsigned presetCount = sizeof(presets) / sizeof(presets[0]);
+constexpr Canvas largest = presets[1];
 constexpr unsigned base = 0xe4800000;
-static_assert(hidpi.stride() * hidpi.h <= 0x21c0000, "reserved GOP region");
+constexpr Canvas canvasFor(unsigned logicalWidth) {
+    for (auto c : presets)
+        if (c.w / 2 == logicalWidth) return c;
+    return hidpi;
+}
+constexpr bool validPresets() {
+    for (auto c : presets)
+        if ((c.w % 16) || (c.h % 2) || c.w * height != c.h * width ||
+            c.w > largest.w || c.h > largest.h || c.stride() * c.h > 0x21c0000) return false;
+    return true;
+}
+static_assert(validPresets(), "unsupported GOP canvas");
 
-inline const char *configure(volatile uint32_t *mdp, Canvas canvas)
+inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned stride = 0, bool resize = false)
 {
     auto reg = [mdp](unsigned offset) -> volatile uint32_t & { return mdp[offset / 4]; };
     constexpr unsigned flush = 0x15018, half = (height << 16) | (width / 2);
@@ -25,6 +40,9 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas)
         reg(0x44004) != half || reg(0x45004) != half)
         return "unexpected mixer";
 
+    if (!stride) stride = canvas.stride();
+    if (stride < canvas.stride() || stride > largest.stride() || canvas.h > largest.h)
+        return "invalid canvas";
     const bool scale = canvas.w != width;
     const uint32_t src = (canvas.h << 16) | (canvas.w / 2);
     // QSEED 3.3 RGB bilinear filter, 21 fractional bits. Identical phase
@@ -32,7 +50,7 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas)
     const uint32_t step = static_cast<uint32_t>((uint64_t(canvas.w) << 21) / width);
     struct Setting { unsigned offset; uint32_t next; };
     const Setting settings[] = {
-        {0,src}, {8,0}, {12,half}, {16,0}, {36,canvas.stride()},
+        {0,src}, {8,0}, {12,half}, {16,0}, {36,stride},
         {0x100,0}, {0x104,0}, {0x108,src}, {0x110,0}, {0x114,0}, {0x118,src},
         {0x120,0}, {0x124,0}, {0x128,src},
         {0xa04,scale ? 0xa0034401u : 0x4000u}, // blend, alpha/RGB bilinear, 8 bpc
@@ -46,7 +64,11 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas)
         unsigned p = 0x4000 + i * 0x2000;
         for (unsigned j = 0; j < count; ++j)
             saved[i][j] = reg(p + settings[j].offset);
-        if (reg(p) != 0x030b02a8 || reg(p+8) != i*680 || reg(p+12) != 0x05ba0500 ||
+        if (resize) {
+            if (reg(p+12) != half || reg(p+16) != i*1280 || reg(p+20) != base ||
+                reg(p+36) != stride || reg(p+48) != 0x237ff)
+                return "unexpected canvas";
+        } else if (reg(p) != 0x030b02a8 || reg(p+8) != i*680 || reg(p+12) != 0x05ba0500 ||
             reg(p+16) >> 16 != 67 || reg(p+20) != base || reg(p+36) != 5440 || reg(p+48) != 0x237ff)
             return "unexpected VIG";
     }
@@ -79,14 +101,14 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas)
 }
 
 #ifndef ACER_PANEL_TEST
-inline const char *activate(Canvas canvas)
+inline const char *activate(Canvas canvas, unsigned stride = 0)
 {
     IODeviceMemory *memory = IODeviceMemory::withRange(0x0ae01000ULL, 0x8f000ULL);
     if (!memory) return "no DPU descriptor";
     IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
     memory->release();
     if (!map) return "no DPU mapping";
-    const char *error = configure(reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()), canvas);
+    const char *error = configure(reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()), canvas, stride);
     map->release();
     return error;
 }
