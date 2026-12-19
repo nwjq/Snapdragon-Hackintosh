@@ -2395,6 +2395,9 @@ static int encodeFrameLocked(uint32_t slot, const uint8_t *ySrc, uint32_t yStrid
  * ========================================================================= */
 static int runReadOnlyProbeLocked()
 {
+    // This is a preflight probe. Once SYS_INIT has completed, ensureReadyLocked()
+    // returns immediately and cannot restore a stage overwritten by this probe.
+    if (gVpu.sysReady) return 0;
     void *file = nullptr;
     uint64_t fsz = 0;
     int frc = x1e_adsp_fw_open(kDefaultFwPath, &file, &fsz);
