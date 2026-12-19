@@ -230,3 +230,9 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 现在优先用固件报告的有效设计电压。仅对型号 418577PV-3S 且设计能量 50010 mWh 的电池，缺失电压时参考[对应机型的替换电池规格](https://www.batterypro.jp/product/u418577phv-3s1p-battery)推算为 11550 mV。这个值未经电池铭牌确认。IORegistry 分开保留原始 DesignVoltage 和换算用的 X1ECapacityVoltage。去掉固定的联想品牌、65 W 和电压电流值。
 
 实机试验内核读到 4329 和 4611 mAh，实时电压 13023 mV，pmset 显示接电、99% 且已充满，循环仍为 1 次。系统报告仍提示建议维修，最大容量百分比为空。保留原始数据，插拔电源与菜单栏对照待 I03。
+
+### G01 内置摄像头与 E23 照片亭
+
+**未通过。** Ubuntu 在 a200000.usb 下识别到 480 Mb/s 的 Sunplus PC Camera（1bcf:28c4），uvcvideo 绑定了两个接口。它独占 USB 2.0 控制器，和 USB-A 集线器、控制端 iPhone 无关。
+
+在独立试验项用 `acer-uvc=1` 探测第五条总线。实机读到 PORTSC=0x20206e1，端口有连接且供电。初次注册 3 个中断，改成单中断后再次启动，内核仅注册中断 0。两次 AppleUSBXHCI 均提示硬件只有 1 个 interrupter，驱动要求 3 个。IOUSB 树没有第五条总线，系统报告也没有摄像头。后续需解决单事件环的主机控制器支持。默认启动不启用这项探测。
