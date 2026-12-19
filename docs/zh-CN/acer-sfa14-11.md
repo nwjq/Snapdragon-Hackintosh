@@ -166,6 +166,8 @@ xcrun clang++ -arch arm64 -O2 -std=c++17 -fobjc-arc -framework Metal -framework 
 
 第一次启动沿用第十一项设备树，漏掉了 arm-io/ane，系统日志仍报 ANECompiler 不支持当前架构。调整后构建脚本同时核对驱动和设备树，试验包需一并更新 .adt。识别成功与计算加速分别验证。
 
+第十二项重启后读到 `ane,t8132` 和 `ane-type=0xd0`。VPU 已在阶段 20，重复探测仍为 20。更换设备树后 Espresso 子网编译完成，但跨进程读取输入 IOSurface 失败，服务的执行计数为 0。原有布局检查针对 Darwin 27.3.0 的特定内核，当前兼容内核不符合，不能直接复用偏移。测试已恢复 Apple 服务和芯片标识开关。此后重启 WindowServer 并重新登录时设备意外重启一次，原因未定位。F11 仍未通过。
+
 ### B10 内屏背光
 
 这台 BOE0AF2 的 eDP 亮度寄存器能回读写入值，65% 调至 1% 时屏幕却未明显变暗。依照[宏碁板级设备树](https://github.com/Ratizux/linux-device-acer-sfa14-11/blob/1496aea353957662ba1ec265beec1c2097056e9f/x1e78100-acer-sfa14-11.dts)，实机从 Ubuntu 依次调到 85%、20%、50%。在同一白色画面上观察到亮、暗、中三档，PM8550 的 PWM3 分别读出 156、489、399，实测周期 851667 纳秒。GPIO8 反相输出，数值越高，背光越暗。
