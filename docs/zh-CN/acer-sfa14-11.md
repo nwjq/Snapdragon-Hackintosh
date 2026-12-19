@@ -713,6 +713,16 @@ swiftc -parse-as-library tools/acer-sfa14-11/check-dictation.swift -o /tmp/check
 
 复测用 ESP32 横向往返 1000 步。驱动只保留最近 512 帧，开启 `debug.x1e_ftrace_enable` 后，每隔约 3 秒和拖动结束时写 `debug.x1e_ftrace_publish=1`，用 `ioreg -a -r -c AppleParavirtDisplay -k X1EFrameTrace -d 1` 各存一份 plist，结束后关闭采集。控制端执行 `python3 tools/acer-sfa14-11/check-drag.py a.plist b.plist`。按序号合并同轮快照，略去第一帧，检查缺帧、混入其他轮次和未完成的记录。
 
+**F03 控制端对照。** 在 1512×982、最高 120 Hz 的 Mac 上，用 Quartz 模拟鼠标拖动测试程序自己的标题栏，每秒移动 400 点。每轮 8 秒，只统计中间 7 秒内指针和窗口横坐标的变化次数。目标输入频率 125 Hz 时，三轮指针每秒变化 124.44、124.79、124.18 次，窗口每秒变化 119.16、119.65、119.18 次。改为 240 Hz 后，分别为 227.58 和 119.80 次。这里测的是窗口位置，无法据此判断面板是否丢帧。宏碁前一轮使用 ESP32 和系统设置，还需在同一测试窗口中对照两种输入方式。
+
+用有辅助功能权限的终端运行下列命令。测试期间会移动鼠标，按任意普通键可中止。
+
+```sh
+clang -O2 -fobjc-arc -framework Cocoa tools/acer-sfa14-11/check-drag-reference.m -o /tmp/check-drag-reference
+/tmp/check-drag-reference 125
+/tmp/check-drag-reference 240
+```
+
 ### I04、I07 系统睡眠与唤醒后联网
 
 从苹果菜单选择睡眠，约 30 秒后才进入内核休眠。修复前，屏幕诊断停在恢复时基、调用 active() 之前。宏碁启用 12 核，构建上限为 16 核，原代码在恢复时遍历了超出拓扑范围的 CPU 编号。将停核、通知和时基恢复范围限制到系统实际 CPU 编号上限后，同一测试内核能返回桌面。启动时间未变，窗口清单一致，HTTPS 返回 200。
