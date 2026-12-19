@@ -13,6 +13,12 @@ export IOSSDK="${IOSSDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 export MACOS_SDK="${MACOS_SDK:-$(xcrun --sdk macosx --show-sdk-path)}"
 export KERNEL_SDKROOT="${KERNEL_SDKROOT:-$DVM_DIR/out/x12377/fakeroot}"
 
+# DarwinBoot requires 64 free bytes in the 1024-byte command line for RTC data.
+LC_ALL=C awk '/^args = ".*x1e-efi-clock=1/ && length($0) - 9 > 960 {
+  print FILENAME ":" NR ": boot args leave insufficient space for EFI time" > "/dev/stderr"
+  exit 1
+}' config/acer-sfa14-11.toml
+
 for path in build/xnu-x1e/{kernel-x1e-kc.macho,segaddrs.json} build/efi/kc-x1e.macho.trustcache; do
   [[ -s "$path" ]] || { echo "Missing prerequisite $path" >&2; exit 1; }
 done
