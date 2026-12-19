@@ -37,6 +37,8 @@ fi
 mkdir -p "$out"
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/restore-mode.m -o "$out/restore-mode"
+clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
+  tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/acer-sfa14-11/install-mode.sh "$out/"
 cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h "$out/"
 cp tools/stage1-kc/native-display/X1EDpuTiming.h "$out/"
