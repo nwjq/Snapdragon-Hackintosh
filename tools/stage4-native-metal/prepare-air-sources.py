@@ -58,6 +58,19 @@ def lowering_source(text):
             normalized.assign("air.").append(name, 9, std::string::npos);
         }
         const std::string &op = normalized.empty() ? name : normalized;""")
+    marker = '        if ((starts_with(op, "air.sin.") || starts_with(op, "llvm.sin.")) && a0()) {'
+    text = replace_once(text, marker, """        if (name == "air.fast_sinpi.f32" && a0()) {
+            // Reduce to [-1, 1] before multiplying by pi, then fold the
+            // outer quarters so integer inputs have an exact zero.
+            nir_def *x = a0();
+            nir_def *cycles = nir_fround_even(&b_, nir_fmul_imm(&b_, x, 0.5));
+            nir_def *r = nir_fsub(&b_, x, nir_fmul_imm(&b_, cycles, 2.0));
+            nir_def *fold = nir_fsub(&b_, nir_fsign(&b_, r), r);
+            nir_def *inner = nir_flt(&b_, nir_fabs(&b_, r), nir_imm_float(&b_, 0.5));
+            out.ssa = nir_fsin(&b_, nir_fmul_imm(&b_, nir_bcsel(&b_, inner, r, fold), 3.141592653589793));
+            return true;
+        }
+""" + marker)
     return replace_once(text, 'std::to_string(arg.arg_index) + " (" + arg.arg_name + ")");',
                         '''std::to_string(arg.arg_index) + " (" + arg.arg_name + ")" +
                                 " phase=AIR-entry kind=" + std::to_string(static_cast<unsigned>(arg.kind)) +
