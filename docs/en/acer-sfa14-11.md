@@ -2,6 +2,16 @@
 
 Measured on 2026-12-19 on one X1E-78-100 with 32 GB RAM and a 1 TB internal NVMe. macOS 27.3 (26C62) boots from the internal drive with Adreno acceleration, GOP timing and sRGB. Correcting the main surface row stride restored the desktop when only the pointer was visible. An ESP32 keyboard and mouse worked through a USB hub. The WCN7850 connected at 5 GHz, returned HTTP 200 over HTTPS on both IPv4 and IPv6 and reconnected after reboot and login. Built-in input reliability, sleep/wake and roaming remain unverified.
 
+## Independent development
+
+The [Acer fork](https://github.com/nwjq/Snapdragon-Hackintosh) aims to make the SFA14-11 usable every day without external peripherals. Development takes place on `acer/sfa14-11` from the tested baseline `7e496e6`. Board-specific differences can remain indefinitely. Select upstream fixes individually and verify them on the Acer. Release parity and contributing every change upstream are optional.
+
+The following acceptance goals remain open.
+
+1. **Built-in input**. Disconnect external input devices for cold boot and restart tests. Record GRUB navigation, Ubuntu input, macOS login and desktop behavior separately. Test Caps Lock, sustained typing, trackpad clicks and scrolling. The upstream lock ordering fix in `1c3b228` affects only the macOS driver and cannot explain a GRUB freeze.
+2. **Daily use**. Check system time and usable APFS capacity. Test normal first login, Metal applications, brightness, audio, battery and charging, Bluetooth, camera, external displays and each USB port. Record results and limitations separately.
+3. **Stability and recovery**. Repeat lid sleep and wake, Wi-Fi reconnection and sustained workloads. Keep a bootable fallback and verify desktop and data access after a failed upgrade.
+
 ## Boot and recovery
 
 The [UniXNU menu](../../config/acer-sfa14-11.toml) defaults to entry four, `Payloads/acer.macho`. Entry three retains the desktop without Wi-Fi using the existing `Payloads/kc-x1e.macho` and companion files. Both temporarily skip a stalled UserAccountUpdater and require normal login. Revisit this workaround before upgrading. The experimental boot arguments relax system protections. Use them only on a test machine.
