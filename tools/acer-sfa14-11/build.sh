@@ -40,7 +40,7 @@ clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/acer-sfa14-11/install-mode.sh "$out/"
-cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h "$out/"
+cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcSession.h "$out/"
 cp tools/stage1-kc/native-display/X1EDpuTiming.h "$out/"
 cp tools/stage1-kc/native-display/X1EGopDisplay.cpp "$out/AcerDisplay.cpp"
 cp tools/stage1-kc/native-usb/X1EUsbXhci.cpp "$out/AcerUsb.cpp"

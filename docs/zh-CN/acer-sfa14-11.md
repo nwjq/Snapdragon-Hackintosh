@@ -350,6 +350,25 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 
 两次均从独立启动项重启，控制端用 `check-camera.py -` 读取结果。第二次登录后内屏回读 1512×945、119.960 Hz，双输入总线均运行，HTTPS 返回 200。控制端用 Clang 的 AddressSanitizer 和 UndefinedBehaviorSanitizer 跑过 `test-uvc.cpp`，覆盖 JPEG 标记跨包、错误包、截断头和丢失帧尾。实测只验证短时间传输与帧边界，尚未验证解码、连续预览和重新打开。系统相机列表仍为空，G01、E23 未通过。
 
+**12 月 20 日 00:21–00:23，G01 独立预览通过，E23 待验。** 新第十五项使用 `acer-uvc=4`，登录后按需打开相机。旧的短采样与只读描述符项依次后移。默认第十四项保持不变。驱动只绑定独立 USB2 控制器上的 1bcf:28c4。系统报告仍为空。宏碁屏幕上的独立预览能看见用来观察屏幕的 iPhone 和支架，采集源是宏碁内置相机。
+
+打开时独占相机，按 640×480 MJPEG 取流。每次读最新完整帧，退出或两秒无读取后释放。视频包不再逐条写日志，避免每秒约 8000 条内核输出。控制端测试了分包重组、越界拒收和损坏帧恢复。宏碁本地用 ImageIO 解码并将像素实际画到位图中，统计相邻帧抽样变化。
+
+| 场景 | 有效解码帧 | 相邻画面变化次数 | 平均帧率 | 最大间隔 |
+|---|---:|---:|---:|---:|
+| 16 秒预览 | 330 | 329 | 20.53 | 52.3 ms |
+| 62 秒预览 | 1255 | 1254 | 20.22 | 53.2 ms |
+| 关闭后重开 3 次，每次 4 秒 | 各 88 | 各 87 | 21.74–21.77 | 53.4 ms |
+
+以上五轮解码错误、驱动拒收、传输错误和跳过的请求均为零。三次重开首帧分别为 375、386、380 毫秒。此处为夜间环境实测，未达到协商的 30 帧。预览程序不保存画面。
+
+在宏碁终端复测，最后一行将 `preview` 换成 `check` 可只测解码。
+
+```sh
+clang -fobjc-arc -framework Cocoa -framework ImageIO tools/acer-sfa14-11/camera.m -o camera
+sudo ./camera capture 20 | ./camera preview
+```
+
 ### F09 4K 播放和 F10 硬件导出
 
 在控制端运行 `bash tools/acer-sfa14-11/build-video.sh`，把生成的 `build/acer-sfa14-11-video` 目录和宏碁原机的 `qcvss8380.mbn` 传到宏碁。在这个目录中执行 `sudo bash install-video.sh ./qcvss8380.mbn`。安装器复用音频固件目录，通过 launchd 启动仓库的 VideoToolbox 服务。停止服务可用 `sudo launchctl bootout system/com.x1e.vt-encoderd`，重启后会再次加载。

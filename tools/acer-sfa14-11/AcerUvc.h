@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opt-in streaming test for the 1bcf:28c4 on SFA14-11, UVC 1.00.
-// Only counters leave the probe. The caller owns all buffers until HCHalted.
+// The caller owns all DMA buffers until HCHalted.
 #pragma once
 
+static constexpr unsigned kAcerUvcMax = 640 * 480 * 2;
+
+struct AcerUvcSink {
+    uint8_t *jpeg;
+    bool (*requested)();
+    void (*publish)(const uint8_t *, unsigned);
+};
+
 struct AcerUvcFrames {
+    AcerUvcSink *sink = nullptr;
     unsigned frames = 0, rejected = 0, bytes = 0, size = 0;
     int fid = -1;
     uint8_t prev = 0, last = 0;
@@ -23,6 +32,8 @@ struct AcerUvcFrames {
         for (unsigned i = p[0]; i < n; ++i) {
             prev = last;
             last = p[i];
+            if (size == kAcerUvcMax) { valid = false; break; }
+            if (sink) sink->jpeg[size] = p[i];
             ++size;
             if (size == 2 && (prev != 0xff || last != 0xd8)) valid = false;
         }
@@ -30,6 +41,7 @@ struct AcerUvcFrames {
             if (valid && size > 4 && prev == 0xff && last == 0xd9) {
                 ++frames;
                 bytes += size;
+                if (sink) sink->publish(sink->jpeg, size);
             } else ++rejected;
             size = 0;
             valid = false;
@@ -43,7 +55,7 @@ template <class Control, class Wait>
 static unsigned acerUvcStream(IOService *owner, uint8_t *buf, Control &control,
                               Wait &wait, volatile uint32_t *regs, unsigned db,
                               unsigned slot, unsigned ctx, uint8_t *pool, uint64_t pa,
-                              IOBufferMemoryDescriptor *&stream)
+                              IOBufferMemoryDescriptor *&stream, AcerUvcSink *sink)
 {
     if (!control(0x00, 9, 1, 0, 0)) return 1; // SET_CONFIGURATION
     bzero(buf, 26);
@@ -59,7 +71,7 @@ static unsigned acerUvcStream(IOService *owner, uint8_t *buf, Control &control,
     if (buf[2] != 1 || buf[3] != 6 || !payload || payload > packet) return 4;
     if (!control(0x21, 1, 0x200, 1, 26)) return 5; // VS_COMMIT_CONTROL
 
-    // One TRB per 125 us microframe. Queue a bounded 512 ms sample.
+    // One TRB per 125 us microframe, up to 512 ms in flight.
     // A ring segment must fit entirely within one 64 KiB window.
     constexpr unsigned dataOffset = 2 * 65536;
     constexpr unsigned allocation = dataOffset + count * 4096;
@@ -93,18 +105,22 @@ static unsigned acerUvcStream(IOService *owner, uint8_t *buf, Control &control,
     if (!wait(33, &event, 200) || (event.status >> 24) != 1) return 7;
     if (!control(1, 11, 11, 1, 0)) return 8; // SET_INTERFACE
     constexpr unsigned flags = (1u << 31) | (2u << 16) | (5u << 10) | (1u << 5) | (1u << 2);
-    // One linear batch. The final entry and the next event slot stay empty.
-    // No reuse while the camera is active, even if the boot thread stalls.
+    // The boot sample is linear. In live mode keep a gap at the producer
+    // and flip the link cycle before publishing the final TD of each lap.
+    const unsigned queued = sink ? count - 16 : count;
     for (unsigned i = 0; i < count; i++)
-        ring[i] = {poolAddress + dataOffset + i * 4096u, packet, flags | 1u};
+        ring[i] = {poolAddress + dataOffset + i * 4096u, packet, flags | unsigned(i < queued)};
+    if (sink) ring[count] = {address, 0, (6u << 10) | 2u};
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWrite32(regs, db + slot * 4, 3);
     AcerUvcFrames result;
+    result.sink = sink;
     uint32_t completions[32] = {};
     unsigned errors = 0, packets = 0, code = 0, skipped = 0, head = 0;
     // Missed-service completions can advance past multiple TDs. The event
     // pointer identifies the consumed TD, not the software packet count.
-    for (; packets < count && result.frames < 8; ++packets) {
+    for (; sink || (packets < count && result.frames < 8); ++packets) {
+        if (sink && !(packets % 64) && !sink->requested()) break;
         if (!wait(32, &event, 25)) { code = 9; break; }
         const unsigned cc = event.status >> 24;
         if (cc < 32) ++completions[cc];
@@ -115,20 +131,35 @@ static unsigned acerUvcStream(IOService *owner, uint8_t *buf, Control &control,
         }
         if (cc == 14 || cc == 15) { code = 0x100 | cc; break; }
         const uint64_t offset = event.param - address;
-        if (offset < head * sizeof(XhciTrb) || offset >= count * sizeof(XhciTrb) || offset % sizeof(XhciTrb)) {
+        if ((!sink && offset < head * sizeof(XhciTrb)) ||
+            offset >= count * sizeof(XhciTrb) || offset % sizeof(XhciTrb)) {
             code = 0x200 | cc;
             break;
         }
         const unsigned i = offset / sizeof(XhciTrb);
         if (head != i) {
-            skipped += i - head;
+            skipped += (i + count - head) % count;
             result.valid = false;
         }
         __asm__ volatile("dmb oshld" ::: "memory");
         if ((cc == 1 || cc == 13) && remain <= packet)
             result.packet(mem + dataOffset + i * 4096u, packet - remain);
         else { ++errors; result.valid = false; }
-        head = i + 1;
+        if (sink) {
+            for (;;) {
+                const unsigned tail = (head + queued) % count;
+                if (tail == count - 1) {
+                    ring[count].control ^= 1u;
+                    __asm__ volatile("dmb oshst" ::: "memory");
+                }
+                ring[tail].control ^= 1u;
+                if (head == i) break;
+                head = (head + 1) % count;
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (!(packets % 64)) mmioWrite32(regs, db + slot * 4, 3);
+        }
+        head = (i + 1) % count;
     }
     owner->setProperty("AcerCameraCompletions", completions, sizeof(completions));
     owner->setProperty("AcerCameraSkipped", skipped, 32);
