@@ -19,6 +19,11 @@ constexpr Canvas presets[] = {hidpi, {3600, 2250}, {2704, 1690}, {2288, 1430}};
 constexpr unsigned presetCount = sizeof(presets) / sizeof(presets[0]);
 constexpr Canvas largest = presets[1];
 constexpr unsigned base = 0xe4800000;
+// Only the fixed-size, unscaled workspace can contain unused rows and columns.
+constexpr Canvas copyArea(unsigned index, Canvas source) {
+    return index < presetCount && source.w == largest.w && source.h == largest.h
+        ? presets[index] : source;
+}
 constexpr Canvas canvasFor(unsigned logicalWidth) {
     for (auto c : presets)
         if (c.w / 2 == logicalWidth) return c;

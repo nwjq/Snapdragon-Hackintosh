@@ -58,6 +58,13 @@ int main()
             assert(p[9] == 14400 && p[3] == 0x06400500 && p[4] == i*1280);
         }
     }
+    for (unsigned i = 0; i < presetCount; ++i) {
+        const auto area = copyArea(i, largest);
+        assert(area.w == presets[i].w && area.h == presets[i].h);
+        assert((area.h - 1) * largest.stride() + area.stride() <= largest.h * largest.stride());
+        assert(copyArea(i, native).w == native.w && copyArea(i, native).h == native.h);
+    }
+    assert(copyArea(UINT32_MAX, largest).w == largest.w && copyArea(presetCount, largest).h == largest.h);
     const auto saved = mdp;
     assert(configure(mdp.data(), largest, hidpi.stride(), true) && mdp == saved);
     mdp = initial;
