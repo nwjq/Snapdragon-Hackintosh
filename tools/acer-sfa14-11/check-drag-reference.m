@@ -49,17 +49,37 @@ static bool measure(CGWindowID window, int rate) {
     CGRect box = bounds(window);
     CGPoint saved = pointer();
     CGPoint origin = CGPointMake(CGRectGetMidX(box), CGRectGetMinY(box) + 13), p = origin;
-    if (!onPanel(window, origin))
+    if (CGRectIsEmpty(box))
         return false;
-    post(kCGEventMouseMoved, origin);
-    usleep(90000);
-    if (!onPanel(window, origin)) {
-        CGWarpMouseCursorPosition(saved);
-        return false;
+    if (!rate) {
+        // Passive mode for a real USB mouse. Only follow this panel, starting with
+        // the first visible title-bar displacement. Never post events or warp.
+        printf("drag %.0f %.0f\n", origin.x, origin.y);
+        fflush(stdout);
+        double deadline = now() + 20;
+        while (true)
+            @autoreleasepool {
+                CGRect current = bounds(window);
+                if (CGRectIsEmpty(current) || now() >= deadline)
+                    return false;
+                if (current.origin.x != box.origin.x)
+                    break;
+                usleep(2000);
+            }
+    } else {
+        if (!onPanel(window, origin))
+            return false;
+        post(kCGEventMouseMoved, origin);
+        usleep(90000);
+        if (!onPanel(window, origin)) {
+            CGWarpMouseCursorPosition(saved);
+            return false;
+        }
+        post(kCGEventLeftMouseDown, origin);
+        usleep(60000);
     }
-    post(kCGEventLeftMouseDown, origin);
-    usleep(60000);
     double start = now(), elapsed, first = 0, last = 0, prevPointer = 0, prevWindow = 0;
+    double firstDrag = 0, lastDrag = 0;
     unsigned sent = 0, samples = 0, moves = 0, drags = 0;
     bool interrupted = false;
     while ((elapsed = now() - start) < 8)
@@ -70,7 +90,7 @@ static bool measure(CGWindowID window, int rate) {
                 break;
             }
             // Triangle wave at 400 points/s. Skip missed events instead of sending a burst.
-            if (elapsed * rate >= sent) {
+            if (rate && elapsed * rate >= sent) {
                 double t = fmod(elapsed, 2);
                 p.x = origin.x + round(400 * (t < .5 ? t : t < 1.5 ? 1 - t : t - 2));
                 post(kCGEventLeftMouseDragged, p);
@@ -84,7 +104,11 @@ static bool measure(CGWindowID window, int rate) {
             if (time >= .5 && time < 7.5) {
                 if (samples) {
                     moves += px != prevPointer;
-                    drags += wx != prevWindow;
+                    if (wx != prevWindow) {
+                        if (!drags++)
+                            firstDrag = time;
+                        lastDrag = time;
+                    }
                 } else
                     first = time;
                 prevPointer = px;
@@ -94,30 +118,39 @@ static bool measure(CGWindowID window, int rate) {
             }
             usleep(850);
         }
-    post(kCGEventLeftMouseUp, p);
+    if (rate)
+        post(kCGEventLeftMouseUp, p);
     usleep(130000);
-    if (!interrupted)
+    if (rate && !interrupted)
         CGWarpMouseCursorPosition(saved);
-    if (interrupted || elapsed < 8 || last - first < 6.9 || !drags)
+    if (interrupted || elapsed < 8 || last - first < 6.9 || lastDrag - firstDrag < 6.5)
         return false;
-    printf("target=%d samples=%u seconds=%.3f pointer/s=%.2f window/s=%.2f\n", rate, samples,
-           last - first, moves / (last - first), drags / (last - first));
+    printf("source=%s samples=%u seconds=%.3f pointer/s=%.2f window/s=%.2f\n",
+           rate == 125   ? "125"
+           : rate == 240 ? "240"
+                         : "usb",
+           samples, last - first, moves / (last - first), drags / (last - first));
     return true;
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 2 || (strcmp(argv[1], "125") && strcmp(argv[1], "240"))) {
-            fprintf(stderr, "Usage: %s 125|240\n", argv[0]);
+        if (argc != 2 ||
+            (strcmp(argv[1], "125") && strcmp(argv[1], "240") && strcmp(argv[1], "usb"))) {
+            fprintf(stderr, "Usage: %s 125|240|usb\n", argv[0]);
             return 2;
         }
         int rate = atoi(argv[1]);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         NSRect screen = NSScreen.screens.firstObject.frame;
-        if (screen.size.width < 1000 || screen.size.height < 480 || !CGPreflightPostEventAccess() ||
-            !AXIsProcessTrusted()) {
-            fprintf(stderr, "Need a desktop at least 1000x480 and Accessibility access.\n");
+        if (screen.size.width < 1000 || screen.size.height < 480) {
+            fprintf(stderr, "Need a desktop at least 1000x480.\n");
+            return 1;
+        }
+        if (rate && (!CGPreflightPostEventAccess() || !AXIsProcessTrusted())) {
+            fprintf(stderr, "Event injection requires Accessibility access. Use usb for passive "
+                            "measurement.\n");
             return 1;
         }
         NSRect frame = NSMakeRect(NSMidX(screen) - 228, NSMidY(screen) - 110, 456, 220);
