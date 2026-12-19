@@ -2,6 +2,7 @@
 # I07. Start on the Acer before sleep. No root access or power changes.
 use strict;
 use warnings;
+use POSIX qw(WNOHANG);
 use Time::HiRes qw(time sleep);
 $| = 1;
 
@@ -15,11 +16,21 @@ sub routed {
     return `/sbin/route -n get default 2>/dev/null` =~ /interface: en0\b/ ? 1 : 0;
 }
 
+# Keep the same record format with or without the optional AWDL driver.
+# Do not log the raw counters, which include peer identifiers.
+sub awdl {
+    my $stats = `/usr/sbin/sysctl -n debug.x1e_wifi_awdl_stats 2>/dev/null`;
+    my ($sync) = $stats =~ /^started=.*?\bsync=(\d+)/m;
+    my ($active, $peers) = $stats =~ /^hwdp: .*?\bactive=(\d+).*?\bpeers=(\d+)/m;
+    return 'awdl=unknown' unless defined($sync) && defined($peers);
+    return "awdl=$sync active=$active peers=$peers";
+}
+
 my ($gateway) = `/usr/sbin/ipconfig getoption en0 router` =~ /(\d+\.\d+\.\d+\.\d+)/;
 die "need a default route and IPv4 gateway on en0\n" unless $gateway && routed();
 my $before = wake();
 my $start = time;
-print "armed\n";
+print "armed\n", "before ", awdl(), "\n";
 my $t;
 while (1) {
     $t = wake();
@@ -31,9 +42,12 @@ sub note { printf "%07.3f %s\n", time - $t, $_[0] }
 note('running');
 
 # Probe independently. Waiting for the first ping would bias the HTTPS time.
+# A reconnect after AirDrop took ~55 s. Keep both probes running that long
+# only when necessary, and keep sampling the radio until HTTPS completes.
+my $deadline = $t + 75;
 my $ping = fork() // die "fork: $!";
 if (!$ping) {
-    while (time - $t < 42) {
+    while (time < $deadline) {
         if (!system("/sbin/ping -n -c 1 -t 1 -W 350 $gateway >/dev/null 2>&1")) {
             note('router OK');
             exit 0;
@@ -47,7 +61,7 @@ if (!$ping) {
 my $http = fork() // die "fork: $!";
 if (!$http) {
     my $count = 0;
-    while (time - $t < 42) {
+    while (time < $deadline) {
         my $begin = time - $t;
         my $out = `/usr/bin/curl -q --noproxy '*' -4 -s --connect-timeout 1.2 --max-time 4 -o /dev/null -w '%{http_code} lookup=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} bytes=%{size_download}' https://www.apple.com.cn/`;
         my $rc = $? >> 8;
@@ -61,16 +75,20 @@ if (!$http) {
 
 # Sample past the first HTTP response. Station status can lag real traffic.
 my $last = '';
-while (time - $t < 32) {
+my $success;
+while (time - $t < 32 || !defined $success) {
+    if (!defined $success) {
+        my $pid = waitpid($http, WNOHANG);
+        die "waitpid: $!" if $pid < 0 && !$!{EINTR};
+        $success = $? == 0 if $pid == $http;
+    }
     my ($line) = `/usr/sbin/sysctl -b debug.x1e_wifi_stats` =~ /station: (stage=\d+ state=\d+ freq=\d+)/;
     my $ip = length(`/usr/sbin/ipconfig getifaddr en0 2>/dev/null`) ? 1 : 0;
-    my $msg = ($line // 'no station') . " address=$ip route=" . routed();
+    my $msg = ($line // 'no station') . " address=$ip route=" . routed() . " " . awdl();
     note($msg) if $last ne $msg;
     $last = $msg;
     sleep 0.15;
 }
 waitpid($ping, 0);
-waitpid($http, 0);
-my $success = $? == 0;
 note($success ? 'done' : 'failed');
 exit($success ? 0 : 1);
