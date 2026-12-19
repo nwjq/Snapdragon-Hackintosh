@@ -15,3 +15,19 @@
 将 `DVM_DIR`、`X1E_MACHINE_ENV`、`X1E_QCOM_FW_DIR`、`X1E_WIFI_FW_DIR` 设为绝对路径，分别指向 DroidVM、本机配置、含宏碁子目录的 Qualcomm 固件目录和含 amss.bin、m3.bin、board-2.bin 的无线固件目录。磁盘写入仅适用于已核对的 APFS 和 iSC 分区边界。
 
 运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，生成 `build/acer-sfa14-11/Payloads/acer.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
+
+## 2026-12-19 第一轮实测
+
+### B11 容量与 E22 磁盘工具
+
+**通过。** 26C62 原镜像的 APFS 容器只有 94,107,000,832 字节。p2 已占满预定范围，常规 `diskutil apfs resizeContainer` 报 -69519。实机按现有 NVMe 驱动的 `x1e-apfs-grow` 请求直接扩展容器，未改 GPT。扩容后容器和 p2 均为 1,006,344,601,600 字节，数据卷可用约 909 GiB。磁盘工具显示 1.01 TB，16 MiB 样本在数据卷和挂载的测试映像间比对一致，压缩映像校验和推出成功。
+
+[在线扩容工具](../../tools/acer-sfa14-11/grow-apfs.m)适用于这台机器的 26C62 原始镜像和既定 p2 边界。控制端在仓库根目录构建。
+
+```sh
+mkdir -p build/acer-sfa14-11
+xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation -framework IOKit \
+  tools/acer-sfa14-11/grow-apfs.m -o build/acer-sfa14-11/grow-apfs
+```
+
+将可执行文件传到宏碁。在宏碁运行 `./grow-apfs` 查看容量。仅原镜像未扩容时执行 `sudo ./grow-apfs --grow`。已扩满时直接返回。首次扩容使用同一请求的诊断版，整理后的工具已在扩满的实机上复验查询和重复执行。
