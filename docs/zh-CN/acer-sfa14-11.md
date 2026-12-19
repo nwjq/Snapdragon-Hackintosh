@@ -1,8 +1,8 @@
 # 宏碁 SFA14-11 实机基线
 
-2026-12-19 在一台 X1E-78-100、32 GB、1 TB 机器上实测，内置 NVMe 可启动 macOS 27.3（26C62）。保留 Adreno 加速，采用 GOP 时序和 sRGB，修正了只有指针可见时的主帧行跨度。经 USB 集线器接入的 ESP32 键鼠可操作桌面。WCN7850 连接 5 GHz 后，IPv4 和 IPv6 的 HTTPS 测试均返回 200。重启登录后自动重新联网。内置键鼠的可靠性、睡眠唤醒和漫游仍待验证。
+2026-12-19 在一台 X1E-78-100、32 GB、1 TB 机器上实测，内置 NVMe 可启动 macOS 27.3（26C62）。保留 Adreno 加速，采用 GOP 时序和 sRGB，修正了只有指针可见时的主帧行跨度。经 USB 集线器接入的 ESP32 键鼠可操作桌面。WCN7850 连接 5 GHz 后，IPv4 和 IPv6 的 HTTPS 测试均返回 200。重启登录后自动重新联网。菜单睡眠后可用电源键唤醒。内置键鼠的可靠性、长时间待机和漫游仍待验证。
 
-[产品里程碑](../../MILESTONES.md) · 本页记录 `acer/sfa14-11` 的 `7e496e6` 实机基线。
+[产品里程碑](../../MILESTONES.md) · 本页记录 `acer/sfa14-11` 的分项实测。
 
 ## 启动与回退
 
@@ -19,6 +19,12 @@
 时间修复要求重新编译应用了仓库补丁的 DarwinBoot 和 ArmDTPlatform，并重新链接分段内核。只换启动菜单不会生效。构建引导程序见 [build-unixnu-efi.sh](../../tools/build-unixnu-efi.sh)。默认从 `build/efi/DarwinBoot.efi` 读取，也可用 `ACER_DARWINBOOT` 指定编译产物。
 
 运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-m4.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第十项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
+
+第十四项 `acer-bt` 在第十一项基础上试用蓝牙和 AWDL。单独把 `ACER_BT_FW_DIR` 指向本机驱动中含 hmtbtfw20.tlv、hmtnv20.b10f、hmtnv20.bin 的目录，运行同一构建脚本，部署 `Payloads/acer-bt.macho` 和三个配套文件。进入第十四项后，将以下三个文件放在宏碁同一目录，执行 `sudo bash install-bt.sh`。它会替换系统 BlueTool 的启动服务，保留 bluetoothd。执行 `sudo bash install-bt.sh restore` 可恢复系统服务。
+
+- `build/stage5-bt/x1e-bluetool`
+- `tools/stage5-bt/org.x1e.bluetool.plist`
+- `tools/acer-sfa14-11/install-bt.sh`
 
 可选的 Hexagon 试验使用 `ACER_CDSP=1 bash tools/acer-sfa14-11/build.sh`，单独生成 `Payloads/acer-dsp.macho` 和配套文件。菜单第十二项使用这套独立文件，普通构建保持关闭。两种内核均已在控制端重建，分别包含 104 和 105 项。加载前在宏碁准备本机的 CDSP 固件，沿用音频固件目录链接。
 
@@ -384,3 +390,11 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 实机四档分别在 60 和 120 Hz 下息屏再点亮，八组均能看到圆环和四角色块，读回 59.998–60.003 Hz、119.999–120.012 Hz，欠载均为 0。整机睡眠单独复测，19:34:42 记录电源键唤醒，睡眠 11.214 秒，无自动计时唤醒。原窗口保留，HTTPS 200，亮度 11%，取图 3024×1890，稳定后读回 120.023 Hz。唤醒初次跨睡眠区间的频率采样异常，不作为稳态读数。
 
 **从小档唤醒后直接选最大档 60 Hz** 有时只改变逻辑尺寸，硬件没收到模式切换。构建后将 `build/acer-sfa14-11/` 下的 `restore-mode` 和 `install-mode.sh` 一起复制到宏碁，用登录账户执行 `bash install-mode.sh`。这个用户级服务仅响应显示配置变化，检测到上述偏差才经同档 120 Hz 切回 60 Hz，约 1 秒，可能短暂闪动。执行 `bash install-mode.sh remove` 可移除。实机从 1512×945、120 Hz 唤醒后直切 1800×1125、60 Hz，硬件读回 3600×2250、59.996 Hz，四角齐全。再切回 1512×945，读回 120.000 Hz。
+
+### G08 隔空投送 · 蓝牙与 AWDL
+
+**控制器已启动，双向传输待测。** 宏碁的 BTH0 使用 QUP1 SE6，串口速率 3,200,000。原系统服务没有向控制器发出 H4 命令。使用第十四项和配套服务，系统报告蓝牙开启、UART、固件 v252 c0。初次用通用 NVM，整机睡眠和电源键唤醒后串口仍打开。按控制器报告的板号 0x10f 补入 hmtnv20.b10f 后重启，4.690 秒处记录下载成功，无须手动重启服务。首轮读取 H4 命令 195 条、事件 189 条，随后增至 312 和 419，串口接收丢弃为 0。登录后内屏为 1512×945、119.978 Hz，欠载为 0。
+
+原试验参数过长导致引导时丢失时间。移除三个已启用的蓝牙默认参数后，EFI 秒数对应 19:45:16，内核启动时间 19:45:21，时区字段 0。实机为连续测试暂时默认进入第十四项，仓库菜单仍默认第十一项。
+
+Finder 可以打开隔空投送，awdl0 已挂接，数据通路选择模式 4。首次两机发现测试未找到对端，尚未验证照片和大文件双向传输。

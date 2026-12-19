@@ -27,6 +27,13 @@ for binary in "$efi" build/xnu-x1e/kernel-x1e-kc.macho; do
   grep -aqF x1e-efi-secs "$binary" || { echo "Rebuild $binary with the RTC patches" >&2; exit 1; }
 done
 out=build/acer-sfa14-11
+if [[ -n "${ACER_BT_FW_DIR:-}" ]]; then
+  for fw in hmtbtfw20.tlv hmtnv20.b10f hmtnv20.bin; do
+    [[ -s "$ACER_BT_FW_DIR/$fw" ]] || { echo "Missing Bluetooth firmware $fw" >&2; exit 1; }
+  done
+  export ACER_BT_FW_DIR
+  bash tools/stage5-bt/build-bluetool-macos.sh
+fi
 mkdir -p "$out"
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/restore-mode.m -o "$out/restore-mode"
@@ -60,8 +67,9 @@ bash tools/stage5-wifi/build-supplicant-macos.sh
 bundle="$ROOT/build/stage5-wifi/bundle"
 codesign --verify --strict "$bundle/x1e-wpa_supplicant"
 python3 -I tools/stage5-wifi/make-wifi-addon.py --fw-dir "$X1E_WIFI_FW_DIR" \
-  --bt-fw-dir /nonexistent --join /nonexistent --bundle "$bundle" "$out/kc-x1e.macho.gpuaddon"
+  --bt-fw-dir "${ACER_BT_FW_DIR:-/nonexistent}" --join /nonexistent --bundle "$bundle" "$out/kc-x1e.macho.gpuaddon"
 python3 - "$out/kc-x1e.macho" "${ACER_CDSP:-0}" <<'PY'
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -71,6 +79,7 @@ kc = sys.argv[1]
 raw = Path(kc).read_bytes()
 v['verify_kc'](raw)
 v['verify_trustcache'](Path(kc + '.trustcache').read_bytes())
+assert (b'com.x1e.driver.Bluetooth' in raw) == bool(os.environ.get('ACER_BT_FW_DIR'))
 assert (b'com.x1e.driver.CdspNpu' in raw) == (sys.argv[2] == '1')
 assert b'com.x1e.driver.Wifi' in raw and b'[acer-session]' in raw
 adt = Path(kc + '.adt').read_bytes()
@@ -91,6 +100,7 @@ PY
 mkdir -p "$out/Payloads" "$out/Drivers"
 cp "$efi" "$out/Drivers/DarwinBoot-rtc.efi"
 payload=acer-m4
+if [[ -n "${ACER_BT_FW_DIR:-}" ]]; then payload=acer-bt; fi
 if [[ ${ACER_CDSP:-0} == 1 ]]; then payload=acer-dsp; fi
 for ext in '' .adt .trustcache .gpuaddon; do
   cp "$out/kc-x1e.macho$ext" "$out/Payloads/$payload.macho$ext"

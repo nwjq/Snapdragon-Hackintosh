@@ -20,7 +20,7 @@ import struct
 from pathlib import Path
 
 FILES = ("amss.bin", "m3.bin", "board-2.bin")
-BT_FILES = ("hmtbtfw20.tlv", "hmtnv20.b112", "hmtnv20.bin")
+BT_FILES = ("hmtbtfw20.tlv", "hmtnv20.b112", "hmtnv20.b10f", "hmtnv20.bin")
 BUNDLE = ("x1e-wpa_supplicant", "org.x1e.wifi.supplicant.plist", "x1e-wifi-install.sh")
 ROOT = Path(__file__).resolve().parents[2]
 
