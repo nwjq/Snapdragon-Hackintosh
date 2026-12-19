@@ -3,6 +3,7 @@
 // Observe only actual display changes. Never poll or write user preferences.
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
+#include <sys/sysctl.h>
 
 static unsigned generation;
 
@@ -49,15 +50,28 @@ static void check(CGDirectDisplayID d)
     if (largest(m, 60)) {
         NSString *v = viewport();
         static bool correcting;
-        // The power-on replay leaves IOMFB believing this timing is active.
-        // Re-select through the other refresh rate only if the viewport
-        // disagrees. Never retry indefinitely on a failed mode switch.
-        if (!correcting && [v hasSuffix:@" -> 2560x1600"] && ![v hasPrefix:@"3600x2250 "]) {
+        int state = -1;
+        size_t len = sizeof(state);
+        // Avoid a 60 -> 120 -> 60 round trip. The first switch is asynchronous
+        // and can finish after the second request, leaving the panel at 120 Hz.
+        if (!correcting && [v hasSuffix:@" -> 2560x1600"] &&
+            !sysctlbyname("debug.x1e_acer_refresh", &state, &len, NULL, 0) &&
+            (state == 2 || (state == 0 && ![v hasPrefix:@"3600x2250 "]))) {
             NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes:@YES};
             NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts));
             for (id item in modes) {
                 CGDisplayModeRef other = (__bridge CGDisplayModeRef)item;
-                if (!largest(other, 120)) continue;
+                if (state == 2) {
+                    if (!largest(other, 120)) continue;
+                } else {
+                    // Reapply the actual source dimensions at the current rate.
+                    if (lround(CGDisplayModeGetRefreshRate(other)) != 60 ||
+                        CGDisplayModeGetPixelWidth(other) != CGDisplayModeGetWidth(other) * 2 ||
+                        CGDisplayModeGetPixelHeight(other) != CGDisplayModeGetHeight(other) * 2) continue;
+                    NSString *src = [NSString stringWithFormat:@"%zux%zu -> ",
+                                     CGDisplayModeGetPixelWidth(other), CGDisplayModeGetPixelHeight(other)];
+                    if (![v hasPrefix:src]) continue;
+                }
                 correcting = true;
                 CGError err = selectMode(d, other);
                 if (!err) err = selectMode(d, m);
