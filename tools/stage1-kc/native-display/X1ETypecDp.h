@@ -194,6 +194,7 @@ struct PanPortInfo {
     uint8_t  pinAssign = 0;   // 3=Pin C (4-lane DP), 4=Pin D (2-lane DP + USB3), 5=Pin E, 6=Pin F
     uint16_t svid = 0;
     bool     hpd = false;
+    bool     fixed = false;   // four-lane bridge without Type-C negotiation or retimer
 };
 
 static inline uint32_t packPort(uint8_t orientation, uint8_t mux, uint8_t pin, uint16_t svid, bool hpd)
@@ -201,6 +202,12 @@ static inline uint32_t packPort(uint8_t orientation, uint8_t mux, uint8_t pin, u
     if (orientation > 1 || mux > 4 || pin > 63) return 0;
     return (uint32_t(svid) << 16) | 0x8000u | (uint32_t(hpd) << 10) |
            (uint32_t(pin) << 4) | (uint32_t(mux) << 1) | orientation;
+}
+
+// Bit 11 is outside all PAN fields. No Type-C message can select a fixed route.
+static inline uint32_t packFixedDp(bool hpd)
+{
+    return 0x8800u | (uint32_t(hpd) << 10);
 }
 
 static inline PanPortInfo unpackPort(uint32_t word)
@@ -212,12 +219,15 @@ static inline PanPortInfo unpackPort(uint32_t word)
     port.pinAssign = (word >> 4) & 63u;
     port.svid = static_cast<uint16_t>(word >> 16);
     port.hpd = (word & 0x400u) != 0;
+    port.fixed = (word & 0x800u) != 0;
     return port;
 }
 
 static inline bool desktopPort(const PanPortInfo &port)
 {
-    return port.valid && port.mux == 2u && port.svid == 0xff01u && port.hpd &&
+    if (!port.valid || !port.hpd) return false;
+    if (port.fixed) return true;
+    return port.mux == 2u && port.svid == 0xff01u &&
            (port.pinAssign == 3u || port.pinAssign == 5u);
 }
 
@@ -2325,6 +2335,10 @@ static inline int ctrlDiagLocked(Dp0State *st, const PanPortInfo &p0)
 
 static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly, bool restore = false)
 {
+    if (p0.fixed) {
+        snprintf(st->status, sizeof(st->status), "fixed bridge port=%u hpd=%d", st->portIndex, int(p0.hpd));
+        return readOnly ? ENOTSUP : 0;
+    }
     if (!readOnly && p0.valid && p0.mux >= 3u) {
         snprintf(st->status, sizeof(st->status), "ps8830 err=usb4_busy");
         return EBUSY;
@@ -2453,7 +2467,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     st->auxReady = st->linkTrained = st->streamReady = st->desktopPrepared = false;
     st->edidLen = 0;
     st->edidSum = {};
-    if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xff01u) {
+    if (!desktopPort(p0)) {
         snprintf(st->status, sizeof(st->status), "ctrl=3 err=no_dp_hpd");
         return ENODEV;
     }
@@ -2635,7 +2649,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=need_ctrl3 (run ctrl=2 then ctrl=3 first)");
         return EINVAL;
     }
-    if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xFF01u) {
+    if (!desktopPort(p0)) {
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=not_dp_alt p0=(v=%d,m=%u,svid=0x%x)",
                  p0.valid ? 1 : 0, p0.mux, p0.svid);
         return EINVAL;

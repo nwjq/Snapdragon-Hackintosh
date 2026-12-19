@@ -1,6 +1,22 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -421,7 +421,12 @@
+@@ -33,5 +33,5 @@
+ #include "X1EDpuTiming.h"
+ #include "X1EEdpAux.h"
+-#include "X1ETypecDp.h"
++#include "AcerDp.h"
+ #include "X1EDpuPcc.h"
+ #include "X1EDpu10Bit.h"
+@@ -141,5 +141,7 @@
+ static uint32_t gX1EDpRecoveries = 0;
+ static bool gX1ESecondPort = false;
+-static x1e_typec_dp::DpConnectors gX1EDpConnectors{};
++static acer_dp::Connectors gX1EDpConnectors{};
++static IOMemoryMap *gAcerHpdMap = nullptr;
++static volatile uint8_t *gAcerHpd = nullptr;
+ static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
+ static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
+@@ -421,7 +423,12 @@
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -14,7 +30,7 @@
      uint32_t fTimingCount;
      uint32_t fTimingHz[kMaxTimings];
      // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
-@@ -465,9 +470,9 @@
+@@ -465,9 +472,9 @@
      void publishCursorDiag();
  public:
      void cursorKnobChanged();
@@ -27,13 +43,13 @@
      void setDpuUbwcMode(int mode);
      int runDpu10BitSelfTest(int mode);
      IOReturn triggerTracePublish(int mode);
-@@ -676,4 +681,5 @@
+@@ -676,4 +683,5 @@
      uint64_t fStripeSrcHeight = 0;
      bool fStripeScaled = false;
 +    uint32_t fAcerClip = UINT32_MAX;  // fixed for the entire worker batch
      bool fStripeB3A8 = false;
      bool fStripeStop = false;
-@@ -811,12 +817,9 @@
+@@ -811,12 +819,9 @@
      uint32_t fDpuVStart = 0;        // first active line (INTF_DISPLAY_V_START_F0 / hsync period)
      uint32_t fDpuMilliHz = 0;       // panel refresh measured from INTF_FRAME_COUNT, in mHz
      IOLock *fDpuCtlLock = nullptr;  // leaf lock guarding CTL_0 (0x15000) writes
@@ -49,7 +65,7 @@
      IOCommandGate *fDpuRefreshGate = nullptr;
      uint32_t fDpuRateWinStartFrame = 0;
      uint64_t fDpuRateWinStartNs = 0;
-@@ -1048,27 +1051,27 @@
+@@ -1048,27 +1053,27 @@
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_arm64_mm_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
              nullptr, 0, x1eArm64MmRegsSysctl, "A",
              "X1E M4a: read SCTLR_EL1, TCR_EL1, MAIR_EL1, MIDR_EL1");
@@ -84,7 +100,7 @@
  static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
  {
      (void)arg1;
-@@ -1301,6 +1304,9 @@
+@@ -1301,6 +1306,9 @@
  static int gX1EBrightnessPct = 50;
  static bool gX1EBrightnessInited = false;
 
@@ -94,7 +110,7 @@
  static constexpr uint16_t kX1EOledStepTable[16] = {
      20u, 44u, 80u, 128u, 188u, 260u, 348u, 452u,
      576u, 720u, 888u, 1080u, 1296u, 1536u, 1792u, 2047u
-@@ -1365,6 +1371,8 @@
+@@ -1365,6 +1373,8 @@
      auto *display = gX1EDisplay;
      if (!display)
          return ENODEV;
@@ -103,7 +119,37 @@
      if (!gX1EEdpAuxLock)
          gX1EEdpAuxLock = IOLockAlloc();
      if (gX1EEdpAuxLock)
-@@ -4601,7 +4609,7 @@
+@@ -3003,6 +3013,6 @@
+                     ps.events++;
+                     const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
+-                    gX1EDpConnectors.update(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
+-                                                                       ps.svid, ps.hpd), restarting);
++                    gX1EDpConnectors.pan(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
++                                                                    ps.svid, ps.hpd), restarting);
+                     tp->pendingAckMask |= (1u << port);
+                     IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
+@@ -3400,4 +3410,6 @@
+     if (gX1EBattLock) IOLockLock(gX1EBattLock);
+     x1eBattPollStepLocked();
++    if (gAcerHpd)
++        gX1EDpConnectors.sample(x1e_typec_dp::mmioRd32(gAcerHpd, 4u));
+     bool qrtrFast = false;
+     if (gX1EQrtrEnabled && !gX1EQrtrState.eolSeen && gX1EQrtrFastTicks < 100u) {
+@@ -4099,4 +4111,6 @@
+             tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
+     }
++    const size_t used = strlen(out);
++    snprintf(out + used, sizeof(out) - used, " hdmiHPD=%d", gX1EDpConnectors.hpd());
+     return SYSCTL_OUT(req, out, strlen(out) + 1u);
+ }
+@@ -4317,5 +4331,5 @@
+     if (!link || !shared || !link->lock) return ENODEV;
+     IOLockLock(link->lock);
+-    const uint32_t bus = displayUsbBus(link->portIndex);
++    const uint32_t bus = link->portIndex == 0 ? displayUsbBus(0) : 0;
+     const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
+         !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
+@@ -4601,7 +4615,7 @@
      sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
      sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
      sysctl_register_oid(&sysctl__debug_x1e_input_boost);
@@ -112,7 +158,17 @@
      sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
      sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
      sysctl_register_oid(&sysctl__debug_x1e_surface_fence);
-@@ -4776,14 +4784,14 @@
+@@ -4670,4 +4684,9 @@
+     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
+     {
++        uint32_t panel = 0;
++        PE_parse_boot_argn("acer-panel", &panel, sizeof(panel));
++        if ((panel == 1 || panel == 2) && !gAcerHpdMap)
++            gAcerHpdMap = x1e_typec_dp::mapPhys(acer_dp::Connectors::hpdBase,
++                                                x1e_typec_dp::kTlmmGpioSize, &gAcerHpd);
+         uint32_t typecPan = 0;
+         PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
+@@ -4776,14 +4795,14 @@
          IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
      }
      gX1ECursorSysctlsRegistered = true;
@@ -132,7 +188,7 @@
  }
 
  #include "X1EExternalDisplay.h"
-@@ -4797,18 +4805,11 @@
+@@ -4797,18 +4816,11 @@
      if (fRefreshHz < 30 || fRefreshHz > 240)
          fRefreshHz = 90;
      fHostMaxHz = fRefreshHz;
@@ -155,7 +211,7 @@
      fVBLHold = 0;
      PE_parse_boot_argn("xnudisplay-vbl-hold", &fVBLHold, sizeof(fVBLHold));
      {
-@@ -4850,8 +4851,17 @@
+@@ -4850,8 +4862,17 @@
          IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
          return false;
      }
@@ -175,7 +231,7 @@
      if (memory) {
          // Bare-metal X1E80100 UEFI GOP framebuffer: write-only Write-Combining mapping.
          // Gunyah EL2 maps 0xe4800000 non-cacheable, so never read from fScanout; diff against
-@@ -4864,6 +4874,19 @@
+@@ -4864,6 +4885,19 @@
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -195,7 +251,7 @@
      uint32_t scale = 2;
      PE_parse_boot_argn("x1e-scale", &scale, sizeof(scale));
      if (scale != 2 || fVideo.v_width < 1600 || (fVideo.v_width & 1) || (fVideo.v_height & 1))
-@@ -4977,6 +5000,9 @@
+@@ -4977,6 +5011,9 @@
      // On bare-metal GOP scanout, omit CursorPlane so WindowServer composites the cursor into the main surface.
      if (useGpu)
          setProperty("CursorPlane", 1ULL, 32);
@@ -205,7 +261,7 @@
      if (!IOMobileFramebufferLegacy::start(provider)) {
          IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
          stopCopies();
-@@ -5070,7 +5096,7 @@
+@@ -5070,7 +5107,7 @@
              sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
              sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
              sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
@@ -214,7 +270,7 @@
              sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
              sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
              if (gX1ELidSysctlRegistered) {
-@@ -5090,10 +5116,10 @@
+@@ -5090,10 +5127,10 @@
          }
          gX1EDisplay = nullptr;
      }
@@ -229,7 +285,7 @@
      }
      if (fDpuCtlLock && !fPanel) {
          IOLockFree(fDpuCtlLock);
-@@ -5673,12 +5699,6 @@
+@@ -5673,12 +5710,6 @@
              if (x1e_display_pacing::shouldPublishDiagTick(tickNum, display->fRefreshHz, 5u))
                  display->publishDpuDiagProperties_gated();
              display->updateG5RateAndUnderrun_gated();
@@ -242,7 +298,7 @@
          }
      }
      display->scheduleNextVBL();
-@@ -5961,6 +5981,9 @@
+@@ -5961,6 +5992,9 @@
          pwrLogCount++;
          IOLog("XnuDisplay: do_power_state_change_gated sys=%u api=%u fDisplayOn=%u\n", sysPwr, apiPwr, fDisplayOn);
      }
@@ -252,7 +308,7 @@
      bool on = sysPwr && apiPwr;
      if (on == fDisplayOn)
          return kIOReturnSuccess;
-@@ -6009,4 +6032,7 @@
+@@ -6009,4 +6043,7 @@
          fVBLDue = 0;
          fLastVSyncStamp = 0;
 +        // Frame count can advance during sleep while mach_absolute_time stops.
@@ -260,7 +316,7 @@
 +        fDpuRateWinStartFrame = 0;
          if (__atomic_load_n(&fDpuIrqActive, __ATOMIC_ACQUIRE) &&
              !__atomic_load_n(&fDpuIrqTripped, __ATOMIC_ACQUIRE) && fDpuMdp) {
-@@ -6141,7 +6167,9 @@
+@@ -6141,7 +6178,9 @@
  {
      const uint32_t totalStripes = fStripeWorkersRunning + 1u;
 -    const uint32_t yStart = (fRenderHeight * stripeIdx) / totalStripes;
@@ -273,21 +329,21 @@
 +    const size_t lineBytes = static_cast<size_t>(active.w) * 4u;
      const size_t n64 = lineBytes / 8u;
      uint32_t *lineBuf = fWorkerLine[stripeIdx];
-@@ -6164,5 +6192,5 @@
+@@ -6164,5 +6203,5 @@
                  if (stripeIdx == 0) readAbs += mach_absolute_time() - t0;
                  if (fStripeB3A8) {
 -                    for (uint32_t x = 0; x < fRenderWidth; x++) {
 +                    for (uint32_t x = 0; x < active.w; x++) {
                          uint32_t bgr = srcLine[x];
                          srcLine[x] = 0xff000000u | (static_cast<uint32_t>(kXr10ToByte.bytes[(bgr >> 20) & 1023u]) << 16) |
-@@ -6173,5 +6201,5 @@
+@@ -6173,5 +6212,5 @@
                  src = reinterpret_cast<const uint8_t *>(srcLine);
              }
 -            uint8_t *shd = fShadow + static_cast<size_t>(y) * lineBytes;
 +            uint8_t *shd = fShadow + static_cast<size_t>(y) * fRenderWidth * 4u;
              const uint64_t *s64 = reinterpret_cast<const uint64_t *>(src);
              uint64_t *h64 = reinterpret_cast<uint64_t *>(shd);
-@@ -6510,6 +6538,47 @@
+@@ -6510,6 +6549,47 @@
      fDrawnCursorValid = true;
  }
 
@@ -335,7 +391,7 @@
  void XnuDisplay::blitSwCursorLocked()
  {
      if (fDpuFlipMode >= 2u && fDpuSmmuReady && fDpuCursorReady) {
-@@ -6518,6 +6587,10 @@
+@@ -6518,6 +6598,10 @@
      }
      restoreSwCursorLocked();
      drawSwCursorLocked();
@@ -346,7 +402,7 @@
  }
 
  IOReturn XnuDisplay::moveCursor(bool image)
-@@ -6556,6 +6629,16 @@
+@@ -6556,6 +6640,16 @@
      if (width && (planeRowBytes % 16u) == 0 && linear >= width * 4u && linear < ((width + 15u) & ~15ULL) * 4u + 64u)
          return linear;
      return planeRowBytes;
@@ -363,7 +419,7 @@
  }
 
  void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
-@@ -6787,6 +6870,7 @@
+@@ -6787,6 +6881,7 @@
      // under a quarter of 2944x1840, so its frames were ignored and the screen froze on the previous mode. Cursor surfaces are
      // at most 256x256 (65,536 px), far below 2944*1840/16 = 338,560 px.
      if (surface && area * 16 >= static_cast<uint64_t>(fRenderWidth) * fRenderHeight) {
@@ -371,7 +427,7 @@
          if (!fFrames++ && !fPanel)
              PE_initialize_console(nullptr, kPEDisableScreen);
          uint64_t now = mach_absolute_time(), gap = 0;
-@@ -7026,6 +7110,7 @@
+@@ -7026,6 +7121,7 @@
                      return ok;
                  });
              const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
@@ -379,7 +435,7 @@
              if (!waitedOk || (seq && active != seq) || (refresh && active)) {
                  fGpuFrameSkips++;
                  if (!refresh && (!seq || active == seq) && fTraceOn)
-@@ -7059,6 +7144,14 @@
+@@ -7059,6 +7155,14 @@
                                       static_cast<uint32_t>(ioSurfaceHeight(surface)));
              }
          }
@@ -394,7 +450,7 @@
          releasePreUbwc();
          const bool current = !seq || __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
          if (seq && current) {
-@@ -7086,28 +7179,53 @@
+@@ -7086,28 +7190,53 @@
  bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, bool refresh, bool ready)
  {
      if (!surface || !fShadow || !fScanout || !fRowDirtyX0 || !fRowDirtyX1 || !fPendingDirtyX0 || !fPendingDirtyX1)
@@ -454,7 +510,7 @@
 
      if (!ready && (gpuFence || fAdrenoSvc)) {
          x1e_gpu::X1ESurfaceFenceReply reply{};
-@@ -7118,7 +7236,7 @@
+@@ -7118,7 +7247,7 @@
                  absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsed);
                  return elapsed;
              }, [&](uint64_t target, uint64_t remaining) { return adrenoWaitFence(target, remaining); }))
@@ -463,7 +519,7 @@
      }
      __asm__ volatile("dsb ish" ::: "memory");
 
-@@ -7134,19 +7252,22 @@
+@@ -7134,19 +7263,22 @@
      };
      // A refresh of a surface a newer swap has replaced (fShown moves before that swap's capture) would put an old frame back.
      if (refresh && surface != fShown)
@@ -491,14 +547,14 @@
          if (fXMapSourceWidth != width) {
              for (uint32_t x = 0; x < fRenderWidth; x++)
                  fXMap[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * width) / fRenderWidth);
-@@ -7161,4 +7282,6 @@
+@@ -7161,4 +7293,6 @@
      fStripeSrcHeight = height;
      fStripeScaled = !exact;
 +    if (exact && fAcerRates)
 +        fAcerClip = __atomic_load_n(&fAcerViewport, __ATOMIC_ACQUIRE);
      fStripeB3A8 = isB3A8;
      __atomic_store_n(&fStripeDirty, 0u, __ATOMIC_RELAXED);
-@@ -7178,6 +7301,8 @@
+@@ -7178,6 +7312,8 @@
          IOLockUnlock(fStripeLock);
      }
 +    const auto active = acer_panel::copyArea(fAcerClip, {fRenderWidth, fRenderHeight});
@@ -508,7 +564,7 @@
 +        for (uint32_t y = 0; y < active.h; y++) {
              uint16_t x0 = fRowDirtyX0[y], x1 = fRowDirtyX1[y];
              if (x0 < x1) {
-@@ -7194,6 +7319,23 @@
+@@ -7194,6 +7330,23 @@
      if (fRenderHeight > 0 && fRenderWidth > 0) {
          uint32_t cpx = *reinterpret_cast<const uint32_t *>(fShadow + static_cast<size_t>(fRenderHeight / 2) * fRenderWidth * 4u + (fRenderWidth / 2) * 4u);
          fLastCenter = cpx;
@@ -532,7 +588,7 @@
          fLastLit = (cpx & 0xffffffu) != 0 ? 1 : 0;
      }
      fLastCopiedSeed = ioSurfaceUnlockSeed(surface);
-@@ -7587,6 +7729,6 @@
+@@ -7587,6 +7740,6 @@
          fDpuMilliHz = ns ? static_cast<uint32_t>(static_cast<uint64_t>(f1 - f0) * 1000000000000ULL / ns) : 0;
          fDpuIntfOff = off;
 -        fDpuVTotal = (vtotal > fVideo.v_height && vtotal < 8192u) ? vtotal : static_cast<uint32_t>(fVideo.v_height + 40u);
@@ -541,7 +597,7 @@
 +        fDpuVStart = (vstart <= fDpuVTotal - fDpuHeight) ? vstart : 0;
          fDpuVsyncActive = true;
          IOLog("XnuDisplay: DPU INTF_%u panel refresh %u.%03u Hz measured (%u frames / %llu us), VBL grid %u Hz%s\n", i,
-@@ -7628,10 +7770,6 @@
+@@ -7628,10 +7781,6 @@
      probeDisplaySmmuReadOnly();
      initDpuSmmuStage1();
      initDpuVsyncIrq();
@@ -552,7 +608,7 @@
  }
 
  // G5-1: Read-only dump of DPU INTF_5 and eDP controller (0x0AEA0000) timing/MSA registers (zero MMIO writes).
-@@ -7713,18 +7851,18 @@
+@@ -7713,18 +7862,18 @@
      setProperty("X1EG51TimingDump", prop);
  }
 
@@ -578,7 +634,7 @@
      return true;
  }
 
-@@ -7735,13 +7873,8 @@
+@@ -7735,13 +7884,8 @@
          return kIOReturnBadArgument;
      const uint32_t targetHz = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg0));
      const uint32_t measuredMilliHz = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg1));
@@ -594,7 +650,7 @@
      if (measuredMilliHz)
          d->fDpuMilliHz = measuredMilliHz;
      d->fRefreshHz = targetHz;
-@@ -7760,7 +7893,8 @@
+@@ -7760,7 +7904,8 @@
      }
      iomfbSetDisplayRefreshProperties(d);
      d->setProperty("X1EDpuPanelMilliHz", d->fDpuMilliHz, 32);
@@ -604,7 +660,7 @@
          if (d->fTimingHz[i] == targetHz) {
              d->setProperty("DPTimingModeId", static_cast<uint64_t>(kTimingID + i), 32);
              break;
-@@ -7771,28 +7905,28 @@
+@@ -7771,28 +7916,28 @@
      return kIOReturnSuccess;
  }
 
@@ -642,7 +698,7 @@
          setProperty("X1EG5Status", "edp-map-failed");
          return;
      }
-@@ -7843,21 +7977,21 @@
+@@ -7843,21 +7988,21 @@
      };
 
      const x1e_dpu::X1EDpuSwitchResult r = x1e_dpu::x1eSwitchDpuEdpTiming(
@@ -668,7 +724,7 @@
          if (fDpuRefreshGate) {
              fDpuRefreshGate->runAction(applyActiveRefreshGated,
                                         reinterpret_cast<void *>(static_cast<uintptr_t>(newHz)),
-@@ -7865,7 +7999,7 @@
+@@ -7865,7 +8010,7 @@
                                         nullptr, nullptr);
          }
      } else if (r.reverted) {
@@ -677,7 +733,7 @@
          if (r.revertMilliHz) {
              if (fDpuRefreshGate) {
                  fDpuRefreshGate->runAction(applyActiveRefreshGated,
-@@ -7875,8 +8009,8 @@
+@@ -7875,8 +8020,8 @@
              }
          }
      } else {
@@ -688,7 +744,7 @@
              fDpuRefreshGate->runAction(applyActiveRefreshGated,
                                         reinterpret_cast<void *>(static_cast<uintptr_t>(60u)),
                                         nullptr, nullptr, nullptr);
-@@ -7889,7 +8023,7 @@
+@@ -7889,7 +8034,7 @@
      if (!fDpuMdp || !fDpuVsyncActive)
          return;
 
@@ -697,7 +753,7 @@
      if (state != 1) {
          const uint32_t stat = fDpuMdp[x1e_dpu::kMdpIntrStatOff / 4u];
          if (stat & x1e_dpu::kIntf5UnderrunBit) {
-@@ -8407,9 +8541,11 @@
+@@ -8407,9 +8552,11 @@
  {
      if (!fDpuCursorVa)
          return;
@@ -712,7 +768,7 @@
      fHwGlyphSrcW = sW;
      fHwGlyphSrcH = sH;
      bzero(fDpuCursorVa, 128u * 128u * 4u);
-@@ -8445,13 +8581,18 @@
+@@ -8445,13 +8592,18 @@
      if (!fDpuMdp || !fDpuSmmuReady || !fDpuCursorReady)
          return;
 
@@ -735,7 +791,7 @@
          // 4.77: the swap's cursor position is already in panel pixels (WindowServer scales it, since IOMFBScalingLimits says the
          // display scales; measured 1600x1000: mouse 511,226 -> swap 929,407), and its hotspot is scaled too. Only the glyph is
          // in the mode's pixels: scale the crop offset into the cursor surface with it (4.75 scaled the whole position: 2x off).
-@@ -8462,8 +8603,8 @@
+@@ -8462,8 +8614,8 @@
      }
      uint32_t glyphW = fSwCursorW, glyphH = fSwCursorH;
      if (!gX1ECursorTest && fDpuCursorVa) {   // 4.76: glyph scaled with the mode, re-uploaded when the mode changes
@@ -746,7 +802,7 @@
          if (sW != fHwGlyphSrcW || sH != fHwGlyphSrcH)
              uploadHwCursorGlyphLocked();
          glyphW = fHwGlyphW;
-@@ -9123,16 +9264,26 @@
+@@ -9123,16 +9275,26 @@
              if (fmt == x1e_10bit::kFourccB3A8 && ioSurfacePlaneCount(surface) >= 1u) {
                  rowBytes = ioSurfacePlaneBytesPerRow(surface, 0u);
                  base = ioSurfaceBaseOffset(surface) + ioSurfacePlaneOffset(surface, 0u);
@@ -778,7 +834,7 @@
                  fDpuFlipFallbacks++;
                  return false;
              }
-@@ -9611,7 +9762,7 @@
+@@ -9611,7 +9773,7 @@
  {
      if (line < fDpuVStart)
 -        return static_cast<uint32_t>(fVideo.v_height);
@@ -788,14 +844,14 @@
 +    return row < fDpuHeight ? row : fDpuHeight;
  }
 
-@@ -9626,5 +9777,5 @@
+@@ -9626,5 +9788,5 @@
          return false;
      }
 -    const uint32_t target = fDpuVStart + static_cast<uint32_t>(fVideo.v_height);   // first line after the active area
 +    const uint32_t target = fDpuVStart + fDpuHeight;   // first line after the active area
      uint32_t lines = (target + fDpuVTotal - line) % fDpuVTotal;
      if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
-@@ -9639,11 +9790,21 @@
+@@ -9639,11 +9801,21 @@
      if (!fDpuVsyncActive || !fDpuMdp || dirtyY0 > dirtyY1)
          return;
 -    const uint32_t physY0 = dirtyY0 * fRenderScale;
@@ -820,14 +876,14 @@
 +    if (row >= fDpuHeight || row < dangerLo || row > dangerHi)
          return;
      // The beam is over the dirty rows: writing now would show the frame's top half old and bottom half new. Wait (at most 4 ms)
-@@ -9653,5 +9814,5 @@
+@@ -9653,5 +9825,5 @@
          IODelay(50);
          row = dpuActiveRow(fDpuMdp[(fDpuIntfOff + kIntfLineCount) / 4u]);
 -        if (row >= fVideo.v_height || row > dangerHi || row < dangerLo)
 +        if (row >= fDpuHeight || row > dangerHi || row < dangerLo)
              break;
      }
-@@ -9683,6 +9844,7 @@
+@@ -9683,6 +9855,7 @@
          }
      }
      if (any) {
@@ -835,7 +891,7 @@
          waitDpuSafeBeam(dirtyY0, dirtyY1);
          for (uint32_t y = dirtyY0; y <= dirtyY1; y++) {
              uint32_t x0 = fFlushDirtyX0[y], x1 = fFlushDirtyX1[y];
-@@ -9693,6 +9855,11 @@
+@@ -9693,6 +9866,11 @@
      }
      if (fScanoutLock)
          IOLockUnlock(fScanoutLock);
@@ -847,7 +903,7 @@
      if (publish && fTraceOn)
          tracePresent();   // also when nothing changed: the frame is on the panel as of now
      if (any) {
-@@ -10234,14 +10401,24 @@
+@@ -10234,14 +10412,24 @@
          for (uint32_t index = 0; index < fTimingCount; ++index)
              fTimingHz[index] = fExternalTimings.count ? fExternalTimings.hz(index) : fRefreshHz;
      } else {
@@ -877,7 +933,7 @@
      }
      bool done = false;
      OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
-@@ -10250,7 +10427,7 @@
+@@ -10250,7 +10438,7 @@
      OSDictionary *scalingLimits = OSDictionary::withCapacity(2);
      OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(fTimingCount), *timingColors = OSArray::withCapacity(1);
      OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
@@ -886,7 +942,7 @@
      // Keep serial & IOMFBUUID tied to the physical render framebuffer size (2944x1840) so WindowServer digitizer
      // displayUUID binding remains invariant across x1e-notch-mode 0/1/2.
      const uint32_t serialW = fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width);
-@@ -10269,15 +10446,17 @@
+@@ -10269,15 +10457,17 @@
          for (unsigned i = 0; i < fTimingCount; i++) {
              uint32_t hz = fTimingHz[i];
              const auto *mode = fPanel && fExternalTimings.count ? &fExternalTimings.modes[i] : nullptr;
@@ -906,7 +962,7 @@
              at<uint32_t>(timingData, 44) = mode ? mode->vsyncEnd - mode->vsyncStart : fPanel ? 5u : 6u;
              at<uint32_t>(timingData, 48) = mode ? mode->vtotal - mode->vsyncEnd : fPanel ? 36u : 14u;
              at<uint32_t>(timingData, 52) = mode ? mode->vsyncStart - mode->vdisplay : fPanel ? 4u : 3u;
-@@ -10295,10 +10474,10 @@
+@@ -10295,10 +10485,10 @@
          }
          if (!timingsOk)
              break;
@@ -920,7 +976,7 @@
                appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
                appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
              break;
-@@ -10435,6 +10614,21 @@
+@@ -10435,6 +10625,21 @@
  {
      if (colorID != kColorID || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
          return kIOReturnBadArgument;
@@ -942,7 +998,7 @@
      uint32_t hz = fTimingHz[timingID - kTimingID];
      if (fPanel) {
          if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) return kIOReturnNotReady;
-@@ -10442,16 +10636,16 @@
+@@ -10442,16 +10647,16 @@
              const IOReturn result = switchExternalRate(hz);
              if (result != kIOReturnSuccess) return result;
          }
@@ -967,7 +1023,7 @@
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -10475,8 +10669,31 @@
+@@ -10475,8 +10680,31 @@
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }
@@ -1001,7 +1057,7 @@
      at<uint32_t>(this, kDisplayWidth) = dispW;
      at<uint32_t>(this, kDisplayHeight) = dispH;
      setProperty("DisplayWidth", static_cast<uint64_t>(dispW), 32);
-@@ -10489,7 +10706,7 @@
+@@ -10489,7 +10717,7 @@
  IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
  {
      const uint32_t dispW = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));

@@ -620,6 +620,14 @@ swiftc -parse-as-library tools/acer-sfa14-11/check-dictation.swift -o /tmp/check
 
 04:53，重启后核对驱动签名和 SHA-256。保留原缓存，iPhone 镜头和模拟器截图都能看到点击后的绿色对勾和「已点击 1 次」。
 
+### G11、G12、G13 外接显示
+
+本机 ACPI 在 GPIO126 变化时通知 GPU0。对照 [SFA14-11 设备树](https://github.com/Ratizux/linux-device-acer-sfa14-11/blob/1496aea353957662ba1ec265beec1c2097056e9f/x1e78100-acer-sfa14-11.dts)，USB-C 走 DP0 和 PS8830，HDMI 走 DP2 和 CS5263。后者四条通道排列为 3、2、1、0，按 [QMP 的方向表](https://github.com/torvalds/linux/blob/master/drivers/phy/qualcomm/phy-qcom-qmp-combo.c#L2341-L2347) 使用正向。
+
+**主机验证。** HDMI 热插拔检测脚连续两次读到相同电平才更新连接状态，跳过 USB-C 协商和重定时器访问。端口选择、短脉冲、拔出后退回另一路及 USB-C 插头翻转的回放测试通过。27.3 内核和 `x1e-dp0d` 已构建，尚未部署到宏碁。
+
+**接屏时核对。** 在启用 `acer-panel` 和 `x1e-batt` 的启动项上读取 `sysctl debug.x1e_typec_status debug.x1e_dp0_port debug.x1e_dp0_changes`。HDMI 看 `hdmiHPD`，−1 表示未取得稳定读数。USB-C 需要启用 `debug.x1e_typec_pan`，观察 p0。端口值低八位 1、2 表示 USB-C 两个方向，5 表示 HDMI。选中端口不代表外屏出画。仍需实测链路训练、画面、拔出恢复和扩展桌面。
+
 ### F04 刷新率切换 · F03 内屏高刷
 
 **F04 通过，F03 面板达标，拖窗待优化。** 第十一、十二项用 `acer-120hz=1` 开放 60、120 Hz。BOE0AF2 的首个 EDID 详细时序与 Linux DRM 读数一致，2560×1600，像素时钟 538.56 MHz，水平总长 2720，垂直总长 1650。固件的 60 Hz 时序保持同一时钟，垂直总长 3300。切换时一起更新 DPU 和 eDP，实测偏差超过 0.5 Hz 或出现欠载时尝试恢复。没有开放需要重配时钟的 90 Hz。
