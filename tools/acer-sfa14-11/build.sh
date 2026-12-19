@@ -70,8 +70,8 @@ clang++ -std=c++17 -I"$out" tools/acer-sfa14-11/test-timing.cpp -o "$out/test-ti
 
 if [[ ! -s build/ath12k/obj/objects.json ]]; then
   (cd build/ath12k/src && python3 tools/fetch-sources.py --check && bash tools/prepare.sh)
-  CLANG=clang python3 -I tools/stage5-wifi/build-ath12k-objs.py
 fi
+CLANG=clang NM=nm python3 -I tools/stage5-wifi/build-ath12k-objs.py --incremental
 bash "$out/build.sh"
 bash tools/stage5-wifi/build-supplicant-macos.sh
 bundle="$ROOT/build/stage5-wifi/bundle"

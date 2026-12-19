@@ -25,6 +25,7 @@ SRC = ROOT / "build/ath12k/src"
 OBJ = ROOT / "build/ath12k/obj"
 CLANG = os.environ.get("CLANG", "clang-23")
 AWDL_UNIT = "src/nw_awdl_bridge.c"
+WMI_UNIT = "ath12k:wmi.c"
 AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 
@@ -87,13 +88,29 @@ def patched_bridge(source):
     return source.read_text()
 
 
+def scan_priority_source(source):
+    # The pinned ath12k sets the host priority for 11d and normal scans,
+    # but leaves the corresponding WMI field at VERY_LOW (zero).
+    text = source.read_text()
+    event = "cmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);"
+    assign = "cmd->scan_priority = cpu_to_le32(arg->scan_priority);"
+    if text.count(event) != 1:
+        raise ValueError("unexpected WMI start-scan command")
+    before = text.split(event, 1)[0].rstrip()
+    if before.endswith(assign):
+        return text
+    if not before.endswith("arg->scan_priority = WMI_SCAN_PRIORITY_LOW;"):
+        raise ValueError("unexpected WMI scan priority selection")
+    return text.replace(event, assign + "\n\t" + event)
+
+
 def compile_one(j):
     source, dest, extra = j
     unit = [str(source)]
     contents = None
-    if source == SRC / AWDL_UNIT:
+    if source in (SRC / AWDL_UNIT, SRC / "out/ath12k-src/wmi.c"):
         try:
-            contents = patched_bridge(source)
+            contents = patched_bridge(source) if source == SRC / AWDL_UNIT else scan_priority_source(source)
         except ValueError as error:
             return str(error)
         unit = ["-x", "c", "-"]
@@ -165,18 +182,19 @@ def patch_dp_peer_id_zero():
     p.write_text(s)
 
 
-def bridge_signature(source, extra):
+def unit_signature(source, extra):
     digest = hashlib.sha256()
     digest.update(json.dumps([CLANG, *extra, *FLAGS]).encode())
     digest.update(subprocess.check_output([CLANG, "--version"]))
-    for path in (source, AWDL_FIX, AWDL_SESSION, Path(__file__)):
+    patches = (AWDL_FIX, AWDL_SESSION) if source == SRC / AWDL_UNIT else ()
+    for path in (source, *patches, Path(__file__)):
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 
-def refresh_bridge():
-    source, dest, extra = job(AWDL_UNIT)
-    signature = bridge_signature(source, extra)
+def refresh_unit(unit):
+    source, dest, extra = job(unit)
+    signature = unit_signature(source, extra)
     stamp = dest.with_suffix(".sha256")
     if dest.is_file() and stamp.is_file():
         if stamp.read_text().split() == [signature, hashlib.sha256(dest.read_bytes()).hexdigest()]:
@@ -187,13 +205,13 @@ def refresh_bridge():
         if error:
             print(error, file=sys.stderr)
             return 1
-        if signature != bridge_signature(source, extra):
-            raise RuntimeError("编译期间 AWDL 输入改变，保留旧对象")
+        if signature != unit_signature(source, extra):
+            raise RuntimeError("编译期间无线驱动输入改变，保留旧对象")
         updated = Path(directory) / stamp.name
         updated.write_text(f"{signature} {hashlib.sha256(candidate.read_bytes()).hexdigest()}\n")
         candidate.replace(dest)
         updated.replace(stamp)
-    print(f"AWDL rebuilt {dest.name}")
+    print(f"rebuilt {dest.name}")
     return 0
 
 
@@ -204,7 +222,7 @@ def build(incremental):
     objects = [str(dest) for _, dest, _ in jobs]
     if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
         if all(dest.is_file() or source == SRC / AWDL_UNIT for source, dest, _ in jobs):
-            return refresh_bridge()
+            return refresh_unit(AWDL_UNIT) or refresh_unit(WMI_UNIT)
     patch_bhie_hooks()
     patch_reg_freq_range()
     patch_dp_peer_id_zero()
@@ -244,12 +262,12 @@ def missing_symbols(objs):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--incremental-awdl", action="store_true")
+    parser.add_argument("--incremental", "--incremental-awdl", action="store_true")
     args = parser.parse_args()
     OBJ.mkdir(parents=True, exist_ok=True)
     with (OBJ / ".build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return build(args.incremental_awdl)
+        return build(args.incremental)
 
 
 if __name__ == "__main__":
