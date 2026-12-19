@@ -189,3 +189,7 @@ xcrun clang++ -arch arm64 -O2 -std=c++17 -fobjc-arc -framework Metal -framework 
 ### F07 多任务
 
 **通过。** 在 QuickTime Player 循环播放 9.407 秒录屏，同时打开 Safari 和文本编辑。用 Command + Tab 切到 Safari，网页文字完整。将文本编辑切到前台，在原有「F07 Acer 123」后追加「 456」，内容完整。再切回 QuickTime Player，实拍进度到约 8 秒，随后回到下一轮约 4 秒，视频内容同步变化。各次前台窗口与系统窗口列表相符。本轮没有测持续负载或 4K。
+
+### E03 Safari 在线视频
+
+**通过。** 在宏碁 Safari 直连 [W3C 托管的 Sintel 预告片](https://media.w3.org/2010/05/sintel/trailer.mp4)，播放约 52 秒的 MP4。切到全屏，进度从约 11 秒跳到 32 秒，对应画面从片头变成飞龙。再从全屏切到画中画，系统窗口列表确认浮窗为 419 × 217。切到文本编辑后仍能在右上角重新播放，实拍确认角色和场景随时间变化。此项不含内置扬声器和 4K 解码。
