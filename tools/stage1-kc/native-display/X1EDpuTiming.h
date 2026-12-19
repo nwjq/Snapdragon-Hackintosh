@@ -115,6 +115,11 @@ static inline uint32_t x1eBuildPanelTimings(uint32_t bootHz,
             outHz[count++] = hz;
     };
 
+    if (!isVirtioGpu && dpu90HzMode == 0u) {
+        // SFA14-11: publish a single nominal cadence. Do not advertise timing changes.
+        pushUnique(bootHz);
+        return count;
+    }
     if (!isVirtioGpu) {
         // Bare-metal Samsung ATNA45DC02-0 EDID only supports 60 and 90 Hz.
         if (dpu90HzMode >= 2u || bootHz >= 90u) {

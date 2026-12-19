@@ -21,16 +21,22 @@ mkdir -p "$OBJ" "$OUT"
 python3 "$SRC/tools/prepare-supplicant.py" >/dev/null
 TARGET=(-target arm64-apple-macos15.0 -isysroot "$SDK")
 CFLAGS="${TARGET[*]} -O2 -g -Wall -MMD -Werror=implicit-function-declaration -I$SRC/include -I$SRC/userspace -I$SRC/out/wpa-src/wpa_supplicant"
-LDFLAGS="${TARGET[*]} -fuse-ld=lld"
+if [[ "$(uname -s)" == Darwin ]]; then
+  LDFLAGS="${TARGET[*]}"
+  jobs=$(sysctl -n hw.ncpu)
+else
+  LDFLAGS="${TARGET[*]} -fuse-ld=lld"
+  jobs=$(nproc)
+fi
 rm -f "$SRC/out/wpa-src/wpa_supplicant/wpa_supplicant"
-if ! make -C "$SRC/out/wpa-src/wpa_supplicant" -j"$(nproc)" wpa_supplicant V=1 CC=clang BUILDDIR="$OBJ" \
+if ! make -C "$SRC/out/wpa-src/wpa_supplicant" -j"$jobs" wpa_supplicant V=1 CC=clang BUILDDIR="$OBJ" \
      "EXTRA_CFLAGS=$CFLAGS" "LDFLAGS=$LDFLAGS" > "$OBJ/build.log" 2>&1; then
   grep -E "error|Error" "$OBJ/build.log" | head -30
   exit 1
 fi
 install -m 0755 "$SRC/out/wpa-src/wpa_supplicant/wpa_supplicant" "$OUT/x1e-wpa_supplicant"
 # 不 strip：保留 lld 的 ad-hoc 签名（即使靶机上的 codesign 重签失败也能运行）。
-file "$OUT/x1e-wpa_supplicant" | grep -q "Mach-O 64-bit arm64 executable"
+file "$OUT/x1e-wpa_supplicant" | grep -Eq "Mach-O 64-bit (arm64 executable|executable arm64)"
 
 cat > "$OUT/org.x1e.wifi.supplicant.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

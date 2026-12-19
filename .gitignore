@@ -20,3 +20,8 @@ apple/
 *.jsn
 *.elf
 .DS_Store
+
+# Local dependency symlink and private settings
+/refs
+/.env
+/.env.*

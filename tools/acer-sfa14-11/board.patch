@@ -1,0 +1,764 @@
+--- a/AcerDisplay.cpp
++++ b/AcerDisplay.cpp
+@@ -6508,6 +6508,47 @@
+     fDrawnCursorValid = true;
+ }
+
++// Diagnostic GOP only. All fields are counters or aggregate sample counts.
++// Never read device memory. Paint after cursor compositing under fScanoutLock.
++struct AcerFrameStats {
++    uint32_t swaps,captures,writes,lit,diff,rejects,timeouts,moves;
++};
++static AcerFrameStats acerStats;
++static inline void acerInc(uint32_t &n) { __atomic_add_fetch(&n,1u,__ATOMIC_RELAXED); }
++static void acerHud(uint8_t *out,size_t width,size_t height,size_t pitch) {
++    // S swap, F captured frame, W write, L lit, D different, E rejected, T timeout, M cursor.
++    constexpr unsigned scale=4, step=4*scale, cols=8*6-1, pixels=cols*step+8;
++    if (!out || width<pixels+16 || height<48 || pitch<width*4) return;
++    const uint16_t glyphs[]={
++        0b111101101101111,0b010110010010111,0b111001111100111,0b111001111001111,0b101101111001001,
++        0b111100111001111,0b111100111101111,0b111001001001001,0b111101111101111,0b111101111001111,
++        0b111100111001111,0b111100110100100,0b101101101111101,0b100100100100111,
++        0b110101101101110,0b111100110100111,0b111010010010010,0b101111111101101};
++    const uint32_t *fields[]={&acerStats.swaps,&acerStats.captures,&acerStats.writes,&acerStats.lit,
++        &acerStats.diff,&acerStats.rejects,&acerStats.timeouts,&acerStats.moves};
++    uint8_t code[8][5];
++    for(unsigned k=0;k<8;k++) {
++        uint32_t v=__atomic_load_n(fields[k],__ATOMIC_RELAXED);
++        code[k][0]=10+k;
++        for(unsigned i=4;i;i--){code[k][i]=v%10; v/=10;}
++    }
++    // Small temporary buffer keeps the kernel stack footprint bounded.
++    uint32_t stripe[6*step];
++    for(unsigned k=0;k<8;k++) {
++        unsigned count=(k==7?5:6)*step;
++        for(unsigned y=0;y<7;y++){
++            for(unsigned x=0;x<count;x++){
++                unsigned col=x/step;
++                bool on=col<5 && y>0 && y<6 && (x%step)<scale*3 &&
++                    (glyphs[code[k][col]] & (1u<<(14-3*(y-1)-(x%step)/scale)));
++                stripe[x]=on?(col==0?0xff58ebffu:0xffffffffu):0xff132133u;
++            }
++            for(unsigned dy=0;dy<scale;dy++)
++                memcpy(out+(8+y*scale+dy)*pitch+(8+k*6*step)*4,stripe,count*4);
++        }
++    }
++}
++
+ void XnuDisplay::blitSwCursorLocked()
+ {
+     if (fDpuFlipMode >= 2u && fDpuSmmuReady && fDpuCursorReady) {
+@@ -6516,6 +6557,10 @@
+     }
+     restoreSwCursorLocked();
+     drawSwCursorLocked();
++    if (!fPanel && fDpuFlipMode==0u) {
++        __atomic_store_n(&acerStats.moves,(uint32_t)fCursorMoves,__ATOMIC_RELAXED);
++        acerHud(fScanout,fVideo.v_width,fVideo.v_height,fVideo.v_rowBytes);
++    }
+ }
+
+ IOReturn XnuDisplay::moveCursor(bool image)
+@@ -6785,6 +6830,7 @@
+     // under a quarter of 2944x1840, so its frames were ignored and the screen froze on the previous mode. Cursor surfaces are
+     // at most 256x256 (65,536 px), far below 2944*1840/16 = 338,560 px.
+     if (surface && area * 16 >= static_cast<uint64_t>(fRenderWidth) * fRenderHeight) {
++        acerInc(acerStats.swaps);
+         if (!fFrames++ && !fPanel)
+             PE_initialize_console(nullptr, kPEDisableScreen);
+         uint64_t now = mach_absolute_time(), gap = 0;
+@@ -7024,6 +7070,7 @@
+                     return ok;
+                 });
+             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
++            if (!waitedOk) acerInc(acerStats.timeouts);
+             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
+                 fGpuFrameSkips++;
+                 if (!refresh && (!seq || active == seq) && fTraceOn)
+@@ -7057,6 +7104,14 @@
+                                      static_cast<uint32_t>(ioSurfaceHeight(surface)));
+             }
+         }
++        if (!fPanel && !refresh) {
++            static uint32_t presents;
++            uint32_t n=__atomic_add_fetch(&presents,1u,__ATOMIC_RELAXED);
++            if(n<=6u || !(n&(n-1u)))
++                IOLog("[acer-frame] present=%u ok=%u flip=%u gpuWaitUs=%u src=%ux%u fmt=%x\n",
++                    n,(unsigned)presented,(unsigned)flipped,(unsigned)frameGpuWaitUs,
++                    (unsigned)ioSurfaceWidth(surface),(unsigned)ioSurfaceHeight(surface),ioSurfacePixelFormat(surface));
++        }
+         releasePreUbwc();
+         const bool current = !seq || __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
+         if (seq && current) {
+@@ -7084,28 +7139,56 @@
+ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, bool refresh, bool ready)
+ {
+     if (!surface || !fShadow || !fScanout || !fRowDirtyX0 || !fRowDirtyX1 || !fPendingDirtyX0 || !fPendingDirtyX1)
++    {
++        static uint32_t missing;
++        if (__atomic_add_fetch(&missing,1u,__ATOMIC_RELAXED)==1u)
++            IOLog("[acer-frame] missing buffers or surface\n");
+         return false;
++    }
+     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
+     uint64_t base = ioSurfaceBaseOffset(surface);
+     uint32_t format = ioSurfacePixelFormat(surface);
+     IOMemoryDescriptor *memory = ioSurfaceMemory(surface);
++    auto failFrame = [&](const char *reason) {
++        acerInc(acerStats.rejects);
++        static uint32_t failures;
++        uint32_t n=__atomic_add_fetch(&failures,1u,__ATOMIC_RELAXED);
++        if(n<=6u || !(n&(n-1u)))
++            IOLog("[acer-frame] reject=%s n=%u src=%ux%u fmt=%x row=%u refresh=%u ready=%u\n",
++                reason,n,(unsigned)width,(unsigned)height,ioSurfacePixelFormat(surface),(unsigned)rowBytes,(unsigned)refresh,(unsigned)ready);
++        return false;
++    };
+     bool isB3A8 = false;
+     if (format == kFormatLosslessBGRA) {
+-        if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
+-            return false;
+-        base += ioSurfacePlaneOffset(surface, 0);
+-        rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0), width);
++
++        const uint32_t planes=ioSurfacePlaneCount(surface);
++        const uint64_t bpe=planes?ioSurfacePlaneBytesPerElement(surface,0):0;
++        const uint64_t bpr=planes?ioSurfacePlaneBytesPerRow(surface,0):0;
++        const uint64_t off=planes?ioSurfacePlaneOffset(surface,0):0;
++        const uint64_t pitch=losslessLinearRowBytes(bpr,width);
++        const uint64_t alloc=memory?memory->getLength():0;
++        static uint32_t seenBga;
++        if(__atomic_add_fetch(&seenBga,1u,__ATOMIC_RELAXED)<=3u)
++            IOLog("[acer-bga] planes=%u bpe=%llu bpr=%llu row=%llu base=%llu off=%llu pitch=%llu len=%llu\n",
++                planes,bpe,bpr,rowBytes,base,off,pitch,alloc);
++        // The NativeMetal single-plane tiled accounting describes 16 scanlines.
++        // Only accept a compressed element when the same pitch conversion succeeded.
++        const bool linearMetal = planes==1 && (bpe==1 || bpe==1024) && bpr && pitch==bpr/16u && pitch!=bpr && bpr%16u==0;
++        if(!planes || (bpe!=4 && !linearMetal) || base>alloc || off>alloc-base)
++            return failFrame("bgra-plane");
++        base+=off;
++        rowBytes=pitch;
+         format = kFormatBGRA;
+     } else if (format == kFormatB3A8) {
+         if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
+-            return false;
++            return failFrame("b3a8-plane");
+         base += ioSurfacePlaneOffset(surface, 0);
+         rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
+         isB3A8 = true;
+     }
+     if ((format != kFormatBGRA && !isB3A8) || !memory || !width || !height ||
+         width > rowBytes / 4u || base > memory->getLength() || height > (memory->getLength() - base) / rowBytes)
+-        return false;
++        return failFrame("layout");
+
+     if (!ready && (gpuFence || fAdrenoSvc)) {
+         x1e_gpu::X1ESurfaceFenceReply reply{};
+@@ -7116,7 +7199,7 @@
+                 absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsed);
+                 return elapsed;
+             }, [&](uint64_t target, uint64_t remaining) { return adrenoWaitFence(target, remaining); }))
+-            return false;
++            return failFrame("fence");
+     }
+     __asm__ volatile("dsb ish" ::: "memory");
+
+@@ -7132,19 +7215,19 @@
+     };
+     // A refresh of a surface a newer swap has replaced (fShown moves before that swap's capture) would put an old frame back.
+     if (refresh && surface != fShown)
+-        return bail(false);
++        { bail(false); return failFrame("stale"); }
+     if (memory->prepare() != kIOReturnSuccess)
+-        return bail(false);
++        { bail(false); return failFrame("prepare"); }
+     const uint8_t *bytes = surfaceBytes(surface, memory);
+     if (!bytes)
+-        return bail(true);
++        { bail(true); return failFrame("map"); }
+
+     const bool exact = (width == fRenderWidth && height == fRenderHeight);
+     if (!exact) {
+         if (!fXMap)
+             fXMap = static_cast<uint32_t *>(IOMalloc(fVideo.v_width * 4));
+         if (!fXMap)
+-            return bail(true);
++            { bail(true); return failFrame("xmap"); }
+         if (fXMapSourceWidth != width) {
+             for (uint32_t x = 0; x < fRenderWidth; x++)
+                 fXMap[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * width) / fRenderWidth);
+@@ -7192,6 +7275,23 @@
+     if (fRenderHeight > 0 && fRenderWidth > 0) {
+         uint32_t cpx = *reinterpret_cast<const uint32_t *>(fShadow + static_cast<size_t>(fRenderHeight / 2) * fRenderWidth * 4u + (fRenderWidth / 2) * 4u);
+         fLastCenter = cpx;
++        acerInc(acerStats.captures);
++        static uint32_t captures;
++        uint32_t n=__atomic_add_fetch(&captures,1u,__ATOMIC_RELAXED);
++        if(n<=6u || !(n&(n-1u)) || !(n%12u)) {
++            uint32_t lit=0,diff=0;
++            const uint32_t *p=reinterpret_cast<const uint32_t *>(fShadow);
++            for(unsigned y=0;y<8;y++) for(unsigned x=0;x<16;x++) {
++                uint32_t px=p[(size_t)((2*y+1)*fRenderHeight/16)*fRenderWidth+((2*x+1)*fRenderWidth/32)];
++                lit+=!!(px&0xffffffu);
++                diff+=!!((px^cpx)&0xffffffu);
++            }
++            __atomic_store_n(&acerStats.lit,lit,__ATOMIC_RELAXED);
++            __atomic_store_n(&acerStats.diff,diff,__ATOMIC_RELAXED);
++            if(n<=6u || !(n&(n-1u))) IOLog("[acer-frame] capture=%u src=%ux%u fmt=%x dst=%ux%u lit=%u/128 diff=%u dirty=%u refresh=%u\n",
++                n,(unsigned)width,(unsigned)height,ioSurfacePixelFormat(surface),fRenderWidth,fRenderHeight,lit,diff,
++                (unsigned)__atomic_load_n(&fStripeDirty,__ATOMIC_RELAXED),(unsigned)refresh);
++        }
+         fLastLit = (cpx & 0xffffffu) != 0 ? 1 : 0;
+     }
+     fLastCopiedSeed = ioSurfaceUnlockSeed(surface);
+@@ -9681,6 +9781,7 @@
+         }
+     }
+     if (any) {
++        acerInc(acerStats.writes);
+         waitDpuSafeBeam(dirtyY0, dirtyY1);
+         for (uint32_t y = dirtyY0; y <= dirtyY1; y++) {
+             uint32_t x0 = fFlushDirtyX0[y], x1 = fFlushDirtyX1[y];
+@@ -9691,6 +9792,11 @@
+     }
+     if (fScanoutLock)
+         IOLockUnlock(fScanoutLock);
++    static uint32_t flushes;
++    uint32_t n=__atomic_add_fetch(&flushes,1u,__ATOMIC_RELAXED);
++    if(n<=6u || !(n&(n-1u)))
++        IOLog("[acer-frame] flush=%u wrote=%u y=%u..%u screen=%ux%u stride=%u\n",
++            n,(unsigned)any,any?dirtyY0:0u,dirtyY1,(unsigned)fVideo.v_width,(unsigned)fVideo.v_height,(unsigned)fVideo.v_rowBytes);
+     if (publish && fTraceOn)
+         tracePresent();   // also when nothing changed: the frame is on the panel as of now
+     if (any) {
+--- a/AcerUsb.cpp
++++ b/AcerUsb.cpp
+@@ -54,8 +54,11 @@
+     { "usb-host0", 0x0A000000ULL, 1, 0x14A0u },
+     { "usb-host1", 0x0A600000ULL, 2, 0x1420u },
+     { "usb-host2", 0x0A800000ULL, 3, 0x1460u },
++    { "usb-acer-mp", 0x0A400000ULL, 4, 0x1400u },
+ };
+
++static constexpr unsigned kControllerCount=sizeof(kControllers)/sizeof(kControllers[0]);
++// The original U3 wake loop models the two-port Type-C controllers only.
+ static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
+ static constexpr uint32_t kAppsSmmuBytes = 0x100000u; // 1 MiB (qcom,x1e80100-smmu-500)
+
+@@ -313,13 +316,13 @@
+ //   - USB2 (port[1], index 0): write LWS=1, PLS=15 (Resume), wait 20 ms, then LWS=1, PLS=0 (U0)
+ static void usbU3GuardianThread(void *, wait_result_t)
+ {
+-    IOMemoryMap *maps[3] = { nullptr, nullptr, nullptr };
+-    volatile uint32_t *bases[3] = { nullptr, nullptr, nullptr };
+-    uint32_t capLens[3] = { 0, 0, 0 };
+-    uint32_t usb2ResumeCountdown[3] = { 0, 0, 0 };
++    IOMemoryMap *maps[kControllerCount] = { nullptr, nullptr, nullptr };
++    volatile uint32_t *bases[kControllerCount] = { nullptr, nullptr, nullptr };
++    uint32_t capLens[kControllerCount] = { 0, 0, 0 };
++    uint32_t usb2ResumeCountdown[kControllerCount][2] = {};
+     uint32_t wakeLogs = 0;
+
+-    for (uint32_t i = 0; i < 3u; i++) {
++    for (uint32_t i = 0; i < kControllerCount; i++) {
+         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+             kControllers[i].phys, kXhciWindowBytes, kIODirectionInOut);
+         if (!md) continue;
+@@ -332,52 +335,57 @@
+     }
+
+     for (;;) {
+-        for (uint32_t i = 0; i < 3u; i++) {
++        for (uint32_t i = 0; i < kControllerCount; i++) {
+             volatile uint32_t *base = bases[i];
+             if (!base || capLens[i] < 0x20u) continue;
+             uint32_t cmd = mmioRead32(base, capLens[i] + 0x00u);
+             if (!(cmd & 1u)) {
+-                usb2ResumeCountdown[i] = 0;
++                usb2ResumeCountdown[i][0] = usb2ResumeCountdown[i][1] = 0;
+                 continue; // controller halted / resetting
+             }
+
++            // Multiport DWC3 orders both USB2 ports before both USB3 ports.
++            const uint32_t lanes=kControllers[i].phys==0x0a400000ULL ? 2u : 1u;
++            if(lanes==2u && (mmioRead32(base,4u)>>24)!=4u) continue;
++            for(uint32_t lane=0;lane<lanes;lane++) {
+             // Port 1 (USB2): handle 2-phase Resume (PLS=15 -> 20ms -> PLS=0)
+-            uint32_t p1Off = capLens[i] + 0x400u;
++            uint32_t p1Off = capLens[i] + 0x400u + 16u*lane;
+             uint32_t p1 = mmioRead32(base, p1Off);
+             uint32_t p1Pls = (p1 >> 5) & 0xfu;
+-            if (usb2ResumeCountdown[i] > 0) {
+-                if (--usb2ResumeCountdown[i] == 0) {
++            if (usb2ResumeCountdown[i][lane] > 0) {
++                if (--usb2ResumeCountdown[i][lane] == 0) {
+                     if ((p1 & 3u) == 3u && p1Pls == 15u) {
+                         uint32_t wr0 = (p1 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
+                         mmioWrite32(base, p1Off, wr0);
+                         if (wakeLogs < 24u) {
+                             wakeLogs++;
+-                            IOLog("[x1e-usb] U3-WAKE %s port[1](USB2) -> U0 (after=%#x)\n",
+-                                  kControllers[i].name, mmioRead32(base, p1Off));
++                            IOLog("[x1e-usb] U3-WAKE %s port[%u](USB2) -> U0 (after=%#x)\n",
++                                  kControllers[i].name,lane+1, mmioRead32(base, p1Off));
+                         }
+                     }
+                 }
+             } else if ((p1 & 3u) == 3u && p1Pls == 3u) {
+                 uint32_t wr15 = (p1 & 0x0E000200u) | (1u << 16) | (15u << 5); // LWS=1, PLS=15 (Resume)
+                 mmioWrite32(base, p1Off, wr15);
+-                usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
++                usb2ResumeCountdown[i][lane] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
+                 if (wakeLogs < 24u) {
+                     wakeLogs++;
+-                    IOLog("[x1e-usb] U3-WAKE %s port[1](USB2) PLS=3 -> Resume(15)\n", kControllers[i].name);
++                    IOLog("[x1e-usb] U3-WAKE %s port[%u](USB2) PLS=3 -> Resume(15)\n", kControllers[i].name,lane+1);
+                 }
+             }
+
+             // Port 2 (USB3): direct LWS=1, PLS=0 (U0)
+-            uint32_t p2Off = capLens[i] + 0x410u;
++            uint32_t p2Off = capLens[i] + 0x400u + 16u*(lanes+lane);
+             uint32_t p2 = mmioRead32(base, p2Off);
+             if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
+                 uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
+                 mmioWrite32(base, p2Off, wr0);
+                 if (wakeLogs < 24u) {
+                     wakeLogs++;
+-                    IOLog("[x1e-usb] U3-WAKE %s port[2](USB3) PLS=3 -> U0 (after=%#x)\n",
+-                          kControllers[i].name, mmioRead32(base, p2Off));
++                    IOLog("[x1e-usb] U3-WAKE %s port[%u](USB3) PLS=3 -> U0 (after=%#x)\n",
++                          kControllers[i].name,lanes+lane+1, mmioRead32(base, p2Off));
+                 }
++            }
+             }
+         }
+         IOSleep(5);
+@@ -857,6 +865,22 @@
+     {
+         auto *shared = x1ePlatformShared();
+         const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
++        if (client == this && buffer && request.bmRequestType==0x80 &&
++            request.bRequest==6 && request.wValue==0x100 && !request.wIndex && request.wLength==8) {
++            IOService *port=getProvider();
++            const uint32_t loc=port?usbProperty(port,"locationID"):0u;
++            IOLog("[acer-hub] descriptor loc=%x\n",loc); if ((loc & 0xffffffu)==0x240000u) {
++                for (IOService *node=port;node;node=node->getProvider()) {
++                    auto *hub=OSDynamicCast(IOUSBHostDevice,node);
++                    if (!hub) continue;
++                    uint32_t vid=usbProperty(node,"idVendor"),pid=usbProperty(node,"idProduct");
++                    IOLog("[acer-hub] location=%x hub=%x:%x\n",loc,vid,pid);
++                    if ((vid==0x1a40u && pid==0x0101u) || (vid==0x05e3u && pid==0x0610u))
++                        resumePort(hub,4);
++                    break;
++                }
++            }
++        }
+         if (mode && client == this && buffer && request.bmRequestType == 0x80 &&
+             request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
+             request.wLength == 8 && isMonitorPort()) {
+@@ -870,14 +894,14 @@
+         return IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout);
+     }
+
+-    static void resumePort(IOUSBHostDevice *hub)
+-    {
+-        StandardUSB::DeviceRequest state{0xa3, 0, 0, 3, 4};
++    static void resumePort(IOUSBHostDevice *hub,uint16_t index=3)
++    {
++        StandardUSB::DeviceRequest state{0xa3, 0, 0, index, 4};
+         uint8_t data[4] = {};
+         uint32_t actual = 0;
+         IOReturn result = hub->deviceRequest(hub, state, data, actual, 500);
+         if (result || actual != 4 || (data[0] & 0x1fu) != 7u || !(data[1] & 1u)) return;
+-        StandardUSB::DeviceRequest resume{0x23, 1, 2, 3, 0};
++        StandardUSB::DeviceRequest resume{0x23, 1, 2, index, 0};
+         result = hub->deviceRequest(hub, resume, static_cast<void *>(nullptr), actual, 500);
+         if (result) {
+             IOLog("X1EUsbTouch: resume failed %x\n", result);
+@@ -889,7 +913,7 @@
+             if (result || actual != 4 || !(data[0] & 4u)) break;
+             IOSleep(10);
+         }
+-        IOLog("X1EUsbTouch: port3 resume 07.01 -> %02x.%02x change=%02x status=%x\n",
++        IOLog("X1EUsbTouch: port resume 07.01 -> %02x.%02x change=%02x status=%x\n",
+               data[0], data[1], data[2], result);
+     }
+
+@@ -1159,7 +1183,8 @@
+     {
+         const auto *shared = x1ePlatformShared();
+         const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
+-        if (speed == 1 && mode && hasDisplayHub()) {
++        if (speed==1 && ((mode && hasDisplayHub()) ||
++            (getProvider() && !strcmp(getProvider()->getName(),"usb-acer-mp")))) {
+             if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
+         }
+         return AppleUSBXHCI::opaque299_226219(speed, address, flags);
+@@ -1262,6 +1287,31 @@
+ };
+ OSDefineMetaClassAndStructors(X1EUsbManager, IOService)
+
++extern "C" void proc_name(int, char *, int);
++// Only check the system services relevant to bringing up a desktop. No arguments or user data.
++static void acerDesktopState(unsigned seconds) {
++    const char *const services[]={"loginwindow","WindowServer","Dock","Finder","DockControls","Setup Assistant",
++        "UserAccountUpdat","MiniBuddy","SecurityAgent","authd","loginwindowMana","coreauthd","CoreServicesUIAg",
++        "SystemUIServer","ControlCenter","WallpaperAgent","NotificationCent","backgroundtaskma",
++        "System Settings","UserEventAgent","cfprefsd","lsd","smd","KeyboardSetupAss","diagnosticd",
++        "Spotlight","SpotlightKnowled","mds","universalaccessd","keychainaccessgr","sessionlogoutd","runningboardd",
++        "ViewBridgeAuxili","AppSSOAgent","tccd","accountsd","sharedfilelistd","UserNotification",
++        "syspolicyd","launchservicesd","ReportCrash","SettingsAgent","AirPlayUIAgent","coreservicesd"};
++    unsigned hits=0;
++    for (int i=1;i<=2048;i++) {
++        char name[64]={};
++        proc_name(i,name,sizeof(name));
++        if (!name[0] || !strcmp(name,"unknown")) continue;
++        for (const char *item : services) {
++            if (!strcmp(item,name)) {
++                IOLog("[acer-session] t=%u pid=%d %s\n",seconds,i,name);
++                hits++;
++                break;
++            }
++        }
++    }
++    IOLog("[acer-session] t=%u matched=%u\n",seconds,hits);
++}
+ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
+ {
+     X1EUsbManager *self = static_cast<X1EUsbManager *>(arg);
+@@ -1276,6 +1326,10 @@
+         }
+ #endif
+         self->logUsbDiagnostics(tags[i]);
++    }
++    for (unsigned s=60;s<=180;s+=30) {
++        if(s!=60) IOSleep(30000);
++        acerDesktopState(s);
+     }
+     self->release();
+ }
+@@ -1394,6 +1448,22 @@
+                       pid ? pid->unsigned32BitValue() : 0u,
+                       prod ? prod->getCStringNoCopy() : "?",
+                       e->getName());
++
++                auto *dev=OSDynamicCast(IOUSBHostDevice,e);
++                if (dev && vid && pid && ((vid->unsigned32BitValue()==0x1a40 && pid->unsigned32BitValue()==0x101) ||
++                     (vid->unsigned32BitValue()==0x05e3 && pid->unsigned32BitValue()==0x0610))) {
++                    const unsigned loc=usbProperty(dev,"locationID");
++                    IOLog("[acer-hub] hub=%x loc=%x\n",vid->unsigned32BitValue(),loc);
++                    if ((loc & 0xffffffu)==0x200000u) {
++                        StandardUSB::DeviceRequest query{0xa3,0,0,4,4};
++                        uint8_t buf[4]={}; uint32_t bytes=0;
++                        IOReturn rc=dev->deviceRequest(dev,query,buf,bytes,350);
++                        IOLog("[acer-hub] session status=%x bytes=%u data=%02x %02x %02x %02x\n",
++                               rc,bytes,buf[0],buf[1],buf[2],buf[3]);
++                        if (!rc && bytes==4 && (buf[0]&0x1fu)==7 && (buf[1]&1u))
++                            X1EUsbTouchDevice::resumePort(dev,4);
++                    }
++                }
+                 usbCount++;
+             }
+             it->release();
+@@ -1447,9 +1517,9 @@
+     PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
+     IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
+
+-    bool validMask[3] = { false, false, false };
+-    bool connectedMask[3] = { false, false, false };
+-    uint16_t validSids[3] = { 0, 0, 0 };
++    bool validMask[kControllerCount] = { false, false, false };
++    bool connectedMask[kControllerCount] = { false, false, false };
++    uint16_t validSids[kControllerCount] = { 0, 0, 0 };
+     uint32_t validCount = 0;
+
+     // Pass 1: inspect, apply X1E80100 DWC3 host quirks, and cleanly halt all live controllers
+@@ -1561,7 +1631,7 @@
+         }
+     }
+
+-    // Start permanent U3-resume guardian for all 3 DWC3 controllers before AppleUSBXHCI attaches
++    // Start permanent U3-resume guardian for the three Type-C controllers before AppleUSBXHCI attaches
+     if (enableHost && validCount > 0) {
+         thread_t wth = THREAD_NULL;
+         if (kernel_thread_start(usbU3GuardianThread, nullptr, &wth) == KERN_SUCCESS)
+--- a/NVMeAcer.cpp
++++ b/NVMeAcer.cpp
+@@ -640,7 +640,8 @@
+         }
+         const uint64_t first = OSReadLittleInt64(e, 32);
+         const uint64_t last = OSReadLittleInt64(e, 40);
+-        if (first >= kSafeGapFirst && last <= kSafeGapLast && last > first && write_range_count_ < 2) {
++        if (((is_apfs && first == kSafeGapFirst && last == 1965828095ULL) ||
++             (is_isc && first == kLogRingFirstLba - 500 * 2048 && last == kSafeGapLast)) && write_range_count_ < 2) {
+             write_ranges_[write_range_count_].first_lba = first;
+             write_ranges_[write_range_count_].last_lba = last;
+             write_range_count_++;
+@@ -650,7 +651,7 @@
+         }
+     }
+
+-    write_enabled_ = (write_range_count_ > 0);
++    write_enabled_ = (write_range_count_ == 2);
+     if (!write_enabled_) {
+         IOLog("[x1e-nvme] write whitelist DISABLED (no qualifying Apple partitions); staying READ-ONLY\n");
+     }
+--- a/build.sh
++++ b/build.sh
+@@ -7,10 +7,11 @@
+ # 27.3 候选用 X1E_KC_PROFILE=26C60，对照用 26C60-control，产物在 build/xnu-x1e/<配置>/efi。
+ set -euo pipefail
+
+-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
++export KC_ONLY=1 WIFI_ADDON=0 SDKROOT="$IOSSDK" PYTHONUNBUFFERED=1
+ DVM="${DVM_DIR:-$HOME/Documents/Github/xnulinux-dvm}"
+ source "$ROOT/tools/stage1-kernel/x1e-profile.sh"
+ export PYTHONDONTWRITEBYTECODE=1
++OUT_EFI="$ROOT/build/acer-sfa14-11"
+
+ # 每台机器自己的序列号、MAC 前缀与磁盘布局（tools/gen-identity.py + tools/detect-disk-layout.py 生成）
+ MACHINE_ENV="${X1E_MACHINE_ENV:-$ROOT/config/machine.env}"
+@@ -20,6 +21,10 @@
+          X1E_NVME_SAFE_FIRST X1E_NVME_SAFE_LAST X1E_NVME_LOG_RING_LBA; do
+   [ -n "${!v:-}" ] || { echo "ERROR: $v is empty in $MACHINE_ENV" >&2; exit 1; }
+ done
++if [[ "$X1E_NVME_SAFE_FIRST" != 311296 || "$X1E_NVME_SAFE_LAST" != 2000408575 || "$X1E_NVME_LOG_RING_LBA" != 2000406528 ]]; then
++  echo "Acer NVMe layout mismatch" >&2
++  exit 1
++fi
+ LAA_PREFIX="$(echo "$X1E_MAC_PREFIX" | awk -F: '{printf "0x%s,0x%s,0x%s,0x%s", $1, $2, $3, $4}')"
+ export X1E_KEXT_DEFINES="-DX1E_LAA_PREFIX=$LAA_PREFIX -DX1E_NVME_SAFE_FIRST=${X1E_NVME_SAFE_FIRST}ULL -DX1E_NVME_SAFE_LAST=${X1E_NVME_SAFE_LAST}ULL -DX1E_NVME_LOG_RING_LBA=${X1E_NVME_LOG_RING_LBA}ULL -DX1E_APFS_CONTAINER_UUID='\"${X1E_APFS_CONTAINER_UUID}\"'"
+
+@@ -35,7 +40,7 @@
+ mkdir -p "$WORK" "$OUT_EFI"
+
+ KCONF="${KERNEL_CONFIG:-DEVELOPMENT}"
+-KCONF_LC="${KCONF,,}"
++KCONF_LC="$(echo "$KCONF" | tr A-Z a-z)"
+ KCONF_SUFFIX=""
+ if [ "$KCONF" != "DEVELOPMENT" ]; then KCONF_SUFFIX="-${KCONF_LC}"; fi
+ KC_KERNEL="$WORK/kernel-x1e-kc${KCONF_SUFFIX}.macho"
+@@ -91,43 +96,43 @@
+ AES_SRC="$ROOT/tools/stage1-kc/native-aes/X1ESoftwareAES.cpp"
+ STANDIN_SRC="$ROOT/tools/stage1-kc/native-aes/X1EPlatformStandIn.cpp"
+ AES_INC="$ROOT/tools/stage1-kc/native-aes"
+-AES_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ESoftwareAES"
+-STANDIN_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EPlatformStandIn"
+-NVME_SRC="$ROOT/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp"
+-NVME_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ENVMeBlock"
++AES_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1ESoftwareAES"
++STANDIN_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EPlatformStandIn"
++NVME_SRC="$OUT_EFI/NVMeAcer.cpp"
++NVME_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1ENVMeBlock"
+ DISP_SRC="$ROOT/tools/stage1-kc/native-display/X1EGopDisplay.cpp"
+ DISP_INC="$ROOT/tools/stage1-kc/native-display"
+-DISP_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EGopDisplay"
++DISP_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EGopDisplay"
+ METAL_SRC="$ROOT/tools/stage1-kc/native-display/X1ECpuMetal.cpp"
+-METAL_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ECpuMetal"
++METAL_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1ECpuMetal"
+ EAN_SRC="$ROOT/tools/stage1-kc/native-aes/X1EEAN.cpp"
+-EAN_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EEAN"
++EAN_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EEAN"
+ NET_SRC="$ROOT/tools/stage1-kc/native-display/X1EEthernet.cpp"
+-NET_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EEthernet"
++NET_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EEthernet"
+ HID_DIR="$ROOT/tools/stage1-kc/native-input"
+-HID_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EI2CHID"
++HID_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EI2CHID"
+ USB_SRC="$ROOT/tools/stage1-kc/native-usb/X1EUsbXhci.cpp"
+-USB_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EUsbXhci"
++USB_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EUsbXhci"
+ GPU_PROBE_SRC="$ROOT/tools/stage1-kc/native-gpu/X1EAdrenoProbe.cpp"
+-GPU_PROBE_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EAdrenoProbe"
++GPU_PROBE_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EAdrenoProbe"
+ WIFI_PROBE_SRC="$ROOT/tools/stage1-kc/native-wifi/X1EWifiProbe.cpp"
+-WIFI_PROBE_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EWifiProbe"
++WIFI_PROBE_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EWifiProbe"
+ export WIFI_PROBE_SRC WIFI_PROBE_OUT
+-WIFI_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EWifi"
++WIFI_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EWifi"
+ export WIFI_OUT ROOT
+ mkdir -p "$WIFI_OUT"
+ BT_DIR="$ROOT/tools/stage1-kc/native-bt"
+-BT_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EBluetooth"
++BT_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1EBluetooth"
+ export BT_DIR BT_OUT
+ mkdir -p "$BT_OUT"
+ if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
+   CDSP_DIR="$ROOT/tools/stage1-kc/native-cdsp"
+-  CDSP_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ECdspNpu"
++  CDSP_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1ECdspNpu"
+   export CDSP_DIR CDSP_OUT
+   mkdir -p "$CDSP_OUT"
+ fi
+ CAMERA_DIR="$ROOT/tools/stage1-kc/native-camera"
+-CAMERA_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1ECamera"
++CAMERA_OUT="$OUT_EFI/native-kexts${KCONF_SUFFIX}/X1ECamera"
+ export CAMERA_DIR CAMERA_OUT
+ if [[ -n "${X1E_CAMERA_LINUX:-}" ]]; then
+   mkdir -p "$CAMERA_OUT"
+@@ -139,7 +144,7 @@
+   python3 "$CAMERA_DIR/gen-csiphy-x1e-lanes.py" "$phy" "$CAMERA_OUT/X1ECameraCsiphyLanes.h"
+ fi
+ # Stage 5 W4: Ath12kWifi (GPL-2.0, independent component) objects; prepared once in build/ath12k/src
+-python3 -I "$ROOT/tools/stage5-wifi/build-ath12k-objs.py" --incremental-awdl
++
+ SDK_KERN_INC="$DVM/toolchains/sdks/MacOSX26.1.sdk/System/Library/Frameworks/Kernel.framework/Headers"
+ NET_INC="$WORK/inc-net"
+ mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$NET_INC/IOKit"
+@@ -224,7 +229,7 @@
+         "-Wno-c99-designator", "-Wno-reorder-init-list",
+         "-Wno-deprecated-enum-enum-conversion", "-Wno-unnecessary-virtual-specifier",
+         "-Wno-missing-designated-field-initializers", "-Wno-unused-but-set-global",
+-        "-Wno-unknown-warning-option",
++        "-Wno-unknown-warning-option", "-I", str(nvme_src.parent), "-I", str(Path(os.environ["ROOT"])/"tools/stage1-kc/native-nvme"),
+     ]
+     cmd += shlex.split(os.environ.get("X1E_KEXT_DEFINES", ""))
+     if extra_flags:
+@@ -333,7 +338,7 @@
+ disp_flags = []
+ if os.environ.get("X1E_KC_PROFILE") == "26C60":
+     disp_flags.append("-DX1E_IOMFB_26C60=1")
+-compile_obj(disp_src, disp_obj, extra_flags=disp_flags)
++compile_obj(disp_out.parents[1] / "AcerDisplay.cpp", disp_obj, extra_flags=disp_flags)
+ disp_objs = [str(disp_obj)]
+ for c_name in ("QcomGlink.c", "QcomMdt.c", "QcomQmp.c", "QcomRpmh.c", "QcomSmem.c", "QcomSmp2p.c", "QcomQrtr.c", "X1EAdspFw.c", "X1EFastRpcCore.c"):
+     c_src = disp_src.parent / c_name
+@@ -583,7 +588,7 @@
+ usb_flags = ["-I", str(usb_out), "-Wno-deprecated-declarations"]
+ if os.environ.get("X1E_USB_TOUCH_TEST") == "1":
+     usb_flags.append("-DX1E_USB_TOUCH_TEST=1")
+-compile_obj(usb_src, usb_obj, extra_flags=usb_flags)
++compile_obj(usb_out.parents[1] / "AcerUsb.cpp", usb_obj, extra_flags=usb_flags + ["-I", str(usb_src.parent)])
+ # Remap synthetic opaque<slot>_* and inherited IOService override symbols in X1EUsbXhci.o directly to real AppleUSBXHCI/AppleUSBHostController symbols
+ abi_path = usb_src.parents[3] / "refs/lenzhang_UniXNU-xiaomipad8pro/data/usb-xhci/abi-26C5035r-mac17j.json"
+ abi_data = json.loads(abi_path.read_text())
+@@ -748,36 +753,6 @@
+     }
+ }, indent=2) + "\n")
+
+-# stage 5 W0: WCN7850 / PCIe4 read-only probe
+-wifi_src = Path(os.environ["WIFI_PROBE_SRC"]).resolve()
+-wifi_out = Path(os.environ["WIFI_PROBE_OUT"]).resolve()
+-wifi_obj = wifi_out / "X1EWifiProbe.o"
+-compile_obj(wifi_src, wifi_obj)
+-(wifi_out / "objects.json").write_text(json.dumps([str(wifi_obj)], indent=2) + "\n")
+-(wifi_out / "X1EWifiProbe.json").write_text(json.dumps({
+-    "name": "X1EWifiProbe",
+-    "bundle": "com.x1e.driver.WifiProbe",
+-    "version": "1.0.0",
+-    "objects": str(wifi_out / "objects.json"),
+-    "start": "_x1e_wifi_probe_start",
+-    "stop": "_x1e_wifi_probe_stop",
+-    "libraries": {
+-        "com.apple.kpi.iokit": "18.0.0",
+-        "com.apple.kpi.libkern": "18.0.0",
+-        "com.apple.kpi.mach": "18.0.0",
+-        "com.apple.kpi.unsupported": "18.0.0"
+-    },
+-    "personalities": {
+-        "X1EWifiProbe": {
+-            "CFBundleIdentifier": "com.x1e.driver.WifiProbe",
+-            "IOClass": "X1EWifiProbe",
+-            "IOProviderClass": "IOResources",
+-            "IOResourceMatch": "IOKit",
+-            "IOMatchCategory": "X1EWifiProbe"
+-        }
+-    }
+-}, indent=2) + "\n")
+-
+ # stage 5 W4: X1EWifi board kext + Ath12kWifi objects + firmware blobs
+ root = Path(os.environ["ROOT"])
+ wsrc = root / "tools/stage1-kc/native-wifi"
+@@ -818,46 +793,6 @@
+     }
+ }, indent=2) + "\n")
+ print(f"  X1EWifi: {len(ath)} Ath12kWifi objects + board (firmware comes from the DarwinBoot addon)")
+-
+-# stage 5 P2.1 (B0+B1+B2): X1EBluetooth (clean-room BSD GENI UART SE6 + WCN7850 QCA BT + /dev/cu.BLTH + H4)
+-bt_dir = Path(os.environ["BT_DIR"]).resolve()
+-bt_out = Path(os.environ["BT_OUT"]).resolve()
+-bt_uart_obj = bt_out / "X1EGeniUart.o"
+-bt_qca_obj = bt_out / "X1EQcaBt.o"
+-bt_h4_obj = bt_out / "X1EBtH4.o"
+-bt_tty_obj = bt_out / "X1EBtTty.o"
+-bt_cpp_obj = bt_out / "X1EBluetooth.o"
+-compile_obj(bt_dir / "X1EGeniUart.c", bt_uart_obj, extra_flags=[f"-I{bt_dir}"], is_c=True)
+-compile_obj(bt_dir / "X1EQcaBt.c", bt_qca_obj, extra_flags=[f"-I{bt_dir}"], is_c=True)
+-compile_obj(bt_dir / "X1EBtH4.c", bt_h4_obj, extra_flags=[f"-I{bt_dir}"], is_c=True)
+-compile_obj(bt_dir / "X1EBtTty.c", bt_tty_obj, extra_flags=[f"-I{bt_dir}"], is_c=True)
+-compile_obj(bt_dir / "X1EBluetooth.cpp", bt_cpp_obj, extra_flags=[f"-I{bt_dir}"])
+-(bt_out / "objects.json").write_text(json.dumps([str(bt_uart_obj), str(bt_qca_obj), str(bt_h4_obj), str(bt_tty_obj), str(bt_cpp_obj)], indent=2) + "\n")
+-(bt_out / "X1EBluetooth.json").write_text(json.dumps({
+-    "name": "X1EBluetooth",
+-    "bundle": "com.x1e.driver.Bluetooth",
+-    "version": "1.0.0",
+-    "objects": str(bt_out / "objects.json"),
+-    "start": "_x1e_bt_start",
+-    "stop": "_x1e_bt_stop",
+-    "libraries": {
+-        "com.apple.kpi.iokit": "18.0.0",
+-        "com.apple.kpi.libkern": "18.0.0",
+-        "com.apple.kpi.mach": "18.0.0",
+-        "com.apple.kpi.bsd": "18.0.0",
+-        "com.apple.kpi.private": "18.0.0",
+-        "com.apple.kpi.unsupported": "18.0.0"
+-    },
+-    "personalities": {
+-        "X1EBluetooth": {
+-            "CFBundleIdentifier": "com.x1e.driver.Bluetooth",
+-            "IOClass": "X1EBluetooth",
+-            "IOProviderClass": "IOResources",
+-            "IOResourceMatch": "IOKit",
+-            "IOMatchCategory": "X1EBluetooth"
+-        }
+-    }
+-}, indent=2) + "\n")
+
+ if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
+     # Stage 6 N1+: X1ECdspNpu (clean-room Hexagon CDSP 45 TOPS NPU PAS + GLINK FastRPC + APPS SMMU driver)
+@@ -968,7 +903,7 @@
+
+ echo "==> [5/5] Assembling MH_FILESET Kernel Collection in $OUT_EFI..."
+ # 保留核心 kext 闭包（corecrypto、pthread、AppleImage4、AMFI、sandbox、quarantine、apfs、hfs 等）
+-mapfile -t KEEP_KEXTS < <(grep -v '^#' "$ROOT/tools/stage1-kc/kc-keep-x1e.txt")
++KEEP_KEXTS=(); while IFS= read -r line; do KEEP_KEXTS+=("$line"); done < <(grep -v '^#' "$ROOT/tools/stage1-kc/kc-keep-x1e.txt")
+ EXTRA_DI=(
+   com.apple.driver.DiskImages
+   com.apple.driver.DiskImages.FileBackingStore
+@@ -990,10 +925,10 @@
+   python3 "$ROOT/tools/stage1-kc/kc_build_x1e.py" \
+   "$KC27_BIN" "$KC_KERNEL" "$KC_OUT" \
+   --keep "${KEEP_KEXTS[@]}" "${EXTRA_DI[@]}" \
+-  --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" "$BT_OUT/X1EBluetooth.json" "${EXTRA_NATIVE[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
+-
+-grep -E "Unresolv|Error|not defined|lack|wrote|Traceback|vtable slot|conflict" "$WORK/kc-build${KCONF_SUFFIX}.log" | cut -c1-240 || true
+-if [[ "$DARWIN_VERSION" == 27.3.0 ]] && grep -Eq ': [1-9][0-9]* problem slots' "$WORK/kc-build${KCONF_SUFFIX}.log"; then
++  --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" ${EXTRA_NATIVE[@]+"${EXTRA_NATIVE[@]}"} > "$OUT_EFI/kc-build${KCONF_SUFFIX}.log" 2>&1
++
++grep -E "Unresolv|Error|not defined|lack|wrote|Traceback|vtable slot|conflict" "$OUT_EFI/kc-build${KCONF_SUFFIX}.log" | cut -c1-240 || true
++if [[ "$DARWIN_VERSION" == 27.3.0 ]] && grep -Eq ': [1-9][0-9]* problem slots' "$OUT_EFI/kc-build${KCONF_SUFFIX}.log"; then
+   echo 'ERROR: incompatible kext vtable' >&2
+   exit 1
+ fi
+@@ -1011,8 +946,8 @@
+   python3 -I "$ROOT/tools/stage5-wifi/make-wifi-addon.py" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
+   ADT_ADDON=(--addon)
+ fi
+-python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
+-llvm-nm -n --defined-only "$KC_KERNEL" > "$WORK/kc-x1e${KCONF_SUFFIX}.nm"
++python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --addon --display-gamut sRGB --window-gib 8 --lp-sip0 0x802 --identity "${X1E_ADT_IDENTITY:-Mac17,11}" ${ADT_ADDON[@]+"${ADT_ADDON[@]}"} --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
++nm -n -U "$KC_KERNEL" > "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.nm"
+ if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
+   verify_args=(--apple-kc "$KC27_BIN")
+   if [[ "$X1E_KC_PROFILE" == 26C60-control ]]; then
+@@ -1020,6 +955,5 @@
+   fi
+   DVM_DIR="$DVM" python3 -B "$ROOT/tools/stage1-kc/verify_26c60.py" "${verify_args[@]}" "$KC_OUT"
+ else
+-  python3 -B "$ROOT/tools/stage1-kc/desktop_payload.py" "$KC_OUT" --source "$OUT_EFI/kc-x1e-26C60-menubar.trustcache"
+-fi
+-echo "==> KC and ADT build complete!"
++  cp "$ROOT/build/efi/kc-x1e.macho.trustcache" "$KC_OUT.trustcache"
++fi

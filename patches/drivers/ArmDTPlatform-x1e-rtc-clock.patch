@@ -5,10 +5,10 @@
  #include <IOKit/IODeviceTreeSupport.h>
  #include <IOKit/IOLib.h>
 +#include <kern/clock.h>
- #include <libkern/c++/OSData.h>
- #include <libkern/c++/OSIterator.h>
- #include <pexpert/pexpert.h>
-@@ -34,14 +35,15 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -43,12 +44,13 @@
    OSDeclareDefaultStructors (ArmDTPlatform)
  public:
    bool configure (IOService *provider) override;
@@ -19,26 +19,27 @@
 +  void setGMTTimeOfDay (long secs) override;
  private:
 -  IOMemoryMap *fRTC = nullptr;
-   bool hasNVRAMProxy (IOService *provider);
-   bool createDeviceNubs (IOService *provider);
-+  long fClockBaseSecs = 1796200000L; // 2026-12-02 UTC floor so codesign / System Information never see 1969
++  long fClockBaseSecs = 1796200000L;
 +  uint64_t fClockBaseAbs = 0;
- };
- 
- OSDefineMetaClassAndStructors (ArmDTPlatform, IODTPlatformExpert)
-@@ -59,16 +61,23 @@
+   IOMemoryMap *fBatteryMap = nullptr;
+   DroidVMGoldfishBattery *fBattery = nullptr;
+   bool hasNVRAMProxy (IOService *provider);
+@@ -308,16 +310,23 @@
    return "()";
  }
  
 -void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)
-+long ArmDTPlatform::getGMTTimeOfDay (void)
- {
+-{
 -  // Preserve the bus power hierarchy so a USB port keeps its controller powered.
 -  for (IOService *parent = nub; parent != nullptr; parent = parent->getProvider ()) {
 -    if (parent != device && parent->inPlane (gIOPowerPlane)) {
 -      parent->addPowerChild (device);
 -      return;
 -    }
+-  }
+-  IODTPlatformExpert::PMRegisterDevice (nub, device);
++long ArmDTPlatform::getGMTTimeOfDay (void)
++{
 +  uint64_t now = mach_absolute_time ();
 +  if (fClockBaseAbs == 0) {
 +    fClockBaseAbs = now;
@@ -53,29 +54,31 @@
 +  if (secs > 1577836800L) { // ignore bogus pre-2020 resets
 +    fClockBaseSecs = secs;
 +    fClockBaseAbs = mach_absolute_time ();
-   }
--  IODTPlatformExpert::PMRegisterDevice (nub, device);
++  }
  }
  
  bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
-@@ -115,13 +124,6 @@
+@@ -364,13 +373,8 @@
        nub->release ();
        continue;
      }
 -    // The platform clock must be ready before clock_initialize_calendar, not after userspace time sync.
--    OSData *compatible = OSDynamicCast (OSData, nub->getProperty ("compatible"));
+     OSData *compatible = OSDynamicCast (OSData, nub->getProperty ("compatible"));
 -    if (compatible != nullptr && compatible->getLength () == sizeof ("arm,pl030") &&
 -        memcmp (compatible->getBytesNoCopy (), "arm,pl030", sizeof ("arm,pl030")) == 0) {
 -      nub->getResources ();
 -      fRTC = nub->mapDeviceMemoryWithIndex (0, kIOMapAnywhere | kIOMapInhibitCache);
--    }
-     nub->registerService ();
-     nub->release ();
-     count++;
-@@ -131,15 +133,6 @@
+-    } else if (compatible != nullptr && compatible->getLength () == sizeof ("google,goldfish-battery") &&
++    if (compatible != nullptr && compatible->getLength () == sizeof ("google,goldfish-battery") &&
+                memcmp (compatible->getBytesNoCopy (), "google,goldfish-battery", sizeof ("google,goldfish-battery")) == 0) {
+       nub->getResources ();
+       if (fBatteryMap == nullptr) {
+@@ -384,15 +388,6 @@
+   iterator->release ();
+   armdt_platform_device_count = count;
    return true;
- }
- 
+-}
+-
 -long ArmDTPlatform::getGMTTimeOfDay (void)
 -{
 -  if (fRTC == nullptr) { return IODTPlatformExpert::getGMTTimeOfDay (); }
@@ -83,8 +86,6 @@
 -  const uintptr_t address = fRTC->getVirtualAddress ();
 -  __asm__ volatile ("ldr %w0, [%1]" : "=r" (seconds) : "r" (address) : "memory");
 -  return seconds;
--}
--
- static void platformStageReset (void)
- {
-   // PSCI SYSTEM_RESET via the same SMC conduit as the entry reset probe.
+ }
+
+ static bool dtCompatibleMatches (IOService *provider, const char *needle)

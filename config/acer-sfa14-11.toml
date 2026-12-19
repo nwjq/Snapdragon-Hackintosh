@@ -1,0 +1,63 @@
+version = 1
+
+[boot]
+timeout = 5
+fallback_timeout = 3
+connect_all = true
+default = "acer-wifi"
+
+[ui]
+title = "Snapdragon Hackintosh - Acer SFA14-11"
+theme = "oc-like"
+console = "auto"
+
+[[driver]]
+path = "Drivers/DarwinBoot.efi"
+connect = false
+enabled = true
+
+[[entry]]
+id = "macos"
+title = "Acer macOS 27.3 - Adreno"
+type = "xnu"
+path = "Payloads/kc-x1e.macho"
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=2 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-gpu-anim-opp=10"
+enabled = true
+
+[[entry]]
+id = "macos-safe"
+title = "Acer macOS 27.3 - Adreno GOP diagnostic"
+type = "xnu"
+path = "Payloads/kc-x1e.macho"
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
+enabled = true
+
+[[entry]]
+id = "test-uau"
+title = "Acer macOS 27.3 - Adreno desktop (no UAU)"
+type = "xnu"
+path = "Payloads/kc-x1e.macho"
+args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/System/Library/CoreServices/UserAccountUpdater x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
+enabled = true
+
+[[entry]]
+id = "acer-wifi"
+title = "Acer macOS 27.3 - Adreno + Wi-Fi (no UAU)"
+type = "xnu"
+path = "Payloads/acer.macho"
+args = "x1e-wifi=1 x1e-wifi-aj=0 x1e-wifi-irq=1 -v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=60 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond,/usr/libexec/dasd,/System/Library/CoreServices/UserAccountUpdater x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=0 x1e-dpu-flip=0 x1e-scale=1 x1e-gpu-va-gib=7 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-ssbs=1 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=2 x1e-vbl-log=1 x1e-gpu-anim-opp=10"
+enabled = true
+
+[[entry]]
+id = "exit"
+title = "Exit to firmware boot manager"
+type = "action"
+action = "exit"
+enabled = true
+
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+enabled = true

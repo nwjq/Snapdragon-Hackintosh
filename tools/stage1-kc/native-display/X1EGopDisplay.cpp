@@ -4795,7 +4795,8 @@ bool XnuDisplay::start(IOService *provider)
     if (fRefreshHz < 30 || fRefreshHz > 240)
         fRefreshHz = 90;
     fHostMaxHz = fRefreshHz;
-    PE_parse_boot_argn("x1e-dpu-90hz", &fDpu90HzMode, sizeof(fDpu90HzMode));
+    // Acer SFA14-11 uses BOE0AF2. Retain GOP timing until BOE transitions have been measured.
+    fDpu90HzMode = 0;
     PE_parse_boot_argn("x1e-dpu-90hz-min-mhz", &fDpu90HzMinMilliHz, sizeof(fDpu90HzMinMilliHz));
     PE_parse_boot_argn("x1e-dpu-90hz-max-mhz", &fDpu90HzMaxMilliHz, sizeof(fDpu90HzMaxMilliHz));
     if (fDpu90HzMinMilliHz > fDpu90HzMaxMilliHz) {
@@ -7712,7 +7713,7 @@ void XnuDisplay::dumpDpuEdpTimingReadOnly()
 
 bool XnuDisplay::triggerDpu90HzSwitch(bool to90)
 {
-    if (!fDpuVsyncActive || !fDpuMdp || !fDpu90HzCall)
+    if (!fDpu90HzMode || !fDpuVsyncActive || !fDpuMdp || !fDpu90HzCall)
         return false;
     int expected = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
     if (expected == 1)
@@ -7770,7 +7771,7 @@ IOReturn XnuDisplay::applyActiveRefreshGated(OSObject *owner, void *arg0, void *
 
 void XnuDisplay::runDpu90HzSwitchAsync(bool to90)
 {
-    if (!fDpuMdp || !fDpuVsyncActive) {
+    if (!fDpu90HzMode || !fDpuMdp || !fDpuVsyncActive) {
         __atomic_store_n(&fDpu90HzState, 0, __ATOMIC_RELEASE);
         return;
     }

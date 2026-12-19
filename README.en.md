@@ -26,6 +26,8 @@
 > [!WARNING]
 > This is experimental software, provided as is. Installing it can leave your device unbootable or lose data, so back up first and only try it on a spare machine. This is an independent, open-source, non-profit community project with no affiliation to Apple, Qualcomm or Lenovo. It does **not** distribute any Apple system files or Qualcomm/Lenovo firmware.
 
+[Acer SFA14-11 branch results, rebuild and recovery](docs/en/acer-sfa14-11.md)
+
 ## What is it
 
 Snapdragon Hackintosh runs macOS 27 **directly on a Snapdragon X Elite laptop**, with no virtual machine and no Linux host. The boot chain is:

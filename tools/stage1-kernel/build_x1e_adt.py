@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate a minimal Apple Device Tree (ADT) for Lenovo Yoga Slim 7x (X1E80100).
+"""Generate a minimal Apple Device Tree (ADT) for Acer SFA14-11 (X1E80100).
 
 ADT binary encoding and CHRP NVRAM proxy structure follow UniXNU
 (`refs/UniXNU_UniXNU/scripts/unixnu/devicetree.py`, BSD-2-Clause-Patent).
-Hardware values come from on-device Stage 0 measurements on Yoga Slim 7x:
+Adapted from the Yoga port. Topology checked on SFA14-11; full EFI memory map pending.
   - 12x Oryon CPUs across 3 clusters (MPIDR Aff2 = 0..2), 19.2 MHz CNTVCT
   - GICv3: GICD 0x17000000 (64 KiB), GICR 0x17080000 (3 MiB), stride 0x40000
   - PSCI method: smc
@@ -158,7 +158,6 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         ("dram-base", u64(0x880000000)),
         ("dram-size", u64(0x780000000)),
         ("dram-type", cstr("LPDDR5X")),
-        ("dram-vendor", cstr("Samsung")),
         ("darwinboot-memory-size", u64(window_bytes)),
         ("darwinboot-memory-outside", bytes(16 * 16)),
         *empty_nvram_proxy(),
@@ -285,10 +284,10 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("compatible", cstr("paravirtualizedgraphics,gpu")),
         ],
     )
-    # Yoga Slim 7x I2C1 @ 0x00B80000 (shared by ITE keyboard 0x3A and Synaptics touchpad 0x2C)
+    # Acer SFA14-11 I2C1 @ 0x00B80000 (shared by ITE keyboard 0x3A and touchpad 0x2C)
     # TLMM @ 0x0F100000 (stride 0x1000 per GPIO, GPIO_IN_OUT at +0x4, active-low):
     #   Keyboard ECKB:  addr 0x3A, desc reg 0x01, VID:PID 048D:8987, TLMM GPIO 67 -> 0x0F143000
-    #   Touchpad TCPD:  addr 0x2C, desc reg 0x20, VID:PID 06CB:CF00, TLMM GPIO  3 -> 0x0F103000
+    #   Touchpad TCPD:  addr 0x2C, desc reg 0x20, VID:PID 36B6:C001, TLMM GPIO  3 -> 0x0F103000
     # NOTE: Keep /arm-io ranges as a single 24-byte entry (ArmCpu requires ranges->getLength() == 24),
     # and pass physical MMIO addresses via snapintosh,geni-phys / snapintosh,gpio-phys.
     kbd_node = adt_node(
@@ -304,7 +303,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("snapintosh,poll-us", u32(8000)),
             ("snapintosh,irq-policy", u32(1)),
             ("snapintosh,attention", struct.pack("<II", 0x4, 1)),
-            ("snapintosh,hid-product", cstr("Yoga Slim 7x Keyboard")),
+            ("snapintosh,hid-product", cstr("Acer SFA14-11 Keyboard")),
         ],
     )
     tpd_node = adt_node(
@@ -315,27 +314,12 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("snapintosh,gpio-phys", u64(0x0F103000)),
             ("snapintosh,hid-address", u32(0x2C)),
             ("snapintosh,hid-descriptor-reg", u32(0x20)),
+            ("snapintosh,hid-vendor-product", struct.pack("<II", 0x36B6, 0xC001)),
             ("snapintosh,bus-hz", u32(400000)),
             ("snapintosh,poll-us", u32(8000)),
             ("snapintosh,irq-policy", u32(1)),
             ("snapintosh,attention", struct.pack("<II", 0x4, 1)),
-            ("snapintosh,hid-product", cstr("Yoga Slim 7x Touchpad")),
-        ],
-    )
-    # Yoga Slim 7x Goodix 27C6:0123 Touchscreen on I2C9 @ 0x00A80000, addr 0x14, desc reg 0x01, TLMM GPIO 51 -> 0x0F133000
-    ts_node = adt_node(
-        "i2c-hid-ts",
-        properties=[
-            ("compatible", cstr("snapintosh,geni-i2c-hid")),
-            ("snapintosh,geni-phys", u64(0x00A80000)),
-            ("snapintosh,gpio-phys", u64(0x0F133000)),
-            ("snapintosh,hid-address", u32(0x14)),
-            ("snapintosh,hid-descriptor-reg", u32(0x01)),
-            ("snapintosh,bus-hz", u32(400000)),
-            ("snapintosh,poll-us", u32(8000)),
-            ("snapintosh,irq-policy", u32(1)),
-            ("snapintosh,attention", struct.pack("<II", 0x4, 1)),
-            ("snapintosh,hid-product", cstr("Yoga Slim 7x Touchscreen")),
+            ("snapintosh,hid-product", cstr("Acer SFA14-11 Touchpad")),
         ],
     )
     bt_node = adt_node(
@@ -348,7 +332,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("local-mac-address", bt_mac),
         ],
     )
-    devices = [intc_node, gpu_node, kbd_node, tpd_node, ts_node, bt_node]
+    devices = [intc_node, gpu_node, kbd_node, tpd_node, bt_node]
     if os.environ.get("X1E_KC_PROFILE") in ("26C60", "26C60-control"):
         devices.append(adt_node(
             "ane",
@@ -422,13 +406,13 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
     product_node = adt_node("product", properties=product_props)
 
     effective_root_model = root_model if root_model else ident.get("root_model", identity)
-    root_compat = b"lenovo,yoga-slim7x\0" + identity.encode() + b"\0qcom,x1e80100\0"
+    root_compat = b"acer,sfa14-11\0" + identity.encode() + b"\0qcom,x1e80100\0"
     if "target_sub_type" in ident:
         # 将 target_sub_type (如 K114cAP) 放到 compatible[0] 使 hw.target 与 HWModelStr 匹配真机分支；切勿放入 AppleARM。
         root_compat = ident["target_sub_type"].encode() + b"\0" + identity.encode() + b"\0"
         if effective_root_model != identity:
             root_compat += effective_root_model.encode() + b"\0"
-        root_compat += b"lenovo,yoga-slim7x\0qcom,x1e80100\0"
+        root_compat += b"acer,sfa14-11\0qcom,x1e80100\0"
     target_props = ([("target-type", cstr(ident["target_type"])), ("target-sub-type", cstr(ident["target_sub_type"]))]
                     if "target_type" in ident else [])
     return adt_node(

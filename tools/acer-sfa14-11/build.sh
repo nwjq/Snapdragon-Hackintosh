@@ -1,0 +1,57 @@
+#!/bin/bash
+# Rebuild the SFA14-11 payload from a prepared DEVELOPMENT kernel on macOS.
+set -euo pipefail
+umask 077
+ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+export ROOT
+cd "$ROOT"
+: "${DVM_DIR:?Set DVM_DIR to the prepared DroidVM tree}"
+: "${X1E_QCOM_FW_DIR:?Set X1E_QCOM_FW_DIR to the Qualcomm firmware directory}"
+: "${X1E_WIFI_FW_DIR:?Set X1E_WIFI_FW_DIR to the Wi-Fi firmware directory}"
+export X1E_KC_PROFILE=legacy X1E_MACOS_BUILD=custom KERNEL_CONFIG=DEVELOPMENT
+export IOSSDK="${IOSSDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
+export MACOS_SDK="${MACOS_SDK:-$(xcrun --sdk macosx --show-sdk-path)}"
+export KERNEL_SDKROOT="${KERNEL_SDKROOT:-$DVM_DIR/out/x12377/fakeroot}"
+
+for path in build/xnu-x1e/{kernel-x1e-kc.macho,segaddrs.json} build/efi/kc-x1e.macho.trustcache; do
+  [[ -s "$path" ]] || { echo "Missing prerequisite $path" >&2; exit 1; }
+done
+out=build/acer-sfa14-11
+mkdir -p "$out"
+cp tools/stage1-kc/native-display/X1EGopDisplay.cpp "$out/AcerDisplay.cpp"
+cp tools/stage1-kc/native-usb/X1EUsbXhci.cpp "$out/AcerUsb.cpp"
+cp tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp "$out/NVMeAcer.cpp"
+cp tools/stage1-kc/build-kc-x1e.sh "$out/build.sh"
+git apply --directory="$out" tools/acer-sfa14-11/board.patch
+python3 tools/acer-sfa14-11/test-display.py
+
+if [[ ! -s build/ath12k/obj/objects.json ]]; then
+  (cd build/ath12k/src && python3 tools/fetch-sources.py --check && bash tools/prepare.sh)
+  CLANG=clang python3 -I tools/stage5-wifi/build-ath12k-objs.py
+fi
+bash "$out/build.sh"
+bash tools/stage5-wifi/build-supplicant-macos.sh
+bundle="$ROOT/build/stage5-wifi/bundle"
+codesign --verify --strict "$bundle/x1e-wpa_supplicant"
+python3 -I tools/stage5-wifi/make-wifi-addon.py --fw-dir "$X1E_WIFI_FW_DIR" \
+  --bt-fw-dir /nonexistent --join /nonexistent --bundle "$bundle" "$out/kc-x1e.macho.gpuaddon"
+python3 - "$out/kc-x1e.macho" <<'PY'
+import runpy
+import sys
+from pathlib import Path
+
+v = runpy.run_path('tools/stage1-kc/verify_stage1_kc.py')
+kc = sys.argv[1]
+raw = Path(kc).read_bytes()
+v['verify_kc'](raw)
+v['verify_trustcache'](Path(kc + '.trustcache').read_bytes())
+assert b'com.x1e.driver.Wifi' in raw and b'[acer-session]' in raw
+nodes = v['parse_adt_node'](Path(kc + '.adt').read_bytes())[0]['children']
+assert nodes['chosen']['children']['memory-map']['props']['GpuAddon'] == bytes(16)
+assert nodes['product']['props']['artwork-display-gamut'].rstrip(b'\0') == b'sRGB'
+PY
+mkdir -p "$out/Payloads"
+for ext in '' .adt .trustcache .gpuaddon; do
+  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer.macho$ext"
+done
+echo "Verified $out/Payloads/acer.macho and sidecars"
