@@ -150,6 +150,7 @@ bool gDriverAvailablePosted;
 unsigned gScanCursor, gScanning, gResultsShown;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
+uint64_t gLinkSleepMs;
 thread_call_t gCachedScan;
 uint32_t gLogged[256 / 32];
 unsigned gRequests;
@@ -241,8 +242,20 @@ int post_event(uint32_t code, const void *payload, size_t length)
         log("a80211: event %u (%u bytes) -> %d\n", code, static_cast<unsigned>(length), error);
     return error;
 }
+// Only the continuous clock advances in system sleep. Compare its lead
+// with the last association or wake so idle time on the desktop does not
+// expire a live link.
+uint64_t system_sleep_ms()
+{
+    const uint64_t active = mach_absolute_time();
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_continuous_time() - active, &ns);
+    return ns / 1000000;
+}
+
 void post_link(bool up)
 {
+    if (up) __atomic_store_n(&gLinkSleepMs, system_sleep_ms(), __ATOMIC_RELEASE);
     gLinkUpMs = up ? continuous_ms() : 0;
     x1e_wifi_en0_link(up);   // X1EEthernet: the family posts the BSD link events and sets the interface flags
 }
@@ -913,6 +926,19 @@ int apple80211(bool set, apple80211req &rq)
             if (copy_in(rq, in, sizeof in))
                 return EFAULT;
             const bool on = in[2] != 0;
+            // airportd repeats the on request at wake. Reapplying power
+            // clears the current association and any pending scan in nw_wifi_power.
+            if (on && gPower && st.state == NW_STA_UP && !nw_wifi_teardown_pending()) {
+                // After a long sleep the firmware can be restarting while
+                // the station still says UP. Only retain short sleeps.
+                constexpr uint64_t maxRetainedSleepMs = 30000;
+                const uint64_t now = system_sleep_ms();
+                const uint64_t previous = __atomic_load_n(&gLinkSleepMs, __ATOMIC_ACQUIRE);
+                if (now >= previous && now - previous < maxRetainedSleepMs) {
+                    __atomic_store_n(&gLinkSleepMs, now, __ATOMIC_RELEASE);
+                    return 0;
+                }
+            }
             log("a80211: power set %u\n", on);
             if (!on) {
                 // 4.33 log: airportd itself switches the radio off and on 2 ms after its ignored leave (128.310 s); that
