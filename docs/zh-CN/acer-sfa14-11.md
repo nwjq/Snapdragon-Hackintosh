@@ -6,7 +6,7 @@
 
 ## 启动与回退
 
-[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第六项 `acer-time` 使用 `Payloads/acer-time.macho` 和 `Drivers/DarwinBoot-rtc.efi`。第七项使用相同内核并关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。三项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
+[UniXNU 菜单](../../config/acer-sfa14-11.toml)默认第八项 `acer-pwm` 使用 `Payloads/acer-pwm.macho` 和 `Drivers/DarwinBoot-rtc.efi`，支持内屏 PWM 调光。需要回退时选第六项 `acer-time`。第六、七项共用原版 `Payloads/acer-time.macho`，第七项关闭 Wi-Fi，供断网检查。第五项 `acer-daily` 使用上一版 `Payloads/acer-hid.macho`。第五至第八项均保留 Adreno，开启电池上报，允许后台任务调度服务 dasd 和偏好迁移程序 UserAccountUpdater 启动。
 
 保留第四项原有的联网桌面 `Payloads/acer.macho` 和第三项无 Wi-Fi 的 `Payloads/kc-x1e.macho`。这两个回退入口都跳过偏好迁移，仅用于救援。菜单包含放宽系统保护的实验性启动参数，仅供测试机使用。
 
@@ -18,7 +18,7 @@
 
 时间修复要求重新编译应用了仓库补丁的 DarwinBoot 和 ArmDTPlatform，并重新链接分段内核。只换启动菜单不会生效。构建引导程序见 [build-unixnu-efi.sh](../../tools/build-unixnu-efi.sh)。默认从 `build/efi/DarwinBoot.efi` 读取，也可用 `ACER_DARWINBOOT` 指定编译产物。
 
-运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-time.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第五项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
+运行 `bash tools/acer-sfa14-11/build.sh`。脚本验证显示驱动和启动文件，在 `build/acer-sfa14-11` 下生成 `Drivers/DarwinBoot-rtc.efi`、`Payloads/acer-pwm.macho` 及 .adt、.trustcache、.gpuaddon。它不会部署文件或生成第三至第七项的回退包。首次联网依赖系统内已安装的 supplicant 服务。机器标识、固件、系统文件和连接凭据均保留在 Git 之外。
 
 ## 2026-12-19 第一轮实测
 
@@ -102,3 +102,20 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
 **部分通过。** 宏碁 26C62 原先打开照片就因 `CAMetalLayerInvalid` 退出。合入上游 [#10](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/10) 后仍复现，原策略只匹配 26C60。增加 26C62 的显式匹配，保留应用范围限制。构建插件时需启用 `X1E_PHOTOS_XR=1`，安装后重启使 WindowServer 和照片共同加载。控制端策略测试 8 组通过，宏碁复跑上表三组程序各三次，错误、提前回调与超时仍为零。
 
 在照片中导入两张本机 HEIC 样图，可查看原图，将 6016 × 6016 的样图裁为 16∶9，导出 JPEG 后用 sips 读得 6016 × 3384。返回图库显示有两张照片，但缩略图区仍然空白。保留 E04 和 F06 待复验。
+
+### B10 内屏背光
+
+这台 BOE0AF2 的 eDP 亮度寄存器能回读写入值，65% 调至 1% 时屏幕却未明显变暗。依照[宏碁板级设备树](https://github.com/Ratizux/linux-device-acer-sfa14-11/blob/1496aea353957662ba1ec265beec1c2097056e9f/x1e78100-acer-sfa14-11.dts)，实机从 Ubuntu 依次调到 85%、20%、50%。在同一白色画面上观察到亮、暗、中三档，PM8550 的 PWM3 分别读出 156、489、399，实测周期 851667 纳秒。GPIO8 反相输出，数值越高，背光越暗。
+
+第八项用 `acer-pwm=1 x1e-backlight=1`。启动时查找 PM8550 的 PWM3 和 GPIO8，确认归属、类型和输出模式后接管背光。保留系统亮度服务的 0–2047 量程，映射到 9 位 PWM。手动调到最低保留微光，显示器关闭时单独处理。只在本机验证过这条线路，其他屏幕须先核对通道和极性。
+
+复测时用同一静止画面，读 `ioreg -r -c X1EBacklight -lw0` 的 `Level` 和 `MaxRaw`，再用 `ioreg -lw0 | grep '"AcerBacklight" ='` 查 PWM 回读。相机自动曝光，用同框固定台面对照屏幕变化。图像读数仅表示变化方向。
+
+| 控制入口 | 驱动亮度（占最大值） | PWM 回读（0–511） | 屏幕和参照物的灰度比 |
+|---|---|---|---|
+| ESP32 亮度键，Safari 起始页 | 13% → 43% → 63% → 21% | 434 → 286 → 184 → 395 | 2.22 → 3.12 → 3.68 → 2.56 |
+| 控制中心点击、拖动、再点击，图库窗口 | 77% → 42% → 7% | 114 → 288 → 463 | 3.69 → 2.73 → 1.68 |
+
+系统设置识别为内建显示器，亮度滑块可用。亮度键有屏幕提示。表中百分比取驱动值，系统滑块自身是非线性的。环境光传感器报告数为零，因此在测试账户关闭了自动调节亮度。B15 的实体键、D07 的音量和自动亮度均未由此确认。
+
+**B10 手动调节与重启记忆通过。** 在系统设置调至驱动读数 24%，再按一次亮度减，稳定在 13%。正常重启并以同一用户登录，重启前后均为 `raw=265/2047 duty=434/511 verified=1`，重启后 41 次应用请求、零错误。内核初始化时先设约 25%，进入系统后恢复用户值。固件和引导菜单未接管。

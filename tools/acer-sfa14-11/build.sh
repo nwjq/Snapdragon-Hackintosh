@@ -22,12 +22,15 @@ for binary in "$efi" build/xnu-x1e/kernel-x1e-kc.macho; do
 done
 out=build/acer-sfa14-11
 mkdir -p "$out"
+cp tools/acer-sfa14-11/AcerPwm.h "$out/"
 cp tools/stage1-kc/native-display/X1EGopDisplay.cpp "$out/AcerDisplay.cpp"
 cp tools/stage1-kc/native-usb/X1EUsbXhci.cpp "$out/AcerUsb.cpp"
 cp tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp "$out/NVMeAcer.cpp"
 cp tools/stage1-kc/build-kc-x1e.sh "$out/build.sh"
 git apply --directory="$out" tools/acer-sfa14-11/board.patch
 python3 tools/acer-sfa14-11/test-display.py
+clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"
+"$out/test-pwm"
 
 if [[ ! -s build/ath12k/obj/objects.json ]]; then
   (cd build/ath12k/src && python3 tools/fetch-sources.py --check && bash tools/prepare.sh)
@@ -57,6 +60,6 @@ PY
 mkdir -p "$out/Payloads" "$out/Drivers"
 cp "$efi" "$out/Drivers/DarwinBoot-rtc.efi"
 for ext in '' .adt .trustcache .gpuaddon; do
-  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-time.macho$ext"
+  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-pwm.macho$ext"
 done
-echo "Verified $out/Payloads/acer-time.macho and sidecars"
+echo "Verified $out/Payloads/acer-pwm.macho and sidecars"

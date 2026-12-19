@@ -1,5 +1,27 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
+@@ -1301,4 +1301,6 @@
+ static int gX1EBrightnessPct = 50;
+ static bool gX1EBrightnessInited = false;
++
++#include "AcerPwm.h"
+
+ static constexpr uint16_t kX1EOledStepTable[16] = {
+@@ -1366,4 +1368,6 @@
+     if (!display)
+         return ENODEV;
++    if (acer_pwm::requested)
++        return acer_pwm::apply(display, raw, saveForWake);
+     if (!gX1EEdpAuxLock)
+         gX1EEdpAuxLock = IOLockAlloc();
+@@ -4976,4 +4980,7 @@
+     if (useGpu)
+         setProperty("CursorPlane", 1ULL, 32);
++    // Superclass startup can create X1EBacklight synchronously. It must
++    // see the PWM range before it publishes display parameters.
++    acer_pwm::start(this);
+     if (!IOMobileFramebufferLegacy::start(provider)) {
+         IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
 @@ -6508,6 +6508,47 @@
      fDrawnCursorValid = true;
  }
