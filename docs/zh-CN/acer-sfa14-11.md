@@ -31,3 +31,9 @@ xcrun clang -fobjc-arc -arch arm64 -mmacosx-version-min=14 -framework Foundation
 ```
 
 将可执行文件传到宏碁。在宏碁运行 `./grow-apfs` 查看容量。仅原镜像未扩容时执行 `sudo ./grow-apfs --grow`。已扩满时直接返回。首次扩容使用同一请求的诊断版，整理后的工具已在扩满的实机上复验查询和重复执行。
+
+### E01 Safari 浏览
+
+**通过。** 初始镜像中的 Preboot/Cryptexes/App 和 OS 两个根目录权限为 0700，普通用户无法访问 Safari。仅将这两个目录改成 0755 后，普通账户成功打开 Safari。实测同时打开苹果网站和本地测试页，提交表单值 `SFA14-E01`，前进、后退均能切换查询状态，滚动到第二屏时页面记录纵向偏移 559。
+
+在宏碁上以普通账户运行 [check-cryptexes.sh](../../tools/acer-sfa14-11/check-cryptexes.sh) 检查访问。遇到相同问题时用 `sudo bash check-cryptexes.sh --repair` 修复，再切回普通用户复查。脚本仅修复此构建中这两处目录权限，不递归修改内容。
