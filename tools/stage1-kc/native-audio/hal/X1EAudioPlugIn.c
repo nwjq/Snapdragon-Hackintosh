@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * X1EAudioPlugIn.c — macOS CoreAudio AudioServerPlugIn for Lenovo Yoga Slim 7x
+ * X1EAudioPlugIn.c — macOS CoreAudio AudioServerPlugIn for X1E laptops
  * (Snapdragon X Elite X1E80100 AudioReach: 4x WSA884x speakers + VA DMIC0/1).
  *
  * Adapted from UniXNU-sheng (hal/ShengAudioPlugIn.c, BSD-2-Clause-Patent).
@@ -31,7 +31,13 @@ enum {
 };
 
 #define kPlugInBundleID "com.x1e.audio.hal"
+#ifdef X1E_ACER_SFA14_11
+#define kDeviceUID      "X1EAudioDevice-AcerSFA14-11"
+#define kDeviceLabel    "Acer SFA14-11"
+#else
 #define kDeviceUID      "X1EAudioDevice-YogaSlim7x"
+#define kDeviceLabel    "Yoga Slim 7x"
+#endif
 #define kModelUID       "X1EAudioModel-X1E80100"
 
 static const Float64 kRate       = X1E_AUDIO_RATE;
@@ -374,11 +380,11 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         case kAudioObjectPropertyBaseClass:                  REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass:                      REPLY(AudioClassID, kAudioDeviceClassID);
         case kAudioObjectPropertyOwner:                      REPLY(AudioObjectID, kPlugIn);
-        case kAudioObjectPropertyName:                       REPLY_STR("Yoga Slim 7x Audio");
+        case kAudioObjectPropertyName:                       REPLY_STR(kDeviceLabel " Audio");
         case kAudioObjectPropertyManufacturer:               REPLY_STR("Qualcomm AudioReach");
         case kAudioDevicePropertyDeviceUID:                  REPLY_STR(kDeviceUID);
         case kAudioDevicePropertyModelUID:                   REPLY_STR(kModelUID);
-        case kAudioObjectPropertyModelName:                  REPLY_STR("Yoga Slim 7x Built-in Audio");
+        case kAudioObjectPropertyModelName:                  REPLY_STR(kDeviceLabel " Built-in Audio");
         case kAudioObjectPropertySerialNumber:               REPLY_STR("X1E80100-01");
         case kAudioObjectPropertyFirmwareVersion:            REPLY_STR("1.0");
         case kAudioObjectPropertyIdentify:                   REPLY(UInt32, 0);
@@ -449,8 +455,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         case kAudioObjectPropertyClass:            REPLY(AudioClassID, kAudioStreamClassID);
         case kAudioObjectPropertyOwner:            REPLY(AudioObjectID, kDevice);
         case kAudioObjectPropertyName:
-            if (o == kOutStream) REPLY_STR("Yoga Slim 7x Speakers");
-            REPLY_STR("Yoga Slim 7x Microphones");
+            if (o == kOutStream) REPLY_STR(kDeviceLabel " Speakers");
+            REPLY_STR(kDeviceLabel " Microphones");
         case kAudioObjectPropertyOwnedObjects:     *outDataSize = 0; return 0;
         case kAudioStreamPropertyIsActive:         REPLY(UInt32, 1);
         case kAudioStreamPropertyDirection:        REPLY(UInt32, o == kInStream ? 1u : 0u);
