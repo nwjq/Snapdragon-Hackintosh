@@ -639,6 +639,11 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     x1e_metal_npu::x1e_npu_offload_install_once(nm_v2_x1e_cmdbuf_clean);""")
+    # SimMetalHost validates the index before calling setThreadgroupMemoryLength.
+    # Match the actual encoder slot array, independent of the 32 KiB byte limit.
+    marker = "- (NSUInteger)maxComputeBuffers { return kNMV2MaxComputeBufferSlots; }"
+    text = replace_once(text, marker, marker + """
+- (NSUInteger)maxComputeLocalMemorySizes { return kNMV2MaxComputeBufferSlots; }""")
     output.write_text(text)
 
 

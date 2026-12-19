@@ -297,3 +297,9 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 ### F12 Xcode
 
 **通过。** 将控制端已有的 Xcode 27.0（27A266a）传入宏碁，校验压缩包、验证应用签名并完成首次安装。在宏碁普通账户中用 xcodebuild 编译本地 SwiftUI 示例，构建成功。随后在 Xcode 打开同一工程和源文件，选择 My Mac，按 Command + R 重新编译并运行。窗口中显示机型和中文计数，单击按钮再按回车，计数从 0 到 2，蓝色电脑图标变为绿色对勾。未使用商店或开发者账户。
+
+### F13 iOS 模拟器
+
+**已启动，交互未通过。** 控制端导出 iOS 27.0（24A434）arm64 运行环境，分段传输后按 SHA-256 逐文件比对。宏碁用 xcodebuild 导入，普通账户的 Device Hub 显示 iPhone 17 主屏。首次启动耗时 63 秒。在模拟器安装并启动与 F12 同一套 SwiftUI 示例。
+
+首次启动示例时 SimMetalHost 报 Invalid threadgroup memory size index，模拟器停在主屏。驱动有 31 个可设局部内存长度的槽位，原先向系统报告 0。补齐 maxComputeLocalMemorySizes 后新进程读回 31，首次显示示例界面、图标、中文和计数 0。之后遇到 GPU 等待超时，模拟器截图偏暗，点击后仍没有取得计数变化，不能判定可用。
