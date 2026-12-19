@@ -143,6 +143,24 @@ def prepare(source, output):
     text = source.read_text()
     if "IOSurfaceIncrementUseCount(" in text:
         raise ValueError("前端已管理 IOSurface 使用计数，请先核对生命周期")
+    # The single-plane FP16 drawable uses the same 16-line tile accounting
+    # as &BGA. Normalize before the common row checks and shadow decision.
+    marker = "    if (surfFourCC == 0x26424741u /* '&BGA' */"
+    text = replace_once(text, marker, """    if (surfFourCC == 0x26526841u /* '&RhA' */ &&
+        rawMtlFmt == (uint64_t)MTLPixelFormatRGBA16Float &&
+        planeCount == 1 && plane == 0 && planeBase == surfBase &&
+        IOSurfaceGetElementWidthOfPlane(iosurface, 0) == 16 &&
+        IOSurfaceGetElementHeightOfPlane(iosurface, 0) == 16 &&
+        IOSurfaceGetBytesPerElementOfPlane(iosurface, 0) == 2048) {
+        const size_t width = IOSurfaceGetWidthOfPlane(iosurface, 0);
+        if (width && width <= 16384u && width == desc.width &&
+            planeHeight && planeHeight == desc.height &&
+            bpr == ((width + 15u) / 16u) * 2048u &&
+            planeHeight <= allocSize / (bpr / 16u)) {
+            bpr /= 16u;
+        }
+    }
+""" + marker)
     text = order_surface_callbacks(text)
     text = streamline_submissions(text)
     marker = "    uintptr_t _retainedRecent[64];"
