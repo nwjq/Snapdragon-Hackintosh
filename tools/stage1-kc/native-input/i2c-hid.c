@@ -263,11 +263,11 @@ static int set_power(struct i2c_hid_dev *d, uint8_t state)
 }
 
 /* The SFA14-11 sometimes returns a malformed report or transient ID on
- * initial enumeration. Retry only descriptor reads with the existing
- * transfer budget. Never adopt a changed identity on reinitialisation. */
+ * enumeration or recovery. Retry only the same register within the existing
+ * budget. Keep the published descriptors until both match byte for byte. */
 static uint32_t descriptor_error(struct i2c_hid_dev *d, uint32_t failure)
 {
-    if (!d->have_rdesc && d->init_errors < d->cfg.max_init_errors) {
+    if (d->init_errors < d->cfg.max_init_errors) {
         d->init_errors++;
         return d->cfg.init_retry_us;
     }
@@ -285,7 +285,7 @@ static uint32_t step_desc(struct i2c_hid_dev *d)
     if (i2c_hid_parse_desc(raw, sizeof(raw), &desc) != I2C_HID_DESC_OK)
         return descriptor_error(d, I2C_HID_F_DESCRIPTOR);
     if (d->have_desc && memcmp(raw, d->desc_raw, sizeof(raw)))
-        return fail(d, I2C_HID_F_IDENTITY);
+        return descriptor_error(d, I2C_HID_F_IDENTITY);
     if ((d->cfg.expect_vendor && desc.vendor_id != d->cfg.expect_vendor) ||
         (d->cfg.expect_product && desc.product_id != d->cfg.expect_product))
         return descriptor_error(d, I2C_HID_F_IDENTITY);
@@ -388,7 +388,7 @@ static uint32_t step_rdesc(struct i2c_hid_dev *d)
     if (r)
         return init_error(d, r);
     if (d->have_rdesc && memcmp(buf, d->rdesc, len))
-        return fail(d, I2C_HID_F_IDENTITY);
+        return descriptor_error(d, I2C_HID_F_IDENTITY);
     if (hid_rdesc_parse(d->rdesc, len, &info) != HID_RDESC_OK)
         return descriptor_error(d, I2C_HID_F_REPORT_DESCRIPTOR);
     /* wMaxInputLength bounds every input read. A report the descriptor declares larger can never

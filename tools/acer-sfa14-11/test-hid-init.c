@@ -61,9 +61,13 @@ int main(void)
     assert(dev.state == I2C_HID_S_POWER_ON && dev.have_desc);
     assert(dev.desc.vendor_id == cfg.expect_vendor && dev.desc.product_id == cfg.expect_product);
 
-    // A different descriptor after attachment must still fail at once.
+    // A persistent change must never replace the original descriptor.
     dev.state = I2C_HID_S_DESC;
     data[24]++;
+    for (unsigned i = 1; i < cfg.max_init_errors; ++i) {
+        assert(i2c_hid_step(&dev) == cfg.init_retry_us);
+        assert(dev.desc_raw[24] != data[24] && dev.state == I2C_HID_S_DESC);
+    }
     assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE && dev.failure == I2C_HID_F_IDENTITY);
 
     // Malformed descriptors get the same bounded read-only treatment.
@@ -105,11 +109,35 @@ int main(void)
     assert(i2c_hid_drain(&dev) == cfg.init_retry_us);
     assert(dev.state == I2C_HID_S_DESC && input_reads == cfg.max_consecutive_errors);
     assert(i2c_hid_drain(&dev) == I2C_HID_NO_WAKE && reads == before);
-    assert(!i2c_hid_step(&dev) && reads == before + 1);
+    // Reinitialization may see the same transient malformed reads as cold boot.
+    data[2] = 1;
+    assert(i2c_hid_step(&dev) == cfg.init_retry_us && reads == before + 1);
+    assert(dev.desc_raw[2] == 0 && dev.state == I2C_HID_S_DESC);
+    data[2] = 0;
+    assert(!i2c_hid_step(&dev) && reads == before + 2);
     assert(dev.state == I2C_HID_S_POWER_ON && i2c_hid_drain(&dev) == I2C_HID_NO_WAKE);
 
     dev.state = I2C_HID_S_RDESC;
     report[9]++;
+    // Device and report descriptor reads share the same error budget.
+    assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE && dev.failure == I2C_HID_F_IDENTITY);
+    assert(dev.rdesc[9] != report[9]);
+
+    // With budget left, retry the report register without another reset.
+    report[9]--;
+    assert(!i2c_hid_begin(&dev, &bus, &cfg, NULL, NULL));
+    assert(!i2c_hid_step(&dev));
+    dev.state = I2C_HID_S_RDESC;
+    assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE && !i2c_hid_run(&dev));
+    dev.state = I2C_HID_S_RDESC;
+    report[9]++;
+    assert(i2c_hid_step(&dev) == cfg.init_retry_us && dev.state == I2C_HID_S_RDESC);
+    assert(dev.rdesc[9] != report[9]);
+    report[9]--;
+    assert(i2c_hid_step(&dev) == cfg.poll_us && dev.state == I2C_HID_S_RUNNING && !dev.init_errors);
+    dev.state = I2C_HID_S_RDESC;
+    report[9]++;
+    assert(i2c_hid_step(&dev) == cfg.init_retry_us);
     assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE && dev.failure == I2C_HID_F_IDENTITY);
     return 0;
 }
