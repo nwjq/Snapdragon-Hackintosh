@@ -28,6 +28,8 @@
 
 第十五至十八项与第十四项共用带蓝牙固件构建的 `Payloads/acer-bt.macho` 和配套文件。四个入口依次选择系统 USB 相机、独立 MJPEG 预览、短采样和描述符检查。每次只启用一条相机路径。默认第十一项不变。实机试验期间为方便单项回退，测试机另存了各版本的内核文件，以第十四项为默认项。
 
+第十九项 `acer-flip` 也使用 `acer-bt.macho`，仅将第十四项的 `x1e-dpu-flip` 改为 2。需使用含宏碁硬件光标修正的新版内核。测试机单独复制为 `acer-flip.macho` 及同名配套文件，方便独立更新。选第十四项可回到 CPU 复制。系统设置中的分辨率和刷新率选项相同。
+
 可选的 Hexagon 试验使用 `ACER_CDSP=1 bash tools/acer-sfa14-11/build.sh`，单独生成 `Payloads/acer-dsp.macho` 和配套文件。菜单第十二项使用这套独立文件，普通构建保持关闭。两种内核均已在控制端重建，分别包含 104 和 105 项。加载前在宏碁准备本机的 CDSP 固件，沿用音频固件目录链接。
 
 在控制端用 `bash tools/cdsp-npu/build.sh` 构建 macOS 服务，再用 `ZIG=/path/to/zig bash tools/acer-sfa14-11/build-hexagon.sh` 交叉编译 DSP 模块。实测 Zig 0.15.2。26C62 的运行时安装脚本仅接受宏碁设备树和对应的固件目录。保留上游 IOSurface 内核版本检查。构建成功不计入 F11。
