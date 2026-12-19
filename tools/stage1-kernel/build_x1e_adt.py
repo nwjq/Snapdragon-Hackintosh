@@ -136,7 +136,7 @@ IDENTITIES = {
 
 
 def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, include_ramdisk: bool = True, include_addon: bool = False,
-              display_gamut: str = "", ecore_count: int = 4, identity: str = "Mac17,9", root_model: str = "") -> bytes:
+              display_gamut: str = "", ecore_count: int = 4, identity: str = "Mac17,9", root_model: str = "", flat_lcd: bool = False) -> bytes:
     ident = IDENTITIES[identity]
     if not (1 <= window_gib <= 30) or (window_gib * 1024) % 2 != 0:
         raise ValueError("DarwinBoot window must be 1..30 GiB")
@@ -403,6 +403,11 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         # CoreAnimation picks a 10-bit 2-plane 'b3a8' framebuffer for a wide-gamut display (MobileGestalt's ArtworkDisplayGamut,
         # Mac16,1's table entry is wide); "sRGB" asks for plain 8-bit 'BGRA' (4 B/px, one plane, cheaper to compose and copy).
         product_props.append(("artwork-display-gamut", cstr(display_gamut)))
+    if flat_lcd:
+        # Rectangular LCD with the camera in the bezel, outside the active area.
+        excluded = {"front-cam-offset-from-center", "has-round-cornered-mac-display",
+                    "partially-occluded-display", "oled-display", "supports-burnin-mitigation"}
+        product_props = [(key, value) for key, value in product_props if key not in excluded]
     product_node = adt_node("product", properties=product_props)
 
     effective_root_model = root_model if root_model else ident.get("root_model", identity)
@@ -451,6 +456,7 @@ def main():
     parser.add_argument("--addon", action="store_true", help="Add /chosen/memory-map/GpuAddon (needs <kernel>.gpuaddon on the ESP)")
     parser.add_argument("--lp-sip0", type=lambda s: int(s, 0), default=None)
     parser.add_argument("--display-gamut", default="", help='/product artwork-display-gamut, e.g. "sRGB" (empty: omit)')
+    parser.add_argument("--flat-lcd", action="store_true", help="Rectangular LCD without an in-panel camera")
     parser.add_argument("--identity", default="Mac17,9", choices=sorted(IDENTITIES), help="Model identity (default Mac17,9 = 14-inch M5 Pro)")
     parser.add_argument("--root-model", default="", help="Override root device-tree 'model' property (default: identity preset)")
     parser.add_argument("--ecore-count", type=int, default=4, help="Number of trailing CPUs marked cluster-type 'E' for sched_amp (default 4 = 8P+4E)")
@@ -462,7 +468,8 @@ def main():
     args = parser.parse_args()
     lp_sip0 = args.lp_sip0 if args.lp_sip0 is not None else (0x2 if args.for_kc else 0x0)
     adt_bytes = build_adt(args.window_gib, for_kc=args.for_kc, lp_sip0=lp_sip0, include_ramdisk=not args.no_ramdisk, include_addon=args.addon,
-                          display_gamut=args.display_gamut, ecore_count=args.ecore_count, identity=args.identity, root_model=args.root_model)
+                          display_gamut=args.display_gamut, ecore_count=args.ecore_count, identity=args.identity, root_model=args.root_model,
+                          flat_lcd=args.flat_lcd)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(adt_bytes)
     print(f"Built ADT: {args.output} ({len(adt_bytes)} bytes, window={args.window_gib} GiB, for_kc={args.for_kc}, lp_sip0={lp_sip0:#x}, ecores={args.ecore_count}, identity={args.identity})")

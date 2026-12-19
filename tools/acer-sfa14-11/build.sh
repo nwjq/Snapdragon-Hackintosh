@@ -57,6 +57,8 @@ v['verify_trustcache'](Path(kc + '.trustcache').read_bytes())
 assert b'com.x1e.driver.Wifi' in raw and b'[acer-session]' in raw
 nodes = v['parse_adt_node'](Path(kc + '.adt').read_bytes())[0]['children']
 assert nodes['chosen']['children']['memory-map']['props']['GpuAddon'] == bytes(16)
+assert not {'partially-occluded-display', 'front-cam-offset-from-center', 'oled-display',
+            'has-round-cornered-mac-display', 'supports-burnin-mitigation'} & nodes['product']['props'].keys()
 assert nodes['product']['props']['artwork-display-gamut'].rstrip(b'\0') == b'sRGB'
 PY
 mkdir -p "$out/Payloads" "$out/Drivers"
