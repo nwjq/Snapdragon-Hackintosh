@@ -6,7 +6,8 @@
 static const X1EDwc3Desc *uvcDevice;
 static IOService *uvcManager;
 static IOLock *uvcLock;
-static bool uvcRunning, uvcStop;
+static const AcerUvcMode *uvcMode; // Non-null until the current worker has stopped.
+static bool uvcStop;
 static uint64_t uvcReadAt;
 static uint8_t *uvcLatest;
 static unsigned uvcLength;
@@ -35,20 +36,24 @@ static void uvcPublish(const uint8_t *data, unsigned n)
 
 static void uvcWorker(void *, wait_result_t)
 {
-    auto *frames = static_cast<uint8_t *>(IOMallocData(2 * kAcerUvcMax));
+    IOLockLock(uvcLock);
+    const auto *mode = uvcMode;
+    IOLockUnlock(uvcLock);
+    const unsigned capacity = acerUvcCapacity(mode);
+    auto *frames = static_cast<uint8_t *>(IOMallocData(2 * capacity));
     if (frames) {
-        AcerUvcSink sink{frames, uvcRequested, uvcPublish};
+        AcerUvcSink sink{mode, frames, uvcRequested, uvcPublish};
         IOLockLock(uvcLock);
-        uvcLatest = frames + kAcerUvcMax;
+        uvcLatest = frames + capacity;
         IOLockUnlock(uvcLock);
         runRawXhciProbe(*uvcDevice, uvcManager, true, &sink);
     }
     IOLockLock(uvcLock);
     uvcLength = 0;
     uvcLatest = nullptr;
-    uvcRunning = false;
+    uvcMode = nullptr;
     IOLockUnlock(uvcLock);
-    if (frames) IOFreeData(frames, 2 * kAcerUvcMax);
+    if (frames) IOFreeData(frames, 2 * capacity);
 }
 
 static int uvcControl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -59,22 +64,22 @@ static int uvcControl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     int err = SYSCTL_IN(req, &cmd, sizeof(cmd));
     if (err) return err;
     IOLockLock(uvcLock);
-    if (cmd == 1) {
-        if (uvcRunning) err = EBUSY;
+    if (const auto *mode = acerUvcMode(cmd)) {
+        if (uvcMode) err = EBUSY;
         else {
             thread_t worker = THREAD_NULL;
-            uvcRunning = true;
+            uvcMode = mode;
             uvcStop = false;
             clock_get_uptime(&uvcReadAt);
             if (kernel_thread_start(uvcWorker, nullptr, &worker) == KERN_SUCCESS)
                 thread_deallocate(worker);
             else {
-                uvcRunning = false;
+                uvcMode = nullptr;
                 err = ENOMEM;
             }
         }
     } else if (cmd == 2) {
-        if (!uvcRunning || uvcStop) err = ENXIO;
+        if (!uvcMode || uvcStop) err = ENXIO;
         else {
             clock_get_uptime(&uvcReadAt);
             if (!uvcLength) err = EAGAIN;
@@ -90,7 +95,7 @@ static int uvcControl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, acer_uvc, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
-                  nullptr, 0, uvcControl, "S", "Acer Sunplus MJPEG: 1 open, 2 read latest, 0 close");
+                  nullptr, 0, uvcControl, "S", "Acer Sunplus MJPEG: 1 VGA, 3 720p, 4 1080p, 2 read latest, 0 close");
 
 static void registerAcerCamera(IOService *manager, const X1EDwc3Desc *device)
 {

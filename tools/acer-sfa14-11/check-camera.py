@@ -27,7 +27,7 @@ def inspect(manager):
         raise ValueError("incomplete configuration")
     streaming = control = False
     codec = None
-    frames = 0
+    modes = {}
     alts = set()
     for desc in descriptors(config):
         if desc[1] == 4 and len(desc) >= 9:
@@ -39,9 +39,11 @@ def inspect(manager):
             if desc[2] == 0x81 and desc[3] & 3 == 1:
                 alts.add(alt)
         elif streaming and desc[1] == 0x24 and len(desc) >= 3:
-            if desc[2] == 6:
+            if desc[2] == 6 and len(desc) >= 4:
+                format_id = desc[3]
                 codec = "MJPEG"
             elif desc[2] == 4 and len(desc) >= 9:
+                format_id = desc[3]
                 codec = desc[5:9].decode("ascii", "replace")
             elif desc[2] in (5, 7) and codec:
                 if len(desc) < 30 or len(desc) < 26 + 4 * desc[25]:
@@ -53,10 +55,10 @@ def inspect(manager):
                 if not min(intervals):
                     raise ValueError("invalid frame interval")
                 print(f"{codec} {width}x{height} up to {1e7 / min(intervals):.2f} fps")
-                frames += 1
-    if not control or not frames or not alts:
+                modes[format_id, desc[3]] = (codec, width, height)
+    if not control or not modes or not alts:
         raise ValueError("incomplete UVC interfaces")
-    print(f"{len(config)} bytes, {frames} advertised modes, {len(alts)} isochronous settings")
+    print(f"{len(config)} bytes, {len(modes)} advertised modes, {len(alts)} isochronous settings")
 
     if "AcerCameraStatus" in manager:
         status = manager["AcerCameraStatus"]
@@ -66,6 +68,15 @@ def inspect(manager):
                       7: "configure endpoint", 8: "set interface", 9: "transfer timeout"}
             stage = stages.get(status, "transfer event")
             raise ValueError(f"UVC stream test stopped at {stage} ({status:#x})")
+        if "AcerCameraProbe" in manager:
+            probe = manager["AcerCameraProbe"]
+            if len(probe) < 26 or (probe[2], probe[3]) not in modes:
+                raise ValueError("unrecognized UVC probe response")
+            codec, width, height = modes[probe[2], probe[3]]
+            interval = int.from_bytes(probe[4:8], "little")
+            if not interval:
+                raise ValueError("zero negotiated frame interval")
+            print(f"Negotiated {codec} {width}x{height} at {1e7 / interval:.2f} fps")
         good = manager["AcerCameraFrames"]
         print(f'MJPEG markers: {good} frames, {manager["AcerCameraBytes"]} bytes, '
               f'{manager["AcerCameraRejected"]} rejected, '

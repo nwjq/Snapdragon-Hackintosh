@@ -3,9 +3,10 @@
 // The caller owns all DMA buffers until HCHalted.
 #pragma once
 
-static constexpr unsigned kAcerUvcMax = 640 * 480 * 2;
+#include "AcerUvcMode.h"
 
 struct AcerUvcSink {
+    const AcerUvcMode *mode;
     uint8_t *jpeg;
     bool (*requested)();
     void (*publish)(const uint8_t *, unsigned);
@@ -29,10 +30,11 @@ struct AcerUvcFrames {
             valid = true;
         }
         if (p[1] & 0x40) valid = false;
+        const unsigned limit = acerUvcCapacity(sink ? sink->mode : &acerUvcModes[0]);
         for (unsigned i = p[0]; i < n; ++i) {
             prev = last;
             last = p[i];
-            if (size == kAcerUvcMax) { valid = false; break; }
+            if (size >= limit) { valid = false; break; }
             if (sink) sink->jpeg[size] = p[i];
             ++size;
             if (size == 2 && (prev != 0xff || last != 0xd8)) valid = false;
@@ -61,14 +63,17 @@ static unsigned acerUvcStream(IOService *owner, uint8_t *buf, Control &control,
     bzero(buf, 26);
     buf[0] = 1; // fixed frame interval
     buf[2] = 1; // MJPEG
-    buf[3] = 6; // 640x480
+    const auto *mode = sink ? sink->mode : &acerUvcModes[0];
+    buf[3] = mode->frameIndex;
     buf[4] = 0x15; buf[5] = 0x16; buf[6] = 5; // 333333 x 100 ns
     if (!control(0x21, 1, 0x100, 1, 26)) return 2; // VS_PROBE_CONTROL
     if (!control(0xa1, 0x81, 0x100, 1, 26)) return 3;
     owner->setProperty("AcerCameraProbe", buf, 26);
     const unsigned payload = buf[22] | (buf[23] << 8) | (buf[24] << 16) | (unsigned(buf[25]) << 24);
     constexpr unsigned packet = 3060, count = 4095;
-    if (buf[2] != 1 || buf[3] != 6 || !payload || payload > packet) return 4;
+    const unsigned frameSize = buf[18] | (buf[19] << 8) | (buf[20] << 16) | (unsigned(buf[21]) << 24);
+    if (buf[2] != 1 || buf[3] != mode->frameIndex || !payload || payload > packet ||
+        !frameSize || frameSize > acerUvcCapacity(mode)) return 4;
     if (!control(0x21, 1, 0x200, 1, 26)) return 5; // VS_COMMIT_CONTROL
 
     // One TRB per 125 us microframe, up to 512 ms in flight.

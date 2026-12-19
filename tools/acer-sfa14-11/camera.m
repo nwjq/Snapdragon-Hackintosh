@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // clang -fobjc-arc -framework Cocoa -framework ImageIO camera.m -o camera
-// sudo ./camera capture 10 | ./camera preview
+// sudo ./camera capture 10 1080p | ./camera preview
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
-enum { width = 640, height = 480, maxJPEG = width * height * 2 };
+#include "AcerUvcMode.h"
+
+enum { maxJPEG = 1920 * 1080 * 2 };
 static volatile sig_atomic_t done;
 static void finish(int sig) { (void)sig; done = 1; }
 static double now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-9; }
@@ -18,7 +20,7 @@ static int command(uint32_t op, void *data, size_t *n)
 }
 
 // Each record is a little-endian 32-bit length followed by one complete JPEG.
-static int capture(int seconds)
+static int capture(int seconds, const AcerUvcMode *mode)
 {
     static uint8_t buf[maxJPEG];
     signal(SIGPIPE, SIG_IGN);
@@ -28,12 +30,12 @@ static int capture(int seconds)
         fprintf(stderr, "Pipe capture to preview or check.\n");
         return 2;
     }
-    if (command(1, NULL, NULL)) { perror("open camera"); return 1; }
+    if (command(mode->command, NULL, NULL)) { perror("open camera"); return 1; }
     double begin = now(), first = 0, last = begin;
     unsigned count = 0;
     int status = 0;
     while (!done && (!count || now() - first < seconds)) {
-        size_t size = sizeof(buf);
+        size_t size = acerUvcCapacity(mode);
         if (command(2, buf, &size)) {
             if (errno == EAGAIN && now() - last < 4) { usleep(4000); continue; }
             perror("read camera"); status = 1; break;
@@ -54,12 +56,9 @@ static int capture(int seconds)
 
 static int decode(NSImageView *view)
 {
-    static uint8_t buf[maxJPEG], pixels[width * height * 4];
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(pixels, width, height, 8, width * 4,
-                                              space, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
-    CGColorSpaceRelease(space);
-    if (!ctx) return 1;
+    static uint8_t buf[maxJPEG];
+    unsigned width = 0, height = 0;
+    CGContextRef ctx = NULL;
     unsigned frames = 0, changed = 0, errors = 0;
     double first = 0, last = 0, maxGap = 0;
     uint64_t previous = 0;
@@ -72,7 +71,27 @@ static int decode(NSImageView *view)
         CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
         CGImageRef image = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
         if (src) CFRelease(src);
-        if (!image || CGImageGetWidth(image) != width || CGImageGetHeight(image) != height) {
+        if (image && !ctx) {
+            for (unsigned i = 0; i < sizeof(acerUvcModes) / sizeof(acerUvcModes[0]); ++i) {
+                const AcerUvcMode mode = acerUvcModes[i];
+                if (mode.width != CGImageGetWidth(image) || mode.height != CGImageGetHeight(image)) continue;
+                width = mode.width;
+                height = mode.height;
+                CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+                ctx = CGBitmapContextCreate(NULL, width, height, 8, width * 4,
+                                            space, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+                CGColorSpaceRelease(space);
+                if (!ctx) { CGImageRelease(image); return 1; }
+                if (view) dispatch_sync(dispatch_get_main_queue(), ^{
+                    view.window.title = [NSString stringWithFormat:@"Acer SFA14-11 · Sunplus %u × %u", width, height];
+                    CGFloat scale = MIN(1.0, 960.0 / width);
+                    [view.window setContentSize:NSMakeSize(width * scale, height * scale)];
+                    [view.window center];
+                });
+                break;
+            }
+        }
+        if (!ctx || !image || CGImageGetWidth(image) != width || CGImageGetHeight(image) != height) {
             if (image) CGImageRelease(image);
             errors++;
             continue;
@@ -83,7 +102,8 @@ static int decode(NSImageView *view)
         else if (t - last > maxGap) maxGap = t - last;
         last = t;
         uint64_t sample = 0;
-        for (unsigned i = 0; i < sizeof(pixels); i += 4 * 103)
+        const uint8_t *pixels = CGBitmapContextGetData(ctx);
+        for (unsigned i = 0; i < width * height * 4; i += 4 * 103)
             sample = sample * 31 + pixels[i + 1];
         if (frames && sample != previous) changed++;
         previous = sample;
@@ -94,30 +114,34 @@ static int decode(NSImageView *view)
         }
         CGImageRelease(image);
     }
-    CGContextRelease(ctx);
-    printf("decoded=%u changed=%u errors=%u fps=%.2f max_gap=%.1fms\n", frames, changed, errors,
-           last > first ? (frames - 1) / (last - first) : 0, 1000 * maxGap);
+    if (ctx) CGContextRelease(ctx);
+    printf("decoded=%u changed=%u errors=%u fps=%.2f max_gap=%.1fms size=%ux%u\n", frames, changed, errors,
+           last > first ? (frames - 1) / (last - first) : 0, 1000 * maxGap, width, height);
     return errors || frames < 2 || !changed;
 }
 
 int main(int argc, const char **argv)
 {
     @autoreleasepool {
-        if (argc == 3 && !strcmp(argv[1], "capture")) {
+        if ((argc == 3 || argc == 4) && !strcmp(argv[1], "capture")) {
             int seconds = atoi(argv[2]);
-            return seconds > 0 ? capture(seconds) : 2;
+            const char *format = argc == 4 ? argv[3] : "480p";
+            const AcerUvcMode *mode = !strcmp(format, "480p") ? acerUvcMode(1) :
+                                      !strcmp(format, "720p") ? acerUvcMode(3) :
+                                      !strcmp(format, "1080p") ? acerUvcMode(4) : NULL;
+            if (mode && seconds > 0) return capture(seconds, mode);
         }
         if (argc == 2 && !strcmp(argv[1], "check")) return decode(nil);
         if (argc != 2 || strcmp(argv[1], "preview")) {
-            fprintf(stderr, "usage: camera capture SECONDS | camera (preview|check)\n");
+            fprintf(stderr, "usage: camera capture SECONDS [480p|720p|1080p] | camera (preview|check)\n");
             return 2;
         }
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, height)
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 480)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
             backing:NSBackingStoreBuffered defer:NO];
-        window.title = @"Acer SFA14-11 · Sunplus 640 × 480";
+        window.title = @"Acer SFA14-11 · Sunplus";
         window.releasedWhenClosed = NO;
         NSImageView *view = [[NSImageView alloc] initWithFrame:window.contentView.bounds];
         view.imageScaling = NSImageScaleProportionallyUpOrDown;
