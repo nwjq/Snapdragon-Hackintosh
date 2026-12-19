@@ -1999,7 +1999,7 @@
  DVM="${DVM_DIR:-$HOME/Documents/Github/xnulinux-dvm}"
  source "$ROOT/tools/stage1-kernel/x1e-profile.sh"
  export PYTHONDONTWRITEBYTECODE=1
-+OUT_EFI="$ROOT/build/acer-sfa14-11"
++OUT_EFI="$(cd "$(dirname "$0")" && pwd -P)"
 
  # 每台机器自己的序列号、MAC 前缀与磁盘布局（tools/gen-identity.py + tools/detect-disk-layout.py 生成）
  MACHINE_ENV="${X1E_MACHINE_ENV:-$ROOT/config/machine.env}"
@@ -2202,7 +2202,7 @@
    echo 'ERROR: incompatible kext vtable' >&2
    exit 1
  fi
-@@ -1011,8 +989,8 @@
+@@ -1011,15 +989,5 @@
    python3 -I "$ROOT/tools/stage5-wifi/make-wifi-addon.py" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
    ADT_ADDON=(--addon)
  fi
@@ -2210,15 +2210,13 @@
 -llvm-nm -n --defined-only "$KC_KERNEL" > "$WORK/kc-x1e${KCONF_SUFFIX}.nm"
 +python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --addon --display-gamut sRGB --flat-lcd --window-gib 8 --lp-sip0 0x802 --identity Mac16,8 ${ADT_ADDON[@]+"${ADT_ADDON[@]}"} --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
 +nm -n -U "$KC_KERNEL" > "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.nm"
- if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
-   verify_args=(--apple-kc "$KC27_BIN")
-   if [[ "$X1E_KC_PROFILE" == 26C60-control ]]; then
-@@ -1020,6 +998,5 @@
-   fi
-   DVM_DIR="$DVM" python3 -B "$ROOT/tools/stage1-kc/verify_26c60.py" "${verify_args[@]}" "$KC_OUT"
- else
+-if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
+-  verify_args=(--apple-kc "$KC27_BIN")
+-  if [[ "$X1E_KC_PROFILE" == 26C60-control ]]; then
+-    verify_args+=(--control)
+-  fi
+-  DVM_DIR="$DVM" python3 -B "$ROOT/tools/stage1-kc/verify_26c60.py" "${verify_args[@]}" "$KC_OUT"
+-else
 -  python3 -B "$ROOT/tools/stage1-kc/desktop_payload.py" "$KC_OUT" --source "$OUT_EFI/kc-x1e-26C60-menubar.trustcache"
 -fi
 -echo "==> KC and ADT build complete!"
-+  cp "$ROOT/build/efi/kc-x1e.macho.trustcache" "$KC_OUT.trustcache"
-+fi

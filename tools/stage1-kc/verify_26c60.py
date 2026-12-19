@@ -108,6 +108,7 @@ def verify_kernel(kc, control):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
+    parser.add_argument("--model", choices=("Mac17,11", "Mac16,8"), default="Mac17,11")
     parser.add_argument("--control", action="store_true", help="27.2 vma2 驱动对照组")
     parser.add_argument("--apple-kc", type=Path, help="核对解压后的 vma2 原始 KC 成员 UUID")
     parser.add_argument("--loaded", type=Path, help="核对靶机 kmutil showloaded --list-only 的输出")
@@ -122,8 +123,8 @@ def main():
         verify_loaded(kc, versions, args.loaded)
     root, _ = parse_adt_node(Path(f"{args.kernel}.adt").read_bytes())
     memory = root["children"]["chosen"]["children"]["memory-map"]["props"]
-    if root["props"]["model"].rstrip(b"\0") != b"Mac17,11" or "RAMDisk" in memory:
-        fail("Expected Mac17,11 desktop ADT")
+    if root["props"]["model"].rstrip(b"\0") != args.model.encode("ascii") or "RAMDisk" in memory:
+        fail(f"Expected {args.model} desktop ADT")
     if any(memory.get(key) != bytes(16) for key in ("TrustCache", "GpuAddon")):
         fail("Missing desktop memory map placeholders")
     if not Path(f"{args.kernel}.gpuaddon").stat().st_size:

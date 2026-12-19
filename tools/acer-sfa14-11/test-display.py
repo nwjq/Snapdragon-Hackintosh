@@ -1,6 +1,10 @@
 from pathlib import Path
-import tempfile,subprocess
-cc=(Path(__file__).resolve().parents[2] / 'build/acer-sfa14-11/AcerDisplay.cpp').read_text()
+import subprocess
+import sys
+import tempfile
+
+default = Path(__file__).resolve().parents[2] / 'build/acer-sfa14-11/AcerDisplay.cpp'
+cc = (Path(sys.argv[1]) if len(sys.argv) > 1 else default).read_text()
 a=cc.index('static uint64_t losslessLinearRowBytes(')
 b=cc.index('\n}',cc.index('static bool acerLosslessPlane(',a))+2
 test=cc[a:b]+'''

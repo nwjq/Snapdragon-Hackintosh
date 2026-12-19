@@ -34,6 +34,14 @@
 
 在控制端用 `bash tools/cdsp-npu/build.sh` 构建 macOS 服务，再用 `ZIG=/path/to/zig bash tools/acer-sfa14-11/build-hexagon.sh` 交叉编译 DSP 模块。实测 Zig 0.15.2。26C62 的运行时安装脚本仅接受宏碁设备树和对应的固件目录。保留上游 IOSurface 内核版本检查。构建成功不计入 F11。
 
+**可选的 27.3 兼容内核。** 正式版 26C62 的 `kernelcache.release.vma2` 经清单校验、解包后，SHA-256 与上游 26C60 构建脚本指定的值一致。只复用此内核集合，系统和信任缓存仍取自 26C62。按[内核准备说明](install.md#61-可选的-26c60-内核与驱动)放置文件。用 `X1E_KC_PROFILE=26C60` 单独准备含 RTC 补丁的 DEVELOPMENT 内核、对象和段布局，目录为 `build/xnu-x1e/26C60/`。在同一环境执行以下命令。
+
+```sh
+X1E_KC_PROFILE=26C60 ACER_CDSP=1 bash tools/acer-sfa14-11/build.sh
+```
+
+产物位于 `build/acer-sfa14-11-26C60/Payloads/`。将 `acer-dsp.macho` 和三个配套文件一起用于第十二项。未指定配置时仍构建原来的 legacy 版本。第十二项没有启用四档缩放，日常使用保留原入口。
+
 ## 2026-12-19 第一轮实测
 
 ### B11 容量与 E22 磁盘工具

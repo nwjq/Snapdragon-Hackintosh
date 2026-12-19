@@ -8,7 +8,14 @@ cd "$ROOT"
 : "${DVM_DIR:?Set DVM_DIR to the prepared DroidVM tree}"
 : "${X1E_QCOM_FW_DIR:?Set X1E_QCOM_FW_DIR to the Qualcomm firmware directory}"
 : "${X1E_WIFI_FW_DIR:?Set X1E_WIFI_FW_DIR to the Wi-Fi firmware directory}"
-export X1E_KC_PROFILE=legacy X1E_MACOS_BUILD=custom KERNEL_CONFIG=DEVELOPMENT
+export X1E_KC_PROFILE="${X1E_KC_PROFILE:-legacy}" X1E_MACOS_BUILD=custom KERNEL_CONFIG=DEVELOPMENT
+out=build/acer-sfa14-11
+kernel=build/xnu-x1e
+case "$X1E_KC_PROFILE" in
+  legacy) ;;
+  26C60) out="$out-26C60"; kernel="$kernel/26C60" ;;
+  *) echo "Unsupported Acer kernel profile $X1E_KC_PROFILE" >&2; exit 1 ;;
+esac
 export IOSSDK="${IOSSDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 export MACOS_SDK="${MACOS_SDK:-$(xcrun --sdk macosx --show-sdk-path)}"
 export KERNEL_SDKROOT="${KERNEL_SDKROOT:-$DVM_DIR/out/x12377/fakeroot}"
@@ -19,14 +26,13 @@ LC_ALL=C awk '/^args = ".*x1e-efi-clock=1/ && length($0) - 9 > 960 {
   exit 1
 }' config/acer-sfa14-11.toml
 
-for path in build/xnu-x1e/{kernel-x1e-kc.macho,segaddrs.json} build/efi/kc-x1e.macho.trustcache; do
+for path in "$kernel"/{kernel-x1e-kc.macho,segaddrs.json} build/efi/kc-x1e.macho.trustcache; do
   [[ -s "$path" ]] || { echo "Missing prerequisite $path" >&2; exit 1; }
 done
 efi="${ACER_DARWINBOOT:-build/efi/DarwinBoot.efi}"
-for binary in "$efi" build/xnu-x1e/kernel-x1e-kc.macho; do
+for binary in "$efi" "$kernel/kernel-x1e-kc.macho"; do
   grep -aqF x1e-efi-secs "$binary" || { echo "Rebuild $binary with the RTC patches" >&2; exit 1; }
 done
-out=build/acer-sfa14-11
 if [[ -n "${ACER_BT_FW_DIR:-}" ]]; then
   for fw in hmtbtfw20.tlv hmtnv20.b10f hmtnv20.bin; do
     [[ -s "$ACER_BT_FW_DIR/$fw" ]] || { echo "Missing Bluetooth firmware $fw" >&2; exit 1; }
@@ -47,7 +53,7 @@ cp tools/stage1-kc/native-usb/X1EUsbXhci.cpp "$out/AcerUsb.cpp"
 cp tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp "$out/NVMeAcer.cpp"
 cp tools/stage1-kc/build-kc-x1e.sh "$out/build.sh"
 git apply --directory="$out" tools/acer-sfa14-11/board.patch
-python3 tools/acer-sfa14-11/test-display.py
+python3 tools/acer-sfa14-11/test-display.py "$out/AcerDisplay.cpp"
 clang -std=c11 tools/acer-sfa14-11/test-ptp.c tools/stage1-kc/native-input/hid-ptp.c -o "$out/test-ptp"
 "$out/test-ptp"
 hid=tools/stage1-kc/native-input
@@ -74,12 +80,17 @@ if [[ ! -s build/ath12k/obj/objects.json ]]; then
   (cd build/ath12k/src && python3 tools/fetch-sources.py --check && bash tools/prepare.sh)
 fi
 CLANG=clang NM=nm python3 -I tools/stage5-wifi/build-ath12k-objs.py --incremental
+cp build/efi/kc-x1e.macho.trustcache "$out/"
 bash "$out/build.sh"
 bash tools/stage5-wifi/build-supplicant-macos.sh
 bundle="$ROOT/build/stage5-wifi/bundle"
 codesign --verify --strict "$bundle/x1e-wpa_supplicant"
 python3 -I tools/stage5-wifi/make-wifi-addon.py --fw-dir "$X1E_WIFI_FW_DIR" \
   --bt-fw-dir "${ACER_BT_FW_DIR:-/nonexistent}" --join /nonexistent --bundle "$bundle" "$out/kc-x1e.macho.gpuaddon"
+if [[ "$X1E_KC_PROFILE" == 26C60 ]]; then
+  python3 -B tools/stage1-kc/verify_26c60.py --model Mac16,8 \
+    --apple-kc build/26C60/kc-26C60-vma2.bin "$out/kc-x1e.macho"
+fi
 python3 - "$out/kc-x1e.macho" "${ACER_CDSP:-0}" <<'PY'
 import os
 import runpy
