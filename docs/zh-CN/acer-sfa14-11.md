@@ -444,6 +444,17 @@ rm -f "$logfile"
 
 两轮均无解码、传输、拒收或跳过错误。随后依次切换 720p、480p、1080p，各解码 88、88、129 帧。关闭管道和终止采集后均能再次打开。强制结束 720p 采集进程，等待 2.5 秒后重开 1080p，3 秒解码 68 帧。另用 iPhone 观察宏碁的 1080p 预览窗口，可见架在屏幕前的手机和支架，18 秒解码 370 帧，错误为零。退出后没有残留采集进程。
 
+**02:41–02:45，G01 定位首批请求没有回调。** 第十五项关闭使用相机的应用后，直接通过 IOUSBHost 对内置 1bcf:28c4 提交三批各 264 个微帧。原驱动的共享事务列表中 792 项均成功写入并带时间戳，但等 1 秒仍为 0 次回调。取消请求后才收到三次成功回调。另一次将请求间隔拉到 150 毫秒，后续三批有 85、88、85 个微帧超过 12 字节的 UVC 头，回调仍然超时。
+
+用临时内核交替关闭和开启相机等时中断的工作循环通知，四轮在取消前分别收到 0、3、0、3 次回调。各轮均有 792 个有效微帧和时间戳。首次恢复回调后 AVFoundation 开始追加传输，仍无连续画面。下面的检查只验证首批 USB 请求。它会暂时独占内置摄像头，退出后交还系统。只输出计数，不保存画面。
+
+```sh
+clang -fobjc-arc -O2 -framework Foundation -framework IOUSBHost -framework IOKit \
+  tools/acer-sfa14-11/check-isoch.m -o check-isoch
+sudo ./check-isoch
+# queued=3 callbacks=3 packets=792 timestamps=792
+```
+
 ### F09 4K 播放和 F10 硬件导出
 
 在控制端运行 `bash tools/acer-sfa14-11/build-video.sh`，把生成的 `build/acer-sfa14-11-video` 目录和宏碁原机的 `qcvss8380.mbn` 传到宏碁。在这个目录中执行 `sudo bash install-video.sh ./qcvss8380.mbn`。安装器复用音频固件目录，通过 launchd 启动仓库的 VideoToolbox 服务。停止服务可用 `sudo launchctl bootout system/com.x1e.vt-encoderd`，重启后会再次加载。
