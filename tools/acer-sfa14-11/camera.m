@@ -37,7 +37,8 @@ static int capture(int seconds, const AcerUvcMode *mode)
     while (!done && (!count || now() - first < seconds)) {
         size_t size = acerUvcCapacity(mode);
         if (command(2, buf, &size)) {
-            if (errno == EAGAIN && now() - last < 4) { usleep(4000); continue; }
+            if (errno == EINTR && done) break;
+            if (errno == ETIMEDOUT && now() - last < 4) continue;
             perror("read camera"); status = 1; break;
         }
         last = now();

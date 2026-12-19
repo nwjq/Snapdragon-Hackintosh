@@ -30,6 +30,7 @@ static void uvcPublish(const uint8_t *data, unsigned n)
     if (!uvcStop) {
         memcpy(uvcLatest, data, n);
         uvcLength = n;
+        IOLockWakeup(uvcLock, &uvcLength, true);
     }
     IOLockUnlock(uvcLock);
 }
@@ -52,6 +53,7 @@ static void uvcWorker(void *, wait_result_t)
     uvcLength = 0;
     uvcLatest = nullptr;
     uvcMode = nullptr;
+    IOLockWakeup(uvcLock, &uvcLength, false);
     IOLockUnlock(uvcLock);
     if (frames) IOFreeData(frames, 2 * capacity);
 }
@@ -79,17 +81,27 @@ static int uvcControl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
             }
         }
     } else if (cmd == 2) {
-        if (!uvcMode || uvcStop) err = ENXIO;
-        else {
-            clock_get_uptime(&uvcReadAt);
-            if (!uvcLength) err = EAGAIN;
+        // XNU retries EAGAIN inside sysctl_root without returning to the reader.
+        // Sleep with the lock released until publication, close or worker exit.
+        clock_get_uptime(&uvcReadAt);
+        if (uvcMode && !uvcStop && !uvcLength) {
+            uint64_t deadline;
+            clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+            const int result = IOLockSleepDeadline(uvcLock, &uvcLength, deadline, THREAD_ABORTSAFE);
+            if (result == THREAD_INTERRUPTED) err = EINTR;
+        }
+        if (!err) {
+            if (!uvcMode || uvcStop) err = ENXIO;
+            else if (!uvcLength) err = ETIMEDOUT;
             else {
                 err = SYSCTL_OUT(req, uvcLatest, uvcLength);
                 if (!err && req->oldptr) uvcLength = 0;
             }
         }
-    } else if (!cmd) uvcStop = true;
-    else err = EINVAL;
+    } else if (!cmd) {
+        uvcStop = true;
+        IOLockWakeup(uvcLock, &uvcLength, false);
+    } else err = EINVAL;
     IOLockUnlock(uvcLock);
     return err;
 }
