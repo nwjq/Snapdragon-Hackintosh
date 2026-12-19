@@ -543,6 +543,7 @@ private:
     PendingReport *fPendingReports = nullptr; /* allocated once in start(); owned by WL_i */
     uint32_t fPendingCount = 0;
     uint32_t fPendingDrops = 0;
+    uint32_t fHeldNoData = 0;
     volatile bool fStopping = false;
     volatile bool fSystemSuspended = false;
     int fSleepSlot = -1;

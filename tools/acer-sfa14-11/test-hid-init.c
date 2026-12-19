@@ -53,6 +53,7 @@ int main(void)
     }
     assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE);
     assert(reads == cfg.max_init_errors + 1 && dev.failure == I2C_HID_F_IDENTITY);
+    assert(dev.stats.bad_desc == reads && !dev.stats.bad_rdesc);
 
     assert(!i2c_hid_begin(&dev, &bus, &cfg, NULL, NULL));
     assert(i2c_hid_step(&dev) == cfg.init_retry_us);
@@ -62,6 +63,7 @@ int main(void)
     data[23] = 0x89;
     assert(!i2c_hid_step(&dev));
     assert(dev.state == I2C_HID_S_POWER_ON && dev.have_desc);
+    assert(dev.stats.bad_desc == 1 && !dev.stats.bad_rdesc);
     assert(dev.desc.vendor_id == cfg.expect_vendor && dev.desc.product_id == cfg.expect_product);
 
     // A persistent change must never replace the original descriptor.
@@ -91,6 +93,7 @@ int main(void)
     report[16] = 0xc0;
     assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE);
     assert(dev.have_rdesc && dev.state == I2C_HID_S_READY && dev.init_errors == 0);
+    assert(!dev.stats.bad_desc && dev.stats.bad_rdesc == 1);
     // A stuck attention line during IRQ, sleep or wake must not skip delays.
     i2c_hid_set_attention(&dev, asserted, NULL);
     assert(i2c_hid_run(&dev) == I2C_HID_R_OK);
@@ -138,6 +141,7 @@ int main(void)
     unsigned before = reads;
     assert(i2c_hid_drain(&dev) == cfg.init_retry_us);
     assert(dev.state == I2C_HID_S_DESC && input_reads == cfg.max_consecutive_errors);
+    assert(dev.stats.reinits == 1 && dev.stats.transfer_errors == cfg.max_consecutive_errors + 1);
     assert(i2c_hid_drain(&dev) == I2C_HID_NO_WAKE && reads == before);
     // Reinitialization may see the same transient malformed reads as cold boot.
     data[2] = 1;
@@ -152,6 +156,7 @@ int main(void)
     // Device and report descriptor reads share the same error budget.
     assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE && dev.failure == I2C_HID_F_IDENTITY);
     assert(dev.rdesc[9] != report[9]);
+    assert(dev.stats.bad_desc == 1 && dev.stats.bad_rdesc == 2);
 
     // With budget left, retry the report register without another reset.
     report[9]--;

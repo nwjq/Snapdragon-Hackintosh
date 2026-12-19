@@ -525,6 +525,16 @@ void SnapI2CHIDBus::publishIrqTelemetry(bool force)
              cfg,
              fIrqFallback ? fIrqFallback : "none");
     setProperty("X1EHidIrq", buf);
+    if (fDev) {
+        const auto &s = fDev->stats;
+        snprintf(buf, sizeof(buf),
+                 "addr=0x%02x state=%s failure=%s badDesc=%u badRdesc=%u transfersFailed=%u "
+                 "reinits=%u empty=%u bogus=%u rejected=%u heldNoData=%u dropped=%u",
+                 fCfg.address, i2c_hid_state_name(fDev->state), i2c_hid_failure_name(fDev->failure),
+                 s.bad_desc, s.bad_rdesc, s.transfer_errors, s.reinits, s.empty, s.bogus,
+                 s.bad_length + s.unknown_id + s.wrong_size, fHeldNoData, fPendingDrops);
+        setProperty("X1EHidBus", buf);
+    }
     char stepBuf[160];
     snprintf(stepBuf, sizeof(stepBuf),
              "n=%llu maxUs=%llu b250=%llu b500=%llu b1k=%llu b2k=%llu b2k+=%llu",
@@ -643,6 +653,8 @@ void SnapI2CHIDBus::step(bool fromIrq)
             if (fDev->consecutive_errors) {
                 fTimer->setTimeoutUS(wake);
             } else if (fAttention && attention(this)) {
+                if (fDev->input_stalled)
+                    ++fHeldNoData;
                 /* Only a productive FIFO warrants a fast follow-up. */
                 fTimer->setTimeoutUS(fDev->input_stalled ? fCfg.poll_us : 500u);
             } else {
@@ -665,7 +677,8 @@ void SnapI2CHIDBus::step(bool fromIrq)
 #endif
         }
     }
-    publishIrqTelemetry(false);
+    /* No timer will refresh a terminal failure after the normal 1 s throttle. */
+    publishIrqTelemetry(fDev->state == I2C_HID_S_FAILED);
 }
 
 #if SNAP_I2C_HID_LATENCY

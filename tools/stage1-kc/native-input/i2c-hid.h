@@ -136,6 +136,7 @@ enum i2c_hid_request_result {
 struct i2c_hid_stats {
     uint32_t polls, empty, bogus, reports, bad_length, unknown_id, wrong_size, identical;
     uint32_t transfer_errors, nacks, reinits, reset_retries, early_reports;
+    uint32_t bad_desc, bad_rdesc;    /* invalid reads, including those repaired by a retry */
     uint32_t outputs, requests, request_errors;
     uint32_t attention_skips, reset_acks, reset_without_attention;
     uint32_t oversize_inputs;        /* declared input reports longer than wMaxInputLength allows */

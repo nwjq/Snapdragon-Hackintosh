@@ -267,6 +267,10 @@ static int set_power(struct i2c_hid_dev *d, uint8_t state)
  * budget. Keep the published descriptors until both match byte for byte. */
 static uint32_t descriptor_error(struct i2c_hid_dev *d, uint32_t failure)
 {
+    if (d->state == I2C_HID_S_RDESC)
+        d->stats.bad_rdesc++;
+    else
+        d->stats.bad_desc++;
     if (d->init_errors < d->cfg.max_init_errors) {
         d->init_errors++;
         return d->cfg.init_retry_us;
