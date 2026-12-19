@@ -58,6 +58,22 @@ def inspect(manager):
         raise ValueError("incomplete UVC interfaces")
     print(f"{len(config)} bytes, {frames} advertised modes, {len(alts)} isochronous settings")
 
+    if "AcerCameraStatus" in manager:
+        status = manager["AcerCameraStatus"]
+        if status:
+            stages = {1: "set configuration", 2: "set probe", 3: "get probe",
+                      4: "probe parameters", 5: "commit", 6: "buffer allocation",
+                      7: "configure endpoint", 8: "set interface", 9: "transfer timeout"}
+            stage = stages.get(status, "transfer event")
+            raise ValueError(f"UVC stream test stopped at {stage} ({status:#x})")
+        good = manager["AcerCameraFrames"]
+        print(f'MJPEG markers: {good} frames, {manager["AcerCameraBytes"]} bytes, '
+              f'{manager["AcerCameraRejected"]} rejected, '
+              f'{manager["AcerCameraErrors"]} errors in {manager["AcerCameraPackets"]} events, '
+              f'{manager.get("AcerCameraSkipped", 0)} skipped')
+        if good < 8:
+            raise ValueError("fewer than eight MJPEG frames")
+
 
 if __name__ == "__main__":
     data = sys.stdin.buffer.read() if sys.argv[1:] == ["-"] else subprocess.check_output(

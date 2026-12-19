@@ -1080,37 +1080,103 @@
  static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
  static constexpr uint32_t kAppsSmmuBytes = 0x100000u; // 1 MiB (qcom,x1e80100-smmu-500)
 
-@@ -95,7 +103,7 @@
+@@ -93,9 +101,12 @@
+ };
+ static_assert(sizeof(XhciTrb) == 16, "XhciTrb must be 16 bytes");
 
++#define ACER_UVC_KERNEL
++#include "AcerUvc.h"
++
  // Self-contained raw xHCI probe (HCRST -> No-Op -> Enable Slot -> Address Device -> GET_DESCRIPTOR(18))
  // on a connected port to isolate whether 0xe00002ed comes from hardware/PHY/SMMU or AppleUSBXHCI config.
 -static void runRawXhciProbe(const X1EDwc3Desc &desc)
-+static void runRawXhciProbe(const X1EDwc3Desc &desc, IOService *camera = nullptr)
++static void runRawXhciProbe(const X1EDwc3Desc &desc, IOService *camera = nullptr, bool streamTest = false)
  {
      IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kXhciWindowBytes, kIODirectionInOut);
      if (!md) return;
-@@ -117,6 +125,11 @@
-
+@@ -118,15 +129,24 @@
      IOLog("[x1e-usb-probe] %s: hcs1=%#x hcs2=%#x hcc1=%#x(AC64=%u CSZ=%u) dbOff=%#x rtsOff=%#x scratch=%u\n",
            desc.name, hcs1, hcs2, hcc1, hcc1 & 1u, csz, dbOff, rtsOff, maxScratch);
-+
+
+-    // Allocate 64 KiB contiguous DMA pool (non-cacheable? Use normal WB RAM to test SMMU coherency!)
 +    if (camera) {
 +        camera->setProperty("AcerCameraHCS1", hcs1, 32);
 +        if (maxScratch > 7 || maxPorts != 1 || ((hcs1 >> 8) & 0x7ffu) != 1u) return;
 +    }
-
-     // Allocate 64 KiB contiguous DMA pool (non-cacheable? Use normal WB RAM to test SMMU coherency!)
++
++    // Align the larger isochronous event segment within a dedicated region.
++    const uint32_t poolSize = streamTest ? 3u * 65536u : 65536u;
      IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-@@ -210,7 +223,7 @@
-     // Wait up to 300 ms for USB3 port to auto-link (PED=1) or USB2 port to appear
-     for (int ms = 0; ms < 300; ms += 20) {
+         kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryPhysicallyContiguous,
+-        65536u, 0x0000000FFFFFF000ULL);
++        poolSize, 0x0000000FFFFFF000ULL);
+     if (!dma) { map->release(); return; }
+     uint8_t *v = reinterpret_cast<uint8_t *>(dma->getBytesNoCopy());
+     IOPhysicalAddress pa = dma->getPhysicalAddress();
+-    bzero(v, 65536u);
+-
++    bzero(v, poolSize);
++    const uint32_t eventOffset = streamTest ? 65536u + ((0u - uint32_t(pa)) & 0xffffu) : 0x2000u;
++    const uint32_t eventCount = streamTest ? 4096u : 64u;
++
++    IOBufferMemoryDescriptor *stream = nullptr;
+     // Layout inside 64 KiB DMA pool:
+     // +0x0000: DCBAA (4 KiB)
+     // +0x1000: Command Ring (4 KiB)
+@@ -139,7 +159,7 @@
+     // +0x8000: Scratchpad Array (4 KiB) + Scratchpad Pages (+0x9000..+0xF000, up to 7 pages)
+     uint64_t *dcbaa = reinterpret_cast<uint64_t *>(v + 0x0000);
+     XhciTrb *cmdRing = reinterpret_cast<XhciTrb *>(v + 0x1000);
+-    XhciTrb *evtRing = reinterpret_cast<XhciTrb *>(v + 0x2000);
++    XhciTrb *evtRing = reinterpret_cast<XhciTrb *>(v + eventOffset);
+     uint64_t *erst = reinterpret_cast<uint64_t *>(v + 0x3000);
+     uint8_t *inCtx = v + 0x5000;
+     XhciTrb *ep0Ring = reinterpret_cast<XhciTrb *>(v + 0x6000);
+@@ -164,11 +184,11 @@
+     mmioWrite64HiLo(base, capLen + 0x30u, pa + 0x0000u); // DCBAAP
+     mmioWrite64HiLo(base, capLen + 0x18u, (pa + 0x1000u) | 1ULL); // CRCR (RCS=1)
+
+-    erst[0] = pa + 0x2000u;
+-    erst[1] = 64ULL; // 64 TRBs
++    erst[0] = pa + eventOffset;
++    erst[1] = eventCount;
+     uint32_t ir0 = rtsOff + 0x20u;
+     mmioWrite32(base, ir0 + 0x08u, 1u); // ERSTSZ = 1
+-    mmioWrite64HiLo(base, ir0 + 0x18u, pa + 0x2000u); // ERDP
++    mmioWrite64HiLo(base, ir0 + 0x18u, pa + eventOffset); // ERDP
+     mmioWrite64HiLo(base, ir0 + 0x10u, pa + 0x3000u); // ERSTBA
+     mmioWrite32(base, ir0 + 0x00u, 2u); // IMAN.IE = 1
+
+@@ -185,8 +205,8 @@
+                 if ((ctrl & 1u) != evtCycle) break;
+                 XhciTrb copy = { e->param, e->status, ctrl };
+                 evtIdx++;
+-                if (evtIdx >= 64u) { evtIdx = 0; evtCycle ^= 1u; }
+-                mmioWrite64HiLo(base, ir0 + 0x18u, (pa + 0x2000u + evtIdx * 16u) | (1ULL << 3));
++                if (evtIdx >= eventCount) { evtIdx = 0; evtCycle ^= 1u; }
++                mmioWrite64HiLo(base, ir0 + 0x18u, (pa + eventOffset + evtIdx * 16u) | (1ULL << 3));
+                 uint32_t type = (copy.control >> 10) & 0x3fu;
+                 uint32_t cc = (copy.status >> 24) & 0xffu;
+                 IOLog("[x1e-usb-probe]   evt type=%u cc=%u slot=%u ep=%u param=%#llx sts=%#x\n",
+@@ -207,13 +227,14 @@
+     bool ok = waitEvent(33u, &ev, 200);
+     IOLog("[x1e-usb-probe] No-Op: %s (cc=%u)\n", ok ? "OK" : "TIMEOUT", (ev.status >> 24) & 0xffu);
+
+-    // Wait up to 300 ms for USB3 port to auto-link (PED=1) or USB2 port to appear
+-    for (int ms = 0; ms < 300; ms += 20) {
++    // USB2 connect status can lag Run/Stop after a warm reboot.
++    for (int ms = 0; ms < (camera ? 1200 : 300); ms += 20) {
          uint32_t p2 = (maxPorts >= 2u) ? mmioRead32(base, capLen + 0x410u) : 0u;
 -        if ((p2 & 3u) == 3u) break; // CCS=1 && PED=1
-+        if (camera || (p2 & 3u) == 3u) break; // CCS=1 && PED=1
++        if (camera ? (mmioRead32(base, capLen + 0x400u) & 1u) : ((p2 & 3u) == 3u)) break;
          IOSleep(20);
      }
 
-@@ -243,6 +256,7 @@
++    if (camera) IOSleep(100); // USB attach debounce
+     // Try USB2 port reset on port[1] if CCS=1 && PED=0
+     if (maxPorts >= 1u) {
+         uint32_t p1 = mmioRead32(base, capLen + 0x400u);
+@@ -243,6 +264,7 @@
          }
      }
 
@@ -1118,7 +1184,7 @@
      if (ok && targetPort > 0) {
          // 2. Enable Slot (type 9)
          cmdRing[cmdIdx++] = { 0, 0, (9u << 10) | 1u };
-@@ -270,21 +284,35 @@
+@@ -270,21 +292,52 @@
              __asm__ volatile("dsb sy" ::: "memory");
              mmioWrite32(base, dbOff, 0u);
              if (waitEvent(33u, &ev, 1000) && ((ev.status >> 24) & 0xffu) == 1u) {
@@ -1135,20 +1201,26 @@
 -                    IOLog("[x1e-usb-probe] GET_DESCRIPTOR: cc=%u bytes=%02x %02x %02x %02x %02x %02x %02x %02x VID:PID=%04x:%04x\n",
 -                          cc, dataBuf[0], dataBuf[1], dataBuf[2], dataBuf[3], dataBuf[4], dataBuf[5], dataBuf[6], dataBuf[7],
 -                          (unsigned)(dataBuf[8] | (dataBuf[9] << 8)), (unsigned)(dataBuf[10] | (dataBuf[11] << 8)));
-+                // EP0 only. No SET_CONFIGURATION or video streaming during boot.
 +                unsigned next = 0;
-+                auto readDescriptor = [&](uint8_t type, uint16_t length) {
-+                    if (!length || length > 4096 || next + 3 > 256) return false;
-+                    const uint64_t setup = (uint64_t(length) << 48) | (uint64_t(type) << 24) | 0x0680u;
-+                    bzero(dataBuf, length);
-+                    ep0Ring[next++] = {setup, 8u, (3u << 16) | (2u << 10) | (1u << 6) | 1u};
-+                    ep0Ring[next++] = {pa + 0x7000u, length, (1u << 16) | (3u << 10) | 1u};
-+                    ep0Ring[next++] = {0, 0, (4u << 10) | (1u << 5) | 1u};
++                auto control = [&](uint8_t bm, uint8_t request, uint16_t value,
++                                   uint16_t index, uint16_t length) {
++                    if (length > 4096 || next + 3 > 256) return false;
++                    const uint64_t setup = (uint64_t(length) << 48) | (uint64_t(index) << 32) |
++                        (uint64_t(value) << 16) | (uint64_t(request) << 8) | bm;
++                    const bool in = (bm & 0x80) != 0;
++                    const uint32_t trt = length ? (in ? 3u : 2u) : 0u;
++                    if (in) bzero(dataBuf, length);
++                    ep0Ring[next++] = {setup, 8u, (trt << 16) | (2u << 10) | (1u << 6) | 1u};
++                    if (length)
++                        ep0Ring[next++] = {pa + 0x7000u, length, (uint32_t(in) << 16) | (3u << 10) | 1u};
++                    ep0Ring[next++] = {0, 0, (uint32_t(!in) << 16) | (4u << 10) | (1u << 5) | 1u};
 +                    __asm__ volatile("dsb sy" ::: "memory");
 +                    mmioWrite32(base, dbOff + slotId * 4u, 1u);
 +                    return waitEvent(32u, &ev, 2000) && (ev.status >> 24) == 1u &&
-+                           (ev.control >> 24) == slotId && ((ev.control >> 16) & 31u) == 1u &&
-+                           dataBuf[1] == type;
++                           (ev.control >> 24) == slotId && ((ev.control >> 16) & 31u) == 1u;
++                };
++                auto readDescriptor = [&](uint8_t type, uint16_t length) {
++                    return control(0x80, 6, type << 8, 0, length) && dataBuf[1] == type;
 +                };
 +                if (readDescriptor(1, 18) && dataBuf[0] == 18) {
 +                    const unsigned vendor = dataBuf[8] | (dataBuf[9] << 8);
@@ -1159,8 +1231,19 @@
 +                        readDescriptor(2, 9) && dataBuf[0] == 9) {
 +                        const uint16_t total = dataBuf[2] | (dataBuf[3] << 8);
 +                        if (total >= 9 && readDescriptor(2, total) && dataBuf[0] == 9 &&
-+                            (dataBuf[2] | (dataBuf[3] << 8)) == total)
++                            (dataBuf[2] | (dataBuf[3] << 8)) == total) {
 +                            camera->setProperty("AcerCameraConfig", dataBuf, total);
++                            if (streamTest && total == 1149 && targetSpeed == 3) {
++                                unsigned status = acerUvcStream(camera, dataBuf, control, waitEvent, base,
++                                    dbOff, slotId, ctxSize, v, pa, stream);
++                                camera->setProperty("AcerCameraStatus", status, 32);
++                                // USB reset ends the alternate setting even if a transfer failed.
++                                uint32_t port = capLen + 0x400u;
++                                mmioWrite32(base, port, (mmioRead32(base, port) & 0x0E000200u) | 16u);
++                                for (unsigned n = 0; n < 100 && (mmioRead32(base, port) & 16u); ++n)
++                                    IOSleep(1);
++                            }
++                        }
 +                    }
                  } else {
 -                    IOLog("[x1e-usb-probe] GET_DESCRIPTOR: TIMEOUT!\n");
@@ -1168,18 +1251,21 @@
                  }
              } else {
                  IOLog("[x1e-usb-probe] Address Device failed: cc=%u\n", (ev.status >> 24) & 0xffu);
-@@ -295,7 +323,9 @@
+@@ -295,7 +348,12 @@
      // Halt cleanly before handing over to AppleUSBXHCI
      mmioWrite32(base, capLen + 0x00u, 0u);
      for (int i = 0; i < 50 && !(mmioRead32(base, capLen + 0x04u) & 1u); i++) IOSleep(1);
 -    dma->release();
 +    // Never return DMA memory while the controller can still write it.
-+    if (mmioRead32(base, capLen + 0x04u) & 1u) dma->release();
++    if (mmioRead32(base, capLen + 0x04u) & 1u) {
++        OSSafeReleaseNULL(stream);
++        dma->release();
++    }
 +    else IOLog("[x1e-usb-probe] controller still active, retaining DMA pool\n");
      map->release();
  }
 
-@@ -313,13 +343,14 @@
+@@ -313,13 +371,14 @@
  //   - USB2 (port[1], index 0): write LWS=1, PLS=15 (Resume), wait 20 ms, then LWS=1, PLS=0 (U0)
  static void usbU3GuardianThread(void *, wait_result_t)
  {
@@ -1199,7 +1285,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
              kControllers[i].phys, kXhciWindowBytes, kIODirectionInOut);
          if (!md) continue;
-@@ -332,52 +363,58 @@
+@@ -332,52 +391,58 @@
      }
 
      for (;;) {
@@ -1270,7 +1356,7 @@
              }
          }
          IOSleep(5);
-@@ -561,6 +598,8 @@
+@@ -561,6 +626,8 @@
      bool initWithController(const X1EDwc3Desc &desc);
      void free() override;
 
@@ -1279,7 +1365,7 @@
      IOReturn getInterruptType(int source, int *interruptType) override;
      IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon) override;
      IOReturn unregisterInterrupt(int source) override;
-@@ -630,7 +669,7 @@
+@@ -630,7 +697,7 @@
      // Expose 3 PCI-Messaged (MSI) edge-triggered interrupt sources (IR[0]=primary, IR[1]=io, IR[2]=isoch)
      // so AppleUSBXHCI binds ioFilterInterrupt/ioInterrupt directly to source 1 instead of stalling IR[1]
      // until the 2.048 s MFINDEX Wrap event fires on IR[0].
@@ -1288,7 +1374,7 @@
          return kIOReturnNoInterrupt;
      *interruptType = 0x00010000; // kIOInterruptTypePCIMessaged | kIOInterruptTypeEdge
      return kIOReturnSuccess;
-@@ -638,7 +677,7 @@
+@@ -638,7 +705,7 @@
 
  IOReturn X1EUsbXhciNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon)
  {
@@ -1297,7 +1383,7 @@
          return kIOReturnNoInterrupt;
      if (fIrq[source].handler)
          return kIOReturnNoResources;
-@@ -718,7 +757,7 @@
+@@ -718,7 +785,7 @@
      }
 
      while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
@@ -1306,7 +1392,7 @@
              if (__atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) && fIrq[s].handler) {
                  bool fire = true;
                  if (base && rtsOff >= 0x20u) {
-@@ -857,6 +896,22 @@
+@@ -857,6 +924,22 @@
      {
          auto *shared = x1ePlatformShared();
          const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
@@ -1329,7 +1415,7 @@
          if (mode && client == this && buffer && request.bmRequestType == 0x80 &&
              request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
              request.wLength == 8 && isMonitorPort()) {
-@@ -870,14 +925,14 @@
+@@ -870,14 +953,14 @@
          return IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout);
      }
 
@@ -1348,7 +1434,7 @@
          result = hub->deviceRequest(hub, resume, static_cast<void *>(nullptr), actual, 500);
          if (result) {
              IOLog("X1EUsbTouch: resume failed %x\n", result);
-@@ -889,7 +944,7 @@
+@@ -889,7 +972,7 @@
              if (result || actual != 4 || !(data[0] & 4u)) break;
              IOSleep(10);
          }
@@ -1357,7 +1443,7 @@
                data[0], data[1], data[2], result);
      }
 
-@@ -1159,7 +1214,8 @@
+@@ -1159,7 +1242,8 @@
      {
          const auto *shared = x1ePlatformShared();
          const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
@@ -1367,7 +1453,7 @@
              if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
          }
          return AppleUSBXHCI::opaque299_226219(speed, address, flags);
-@@ -1262,6 +1318,31 @@
+@@ -1262,6 +1346,31 @@
  };
  OSDefineMetaClassAndStructors(X1EUsbManager, IOService)
 
@@ -1399,7 +1485,7 @@
  void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
  {
      X1EUsbManager *self = static_cast<X1EUsbManager *>(arg);
-@@ -1277,6 +1358,10 @@
+@@ -1277,6 +1386,10 @@
  #endif
          self->logUsbDiagnostics(tags[i]);
      }
@@ -1410,7 +1496,7 @@
      self->release();
  }
 
-@@ -1287,6 +1372,7 @@
+@@ -1287,6 +1400,7 @@
 
      // 1. Live xHCI controller state (USBCMD, USBSTS, DCBAAP, PORTSC)
      for (const auto &desc : kControllers) {
@@ -1418,7 +1504,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kXhciWindowBytes, kIODirectionInOut);
          if (!md) continue;
          IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
-@@ -1394,6 +1480,22 @@
+@@ -1394,6 +1508,22 @@
                        pid ? pid->unsigned32BitValue() : 0u,
                        prod ? prod->getCStringNoCopy() : "?",
                        e->getName());
@@ -1441,17 +1527,18 @@
                  usbCount++;
              }
              it->release();
-@@ -1429,6 +1531,9 @@
+@@ -1429,6 +1559,10 @@
      if (!IOService::start(provider))
          return false;
 
 +    uint32_t camera = 0;
 +    PE_parse_boot_argn("acer-uvc", &camera, sizeof(camera));
-+    acerCameraEnabled = camera == 1 || camera == 2;
++    const bool probeCamera = camera == 2 || camera == 3;
++    acerCameraEnabled = camera == 1 || probeCamera;
      uint32_t enableHost = 1;
      uint32_t touchMode = 0;
      PE_parse_boot_argn("x1e-ets", &touchMode, sizeof(touchMode));
-@@ -1447,15 +1552,16 @@
+@@ -1447,15 +1581,16 @@
      PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
      IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
 
@@ -1471,7 +1558,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
          if (!md) {
              IOLog("[x1e-usb] %s @ %#llx: IOMemoryDescriptor failed\n", desc.name, (unsigned long long)desc.phys);
-@@ -1546,7 +1652,20 @@
+@@ -1546,7 +1681,20 @@
 
      // Pass 2: enable Stage-1 Write-Back Inner-Shareable identity SMMU context for all halted USB controllers
      if (enableHost && enableSmmu && validCount > 0) {
@@ -1479,21 +1566,21 @@
 +        const bool ready = setupUsbSmmuCoherency(validSids, validCount);
 +        // The dedicated USB2 controller has one event ring. Probe it without
 +        // registering the three-interrupter host driver or touching the hub.
-+        if (ready && camera == 2) {
++        if (ready && probeCamera) {
 +            for (unsigned i = 0; i < kControllerCount; ++i)
 +                if (validMask[i] && kControllers[i].phys == 0x0A200000ULL)
-+                    runRawXhciProbe(kControllers[i], this);
++                    runRawXhciProbe(kControllers[i], this, camera == 3);
 +        }
 +    }
 +
-+    if (camera == 2) {
++    if (probeCamera) {
 +        acerCameraEnabled = false;
 +        for (unsigned i = 0; i < kControllerCount; ++i)
 +            if (skipCamera(kControllers[i])) validMask[i] = false;
      }
 
      // Pass 2.5: optional raw xHCI probe (default off now that hardware+SMMU are verified)
-@@ -1561,7 +1680,7 @@
+@@ -1561,7 +1709,7 @@
          }
      }
 
