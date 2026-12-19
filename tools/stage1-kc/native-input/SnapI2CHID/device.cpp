@@ -47,6 +47,8 @@ IOReturn SnapI2CHIDDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) 
         fDescriptor->getBytesNoCopy(), fDescriptor->getLength(), kIODirectionOutIn);
     if (!md)
         return kIOReturnNoMemory;
+    hid_kbd_fix_ite_range(fVendor, fProductID, static_cast<uint8_t *>(md->getBytesNoCopy()),
+                          fDescriptor->getLength());
     *descriptor = md;
     return kIOReturnSuccess;
 }

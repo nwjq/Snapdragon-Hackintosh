@@ -53,6 +53,8 @@ clang -std=c11 tools/acer-sfa14-11/test-ptp.c tools/stage1-kc/native-input/hid-p
 hid=tools/stage1-kc/native-input
 clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-hid-init.c "$hid/i2c-hid.c" "$hid/hid-rdesc.c" -o "$out/test-hid-init"
 "$out/test-hid-init"
+clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-keyboard.c "$hid/hid-keyboard.c" -o "$out/test-keyboard"
+"$out/test-keyboard"
 if [[ "${X1E_TRACKPAD_TEST:-0}" == 1 ]]; then
   clang -std=c11 -c "$hid/hid-ptp.c" -o "$out/test-hid-ptp.o"
   clang -std=c11 -c "$hid/hid-mt2.c" -o "$out/test-hid-mt2.o"

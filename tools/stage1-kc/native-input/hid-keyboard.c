@@ -4,6 +4,24 @@
 
 #include <string.h>
 
+/* The SFA14-11's six-key array declares usages through 0xdd but limits
+ * values to 0x65. Match that array only, including the report ID and size.
+ * The native translator already accepts the full usage range. */
+void hid_kbd_fix_ite_range(uint16_t vendor, uint16_t product, uint8_t *desc, uint32_t len)
+{
+    if (vendor != 0x048d || product != 0x8987 || len != 176 || !desc)
+        return;
+    if (desc[6] != 0x85 || desc[7] != HID_KBD_REPORT_KEYS)
+        return;
+    static const uint8_t array[] = {
+        0x95, 6, 0x75, 8, 0x15, 0, 0x25, 0x65,    /* six bytes, logical 0..101 */
+        0x05, 7, 0x19, 0, 0x29, HID_KBD_MAX_KEY,  /* keyboard usages 0..221 */
+        0x81, 0                                  /* Input (Data, Array, Absolute) */
+    };
+    if (!memcmp(desc + 48, array, sizeof(array)))
+        desc[55] = HID_KBD_MAX_KEY;
+}
+
 static int held(const uint8_t keys[6], uint8_t usage)
 {
     for (unsigned i = 0; i < 6; i++)
