@@ -26,11 +26,22 @@ sub awdl {
     return "awdl=$sync active=$active peers=$peers";
 }
 
+# An address may survive while the radio is still scanning. Include the
+# driver scan counter and last error without logging the network identity.
+sub station {
+    my ($line) = `/usr/sbin/sysctl -b debug.x1e_wifi_stats` =~ /^station: (.*)$/m;
+    return 'no station' unless defined $line && $line =~ /^(stage=\d+ state=\d+ freq=\d+)\b/;
+    my $state = $1;
+    $state .= " $1" if $line =~ /\b(scans=\d+)\b/;
+    $state .= " $1" if $line =~ /\b(err=-?\d+)\b/;
+    return $state;
+}
+
 my ($gateway) = `/usr/sbin/ipconfig getoption en0 router` =~ /(\d+\.\d+\.\d+\.\d+)/;
 die "need a default route and IPv4 gateway on en0\n" unless $gateway && routed();
 my $before = wake();
 my $start = time;
-print "armed\n", "before ", awdl(), "\n";
+print "armed\n", "before ", station(), " ", awdl(), "\n";
 my $t;
 while (1) {
     $t = wake();
@@ -42,9 +53,9 @@ sub note { printf "%07.3f %s\n", time - $t, $_[0] }
 note('running');
 
 # Probe independently. Waiting for the first ping would bias the HTTPS time.
-# A reconnect after AirDrop took ~55 s. Keep both probes running that long
-# only when necessary, and keep sampling the radio until HTTPS completes.
-my $deadline = $t + 75;
+# After a 94 s sleep the first new association took ~97 s. Keep probing
+# until a request succeeds or the two-minute observation window ends.
+my $deadline = $t + 120;
 my $ping = fork() // die "fork: $!";
 if (!$ping) {
     while (time < $deadline) {
@@ -82,9 +93,9 @@ while (time - $t < 32 || !defined $success) {
         die "waitpid: $!" if $pid < 0 && !$!{EINTR};
         $success = $? == 0 if $pid == $http;
     }
-    my ($line) = `/usr/sbin/sysctl -b debug.x1e_wifi_stats` =~ /station: (stage=\d+ state=\d+ freq=\d+)/;
+    my $line = station();
     my $ip = length(`/usr/sbin/ipconfig getifaddr en0 2>/dev/null`) ? 1 : 0;
-    my $msg = ($line // 'no station') . " address=$ip route=" . routed() . " " . awdl();
+    my $msg = "$line address=$ip route=" . routed() . " " . awdl();
     note($msg) if $last ne $msg;
     $last = $msg;
     sleep 0.15;
