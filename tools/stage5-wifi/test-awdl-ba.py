@@ -32,10 +32,11 @@ struct nw_awdl_runtime {
     struct nw_awdl_ba_rx_event ba_rx_q[8];
     uint32_t ba_rx_count, ba_rx_tail, ba_rx_head, hwdp_bw_mhz;
     uint64_t hwdp_coex_hold_until_ms;
+    uint8_t ba_next_token;
     bool tx_kick;
 };
 static struct nw_awdl_runtime runtime, *g_awdl_rt = &runtime;
-static struct { unsigned peers, ba_resp_rx, ba_req_rx, ba_resp_tx; } g_awdl_dp_stats;
+static struct { unsigned peers, ba_resp_rx, ba_req_rx, ba_resp_tx, ba_req_tx; } g_awdl_dp_stats;
 static uint8_t nw_awdl_default_bssid[6] = {0x44,0x55};
 static int g_awdl_lock, setups, failure, replies;
 static uint64_t clock_ms = 100;
@@ -71,6 +72,18 @@ static void drain(void) {
     awdl_hwdp_drain_ba_events(&runtime, &ops, NULL);
     assert(!g_awdl_lock && !runtime.ba_rx_count);
 }
+static void request(const uint8_t da[6]) {
+    struct nw_awdl_runtime *rt = &runtime;
+    const struct nw_awdl_hw_dp_ops *dp_ops = &ops;
+    void *dp_ctx = NULL;
+    struct { bool connected; unsigned home_freq_mhz; } coex = {false, 0};
+    unsigned dp_freq = 5745;
+    uint8_t *self_mac = rt->proto.self_mac;
+    uint64_t step_us = clock_ms * 1000;
+""" + extract("            lx_shared_spin_lock(&g_awdl_lock);\n            int pidx = awdl_hwdp_find_peer(rt, da);",
+              "            int txrc = dp_ops->tx_data(") + r"""
+    assert(!g_awdl_lock);
+}
 int main(void) {
     uint8_t frame[33], peer[6] = {2, 4};
     runtime.proto.enabled = true;
@@ -93,18 +106,30 @@ int main(void) {
         assert(slot->ba_rx_ok && last[27] == 0 && last[29] == 14 && last[30] == 8);
     }
     assert(setups == 2 && replies == 3);
-    slot->ba_tx_sent = 1;
-    slot->ba_tx_token = 8;
-    slot->ba_tx_last_ms = clock_ms;
+    uint8_t missing[6] = {2, 5};
+    request(missing);
+    assert(!g_awdl_dp_stats.ba_req_tx);
+    runtime.ba_next_token = 255;
+    request(peer);
+    assert(slot->ba_tx_token == 1 && last[26] == 1);
+    clock_ms += 299;
+    request(peer);
+    assert(g_awdl_dp_stats.ba_req_tx == 1);
+    ++clock_ms;
+    request(peer);
+    assert(g_awdl_dp_stats.ba_req_tx == 2 && slot->ba_tx_token == 2);
     for (int attempt = 0; attempt < 5; ++attempt) {
         awdl_build_addba_action(frame, runtime.proto.self_mac, peer, nw_awdl_default_bssid,
-                                1, attempt == 0 ? 7 : 8, attempt == 1 ? 37 : 0,
+                                1, attempt == 0 ? 1 : 2, attempt == 1 ? 37 : 0,
                                 attempt == 2 ? 3 : 0, 64, 0, 1);
         slot->kickout_pending = attempt == 3;
         nw_awdl_ba_rx_hook(frame, 33, 5745);
         drain();
         assert(slot->ba_tx_ok == (attempt == 4));
     }
+    clock_ms += 300;
+    request(peer);
+    assert(g_awdl_dp_stats.ba_req_tx == 2);
     slot->ba_tx_ok = 0;
     nw_awdl_ba_rx_hook(frame, 33, 5745);
     clock_ms += 401;
@@ -119,4 +144,4 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run([ath.CLANG, "-std=gnu11", "-Wall", "-Werror", "-fsanitize=address,undefined",
                     "-x", "c", "-", "-o", binary], input=mock, text=True, check=True)
     subprocess.run([binary], check=True)
-print("PASS AWDL ADDBA fields, lock scope, duplicate, rejection, token, TID, kickout and expiry")
+print("PASS AWDL ADDBA fields, lock scope, duplicate, rejection, missing peer, retry, token, TID, kickout and expiry")

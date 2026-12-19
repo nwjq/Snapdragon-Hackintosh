@@ -26,7 +26,6 @@ OBJ = ROOT / "build/ath12k/obj"
 CLANG = os.environ.get("CLANG", "clang-23")
 AWDL_UNIT = "src/nw_awdl_bridge.c"
 WMI_UNIT = "ath12k:wmi.c"
-AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 
 resource = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).strip()
@@ -85,7 +84,14 @@ def job(line):
 
 
 def patched_bridge(source):
-    return source.read_text()
+    # Patch the prepared tree in memory so repeated builds use the same input.
+    result = subprocess.run(
+        ["patch", "-s", "-f", "-F0", "-r", os.devnull, "-o", "-", source, AWDL_SESSION],
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        raise ValueError(f"cannot apply {AWDL_SESSION.name}: {result.stderr.strip()}")
+    return result.stdout
 
 
 def scan_priority_source(source):
@@ -186,7 +192,7 @@ def unit_signature(source, extra):
     digest = hashlib.sha256()
     digest.update(json.dumps([CLANG, *extra, *FLAGS]).encode())
     digest.update(subprocess.check_output([CLANG, "--version"]))
-    patches = (AWDL_FIX, AWDL_SESSION) if source == SRC / AWDL_UNIT else ()
+    patches = (AWDL_SESSION,) if source == SRC / AWDL_UNIT else ()
     for path in (source, *patches, Path(__file__)):
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()

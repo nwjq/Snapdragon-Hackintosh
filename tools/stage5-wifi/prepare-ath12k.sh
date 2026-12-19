@@ -6,7 +6,8 @@
 # only carries our changes as a patch against a pinned upstream commit:
 #   patches/drivers/Ath12kWifi-x1e-overlay.patch  (AWDL / AirDrop engine, WCN7850 datapath and RX fixes,
 #                                                  cfg80211 control, tests; against UniXNU/Ath12kWifi 61c3fac)
-# The three Ath12kWifi-awdl-*.patch files are applied later by build-ath12k-objs.py, not here.
+# build-ath12k-objs.py applies the AWDL BA session patch to the prepared bridge at compile time.
+# The pinned overlay already includes the first-request deadline and ICMPv6 wake changes.
 #
 # Usage: tools/stage5-wifi/prepare-ath12k.sh [--force]
 #   --force  delete an existing build/ath12k/src first (its deps/ and out/ are rebuilt too)
