@@ -14,7 +14,7 @@
 
 沿用已准备的 Xcode、Python 3、DroidVM、refs、legacy DEVELOPMENT 内核和段布局，以及对应 26C62 的 `build/efi/kc-x1e.macho.trustcache`。Ath12kWifi 使用 `61c3fac` 和仓库补丁，准备步骤见 [prepare-ath12k.sh](../../tools/stage5-wifi/prepare-ath12k.sh)。已生成的驱动对象会复用。
 
-将 `DVM_DIR`、`X1E_MACHINE_ENV`、`X1E_QCOM_FW_DIR`、`X1E_WIFI_FW_DIR` 设为绝对路径，分别指向 DroidVM、本机配置、含宏碁子目录的 Qualcomm 固件目录和含 amss.bin、m3.bin、board-2.bin 的无线固件目录。磁盘写入仅适用于已核对的 APFS 和 iSC 分区边界。
+将 `DVM_DIR`、`X1E_MACHINE_ENV`、`X1E_QCOM_FW_DIR`、`X1E_WIFI_FW_DIR` 设为绝对路径，分别指向 DroidVM、本机配置、含宏碁子目录的 Qualcomm 固件目录和含 amss.bin、m3.bin、board-2.bin 的无线固件目录。磁盘写入限于已核对的 APFS、iSC 和下文所述的 ACERLOCAL 分区。
 
 时间修复要求重新编译应用了仓库补丁的 DarwinBoot 和 ArmDTPlatform，并重新链接分段内核。只换启动菜单不会生效。构建引导程序见 [build-unixnu-efi.sh](../../tools/build-unixnu-efi.sh)。默认从 `build/efi/DarwinBoot.efi` 读取，也可用 `ACER_DARWINBOOT` 指定编译产物。
 
@@ -39,6 +39,14 @@
 **内置启动卷 ACERLOCAL。** 原驱动只放行 APFS 和 iSC。FAT32 卷显示可写，刚写入的文件能通过校验，重新挂载后却消失。宏碁补丁在上述两个分区匹配后，单独放行 GPT 第四项中类型、名称和起止扇区都与本机布局一致的 16 GiB 启动卷。EFI 系统分区和 GPT 仍不可写。
 
 实机用重定向写入 93,011,968 字节的内核副本，执行 `sync`，再用 `mv` 改名并再次 `sync`。新建文件和覆盖已有文件各重启一次，重启后 SHA-256 与原件一致，逐字节比较通过。两轮都使用临时文件。普通 `cp` 在 `fchmod` 阻塞，手动卸载也会卡住。更新时用数据流写入临时文件，核对后替换，重启读回。
+
+**启动卷按需挂载。** 自动挂载 ACERLOCAL 后，`mds` 和 `dirhelper` 都在 `fchown` 阻塞，打开的目录分别位于启动卷的 Spotlight 索引和废纸篓。相同的权限操作在 APFS 临时文件上可完成。仅在宏碁的 `/etc/fstab` 增加以下一行。保留已有条目。
+
+```fstab
+LABEL=ACERLOCAL none auto rw,noauto 0 0
+```
+
+重启后核对 `mount` 不含该卷，两个进程均不再阻塞。按卷 UUID 配合 `msdos` 的写法在此系统上仍会自动挂载。该设置只影响 macOS 运行期间的挂载，固件仍能读取启动文件。
 
 [在线扩容工具](../../tools/acer-sfa14-11/grow-apfs.m)适用于这台机器的 26C62 原始镜像和既定 p2 边界。控制端在仓库根目录构建。
 
