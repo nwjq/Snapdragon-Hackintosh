@@ -328,10 +328,7 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
         /* Unconditional barrier under leaf gGeniBusLock: wait for any in-flight request()
          * to finish GENI I2C before sleep, drain asserted attention, and discard pre-sleep reports. */
         GeniBusLockGuard busGuard;
-        if (self->fDev && self->fAttention && attention(self)) {
-            for (int i = 0; i < 4 && attention(self); i++)
-                (void)i2c_hid_step(self->fDev);
-        }
+        (void)i2c_hid_drain(self->fDev);
         self->fPendingCount = 0;
     }
     return kIOReturnSuccess;
@@ -343,10 +340,7 @@ IOReturn SnapI2CHIDBus::gatedPostWake(OSObject *owner, void *, void *, void *, v
     __atomic_store_n(&self->fSystemSuspended, false, __ATOMIC_RELEASE);
     {
         GeniBusLockGuard busGuard;
-        if (self->fDev && self->fAttention && attention(self)) {
-            for (int i = 0; i < 4 && attention(self); i++)
-                (void)i2c_hid_step(self->fDev);
-        }
+        (void)i2c_hid_drain(self->fDev);
     }
     self->flushPendingReports();
     if (self->fTimer && !__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE))
@@ -587,11 +581,8 @@ void SnapI2CHIDBus::step(bool fromIrq)
     {
         GeniBusLockGuard busGuard;
         const uint64_t stepT0 = ioNowUs(this);
-        wake = i2c_hid_step(fDev);
-        if (fIrqActive && fDev->state == I2C_HID_S_RUNNING && wake != I2C_HID_NO_WAKE) {
-            for (uint32_t extra = 0; extra < 3u && attention(this); extra++)
-                wake = i2c_hid_step(fDev);
-        }
+        wake = fIrqActive && fDev->attention && fDev->state == I2C_HID_S_RUNNING
+            ? i2c_hid_drain(fDev) : i2c_hid_step(fDev);
         const uint64_t stepT1 = ioNowUs(this);
         if (stepT1 >= stepT0) {
             const uint64_t dtUs = stepT1 - stepT0;
@@ -634,7 +625,9 @@ void SnapI2CHIDBus::step(bool fromIrq)
     }
     if (wake != I2C_HID_NO_WAKE) {
         if (fDev->state == I2C_HID_S_RUNNING && fIrqActive) {
-            if (fAttention && attention(this)) {
+            if (fDev->consecutive_errors) {
+                fTimer->setTimeoutUS(wake);
+            } else if (fAttention && attention(this)) {
                 /* FIFO still asserting attention: drain quickly before re-arming level IRQ. */
                 fTimer->setTimeoutUS(500u);
             } else {

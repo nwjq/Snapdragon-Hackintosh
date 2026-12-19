@@ -531,6 +531,22 @@ uint32_t i2c_hid_step(struct i2c_hid_dev *d)
     }
 }
 
+uint32_t i2c_hid_drain(struct i2c_hid_dev *d)
+{
+    if (!d || d->state != I2C_HID_S_RUNNING || !d->attention)
+        return I2C_HID_NO_WAKE;
+
+    uint32_t wake = d->cfg.poll_us;
+    for (unsigned i = 0; i < 4 && d->attention(d->attention_ctx); i++) {
+        wake = step_running(d);
+        /* A held GPIO after a NACK must not spend the retry budget in one
+         * interrupt, or run DESC / POWER_ON before the reinit delay. */
+        if (d->state != I2C_HID_S_RUNNING || d->consecutive_errors)
+            break;
+    }
+    return wake;
+}
+
 int i2c_hid_run(struct i2c_hid_dev *d)
 {
     if (!d || d->state != I2C_HID_S_READY)

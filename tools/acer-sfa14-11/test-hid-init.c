@@ -8,7 +8,9 @@ static uint8_t data[I2C_HID_DESC_BYTES] = {
     30,0, 0,1, 176,0, 2,0, 3,0, 32,0, 4,0, 8,0, 5,0, 6,0, 0xc6,0xff, 0xff,0xff
 };
 static uint8_t report[] = {5,1,9,6,0xa1,1,5,7,9,4,0x75,1,0x95,1,0x81,2,0xc0};
-static unsigned int reads, selected;
+static unsigned int reads, selected, input_reads;
+static int pending;
+static int asserted(void *ctx) { (void)ctx; return pending != 0; }
 int geni_i2c_write(struct geni_i2c *c, uint8_t addr, const uint8_t *p, uint32_t n, int stretch)
 {
     assert(c && addr == 0x3a && stretch && n == 2 && (p[0] == 1 || p[0] == 2) && !p[1]);
@@ -17,6 +19,17 @@ int geni_i2c_write(struct geni_i2c *c, uint8_t addr, const uint8_t *p, uint32_t 
 }
 int geni_i2c_read(struct geni_i2c *c, uint8_t addr, uint8_t *p, uint32_t n)
 {
+    if (n == 32) {
+        input_reads++;
+        if (pending < 0)
+            return GENI_I2C_NACK;
+        assert(pending > 0);
+        --pending;
+        p[0] = 3;
+        p[1] = 0;
+        p[2] = pending & 1;
+        return 0;
+    }
     assert(c && addr == 0x3a && (selected == 1 ? n == sizeof(data) : n == sizeof(report)));
     memcpy(p, selected == 1 ? data : report, n);
     reads++;
@@ -71,6 +84,30 @@ int main(void)
     report[16] = 0xc0;
     assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE);
     assert(dev.have_rdesc && dev.state == I2C_HID_S_READY && dev.init_errors == 0);
+    // A stuck attention line during IRQ, sleep or wake must not skip delays.
+    i2c_hid_set_attention(&dev, asserted, NULL);
+    assert(i2c_hid_run(&dev) == I2C_HID_R_OK);
+    assert(i2c_hid_drain(&dev) == cfg.poll_us && !input_reads);
+    // A successful burst after a NACK clears the error streak and drains the FIFO.
+    pending = -1;
+    assert(i2c_hid_drain(&dev) == cfg.poll_us && dev.consecutive_errors == 1);
+    pending = cfg.max_reads_per_tick + 1;
+    assert(i2c_hid_drain(&dev) == cfg.poll_us && pending == 0);
+    assert(dev.stats.reports == cfg.max_reads_per_tick + 1 && !dev.consecutive_errors);
+
+    input_reads = 0;
+    pending = -1;
+    for (unsigned i = 1; i < cfg.max_consecutive_errors; i++) {
+        assert(i2c_hid_drain(&dev) == cfg.poll_us && input_reads == i);
+        assert(dev.state == I2C_HID_S_RUNNING && dev.consecutive_errors == i);
+    }
+    unsigned before = reads;
+    assert(i2c_hid_drain(&dev) == cfg.init_retry_us);
+    assert(dev.state == I2C_HID_S_DESC && input_reads == cfg.max_consecutive_errors);
+    assert(i2c_hid_drain(&dev) == I2C_HID_NO_WAKE && reads == before);
+    assert(!i2c_hid_step(&dev) && reads == before + 1);
+    assert(dev.state == I2C_HID_S_POWER_ON && i2c_hid_drain(&dev) == I2C_HID_NO_WAKE);
+
     dev.state = I2C_HID_S_RDESC;
     report[9]++;
     assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE && dev.failure == I2C_HID_F_IDENTITY);

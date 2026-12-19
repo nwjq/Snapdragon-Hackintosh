@@ -180,6 +180,8 @@ void i2c_hid_set_attention(struct i2c_hid_dev *d, i2c_hid_attention_fn fn, void 
 /* Advance one step. Returns microseconds until the next call, or
  * I2C_HID_NO_WAKE in READY (publish, then i2c_hid_run), FAILED and OFF. */
 uint32_t i2c_hid_step(struct i2c_hid_dev *d);
+/* Drain an asserted input line only. Never advance reset or init timers. */
+uint32_t i2c_hid_drain(struct i2c_hid_dev *d);
 int i2c_hid_run(struct i2c_hid_dev *d);
 /* Stop polling; sends nothing to the device. */
 void i2c_hid_stop(struct i2c_hid_dev *d);
