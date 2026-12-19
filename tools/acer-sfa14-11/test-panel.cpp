@@ -63,8 +63,22 @@ int main()
         assert(area.w == presets[i].w && area.h == presets[i].h);
         assert((area.h - 1) * largest.stride() + area.stride() <= largest.h * largest.stride());
         assert(copyArea(i, native).w == native.w && copyArea(i, native).h == native.h);
+        assert(scanRows(0, area.h, area.h).end == height);
+        assert(scanRows(area.h, largest.h, area.h).end == 0);
+        // For every physical line both contributing source rows must cover it.
+        const auto step = (uint64_t(area.w) << 21) / width;
+        for (unsigned line = 0; line < height; ++line) {
+            const unsigned row = (step * line) >> 21;
+            for (unsigned y : {row, row + 1}) {
+                if (y >= area.h) continue;
+                auto visible = scanRows(y, y + 1, area.h);
+                assert(visible.first <= line && line < visible.end && visible.end <= height);
+            }
+        }
     }
     assert(copyArea(UINT32_MAX, largest).w == largest.w && copyArea(presetCount, largest).h == largest.h);
+    assert(scanRows(35, 36, height).first == 35 && scanRows(35, 36, height).end == 36);
+    assert(!scanRows(5, 5, 0).end && !scanRows(5, 4, 1430).end);
     const auto saved = mdp;
     assert(configure(mdp.data(), largest, hidpi.stride(), true) && mdp == saved);
     mdp = initial;

@@ -24,6 +24,22 @@ constexpr Canvas copyArea(unsigned index, Canvas source) {
     return index < presetCount && source.w == largest.w && source.h == largest.h
         ? presets[index] : source;
 }
+// The DPU line counter is in panel rows. Map [first, end) from the active
+// VIG source, including the preceding bilinear tap and rounding outwards.
+struct Rows { unsigned first, end; };
+constexpr Rows scanRows(unsigned first, unsigned end, unsigned sourceHeight) {
+    if (first >= end || first >= sourceHeight) return {0, 0};
+    if (end > sourceHeight) end = sourceHeight;
+    if (sourceHeight == height) return {first, end};
+    // Use the same truncated Q21 step as the hardware, including at exact
+    // rational boundaries where ideal scaling would miss a contributing row.
+    const unsigned step = (uint64_t(sourceHeight) << 21) / height;
+    auto boundary = [step](unsigned y) {
+        const unsigned line = ((uint64_t(y) << 21) + step - 1) / step;
+        return line < height ? line : height;
+    };
+    return {boundary(first ? first - 1 : 0), boundary(end)};
+}
 constexpr Canvas canvasFor(unsigned logicalWidth) {
     for (auto c : presets)
         if (c.w / 2 == logicalWidth) return c;

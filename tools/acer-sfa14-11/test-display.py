@@ -13,6 +13,7 @@ bool accepted(uint64_t width, uint64_t height, uint32_t planes, uint64_t bpe, ui
  return width && height && width<=pitch/4u && height<=(alloc-base-off)/pitch;
 }
 int main(){
+ testVBL();
  constexpr uint64_t w=1360,h=779,row=w*4,n=h*row;
  assert(accepted(w,h,1,4,row,n));
  assert(accepted(1360,779,1,1024,87040,4333568));
@@ -32,9 +33,46 @@ int main(){
  assert(!accepted(w,h,1,1,0,n));
 }
 '''
+# Test the actual timer and beam functions with the 2250-row HiDPI allocation.
+a=cc.index('        fDpuVTotal = (vtotal >')
+b=cc.index('        fDpuVsyncActive = true;',a)
+c=cc.index('uint32_t XnuDisplay::dpuActiveRow(')
+d=cc.index('void XnuDisplay::waitDpuSafeBeam(',c)
+test = """struct XnuDisplay {
+    bool fDpuPll = true;
+    uint32_t fDpuHeight = 1600, fDpuVTotal = 0, fDpuVStart = 0;
+    uint32_t fDpuPllTicks = 0, fDpuPllBadReads = 0;
+    uint32_t fDpuIntfOff = 0, kIntfLineCount = 0, line = 0;
+    uint32_t *fDpuMdp = &line;
+    struct { unsigned v_height = 2250; } fVideo;
+    uint32_t dpuActiveRow(uint32_t) const;
+    bool dpuNextVBL(uint64_t, uint64_t, uint64_t *);
+    void timing(uint32_t vtotal, uint32_t vstart) {
+"""+cc[a:b]+"""
+    }
+};
+"""+cc[c:d]+"""
+void testVBL() {
+    XnuDisplay d;
+    for (unsigned hz = 60; hz <= 120; hz += 60) {
+        const unsigned total = 198000 / hz;
+        d.timing(total, total - 1600);
+        assert(d.fDpuVTotal == total && d.fDpuVStart == total - 1600);
+        uint64_t due = 0;
+        for (d.line = 0; d.line < total; ++d.line) {
+            const unsigned row = d.line < total - 1600 ? 1600 : d.line - (total - 1600);
+            assert(d.dpuActiveRow(d.line) == row);
+            // Measure time in physical scan lines. The target must wrap at line zero.
+            assert(d.dpuNextVBL(d.line, total, &due));
+            assert(due == (total - d.line < total / 4 ? 2 * total : total));
+        }
+        assert(!d.dpuNextVBL(total, total, &due));
+    }
+}
+""" + test
 with tempfile.TemporaryDirectory() as t:
  p=Path(t)/'test.cpp'
  p.write_text('#include <cstdint>\n#include <cassert>\n'+test)
  subprocess.run(['clang++','-std=c++17','-fsanitize=address,undefined',str(p),'-o',t+'/test'],check=True)
  subprocess.run([t+'/test'],check=True)
-print('16 pitch and bounds checks passed')
+print('16 pitch and bounds checks plus 4950 scan lines passed')
