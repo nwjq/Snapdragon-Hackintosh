@@ -306,6 +306,8 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 
 首次启动示例时 SimMetalHost 报 Invalid threadgroup memory size index，模拟器停在主屏。驱动有 31 个可设局部内存长度的槽位，原先向系统报告 0。补齐 maxComputeLocalMemorySizes 后新进程读回 31，首次显示示例界面、图标、中文和计数 0。之后遇到 GPU 等待超时，模拟器截图偏暗，点击后仍没有取得计数变化，不能判定可用。
 
+模拟器的 celosia 顶点着色器还依赖 `air.fast_sincos.f32`。用独立 Metal 程序复现编译失败，按标量返回正弦、线程引用写入余弦的接口补齐。运行 [fast_sincos.mm](../../tools/stage4-native-metal/probes/fast_sincos.mm)，控制端和宏碁均通过 321 组正余弦比对，最大绝对误差分别为 0.000000734、0.000000950。原有 sinpi 测试也通过。再次运行模拟器未见原编译错误，但仍有 GPU 等待超时，出现 WindowServer 退出，重新登录后桌面恢复。
+
 ### F04 刷新率切换 · F03 内屏高刷
 
 **F04 通过，F03 面板达标，拖窗待优化。** 第十一、十二项用 `acer-120hz=1` 开放 60、120 Hz。BOE0AF2 的首个 EDID 详细时序与 Linux DRM 读数一致，2560×1600，像素时钟 538.56 MHz，水平总长 2720，垂直总长 1650。固件的 60 Hz 时序保持同一时钟，垂直总长 3300。切换时一起更新 DPU 和 eDP，实测偏差超过 0.5 Hz 或出现欠载时尝试恢复。没有开放需要重配时钟的 90 Hz。

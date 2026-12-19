@@ -59,7 +59,18 @@ def lowering_source(text):
         }
         const std::string &op = normalized.empty() ? name : normalized;""")
     marker = '        if ((starts_with(op, "air.sin.") || starts_with(op, "llvm.sin.")) && a0()) {'
-    text = replace_once(text, marker, """        if (name == "air.fast_sinpi.f32" && a0()) {
+    text = replace_once(text, marker, """        if (name == "air.fast_sincos.f32" && args.size() == 2 && a0() && args[1].is_ptr &&
+            inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Float) {
+            // Metal returns sine and writes cosine through the thread reference.
+            AirVal cosine;
+            cosine.type_id = inst.type_id;
+            cosine.ssa = nir_fcos(&b_, a0());
+            if (!lower_store(args[1].ptr, cosine, 4)) return false;
+            out.type_id = inst.type_id;
+            out.ssa = nir_fsin(&b_, a0());
+            return true;
+        }
+        if (name == "air.fast_sinpi.f32" && a0()) {
             // Reduce to [-1, 1] before multiplying by pi, then fold the
             // outer quarters so integer inputs have an exact zero.
             nir_def *x = a0();
