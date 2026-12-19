@@ -52,6 +52,6 @@ assert nodes['product']['props']['artwork-display-gamut'].rstrip(b'\0') == b'sRG
 PY
 mkdir -p "$out/Payloads"
 for ext in '' .adt .trustcache .gpuaddon; do
-  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer.macho$ext"
+  cp "$out/kc-x1e.macho$ext" "$out/Payloads/acer-hid.macho$ext"
 done
-echo "Verified $out/Payloads/acer.macho and sidecars"
+echo "Verified $out/Payloads/acer-hid.macho and sidecars"
