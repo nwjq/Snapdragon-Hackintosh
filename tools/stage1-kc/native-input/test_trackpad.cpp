@@ -25,30 +25,34 @@ static void testSchedule()
     assert(schedule.nextCheckUs == 5001000000ull);
 }
 
-static struct hid_ptp_layout makeLayout()
+static struct hid_ptp_layout makeLayout(bool acer)
 {
     struct hid_ptp_layout layout = {};
     layout.report_id = 1;
-    layout.report_bytes = 20;
-    layout.width_um = 133000;
-    layout.height_um = 78000;
-    layout.x_max = 13300;
-    layout.y_max = 7800;
-    layout.fingers = 3;
+    layout.report_bytes = acer ? 30 : 20;
+    layout.width_um = acer ? 113000 : 133000;
+    layout.height_um = acer ? 76000 : 78000;
+    layout.x_max = acer ? 1807 : 13300;
+    layout.y_max = acer ? 1215 : 7800;
+    layout.fingers = acer ? 5 : 3;
     layout.has_confidence = 1;
-    layout.buttons = 1;
+    layout.buttons = acer ? 3 : 1;
     for (uint16_t slot = 0; slot < layout.fingers; ++slot) {
         const uint16_t start = 40 * slot;
         auto &fields = layout.finger[slot];
-        fields.tip = {start, 1, 0, 0, 1};
-        fields.confidence = {uint16_t(start + 1), 1, 0, 0, 1};
-        fields.id = {uint16_t(start + 2), 6, 0, 0, 63};
+        fields.tip = {uint16_t(start + (acer ? 1 : 0)), 1, 0, 0, 1};
+        fields.confidence = {uint16_t(start + (acer ? 0 : 1)), 1, 0, 0, 1};
+        if (acer)
+            fields.id = {uint16_t(start + 4), 4, 0, 0, 15};
+        else
+            fields.id = {uint16_t(start + 2), 6, 0, 0, 63};
         fields.x = {uint16_t(start + 8), 16, 0, 0, layout.x_max};
         fields.y = {uint16_t(start + 24), 16, 0, 0, layout.y_max};
     }
-    layout.contact_count = {120, 8, 0, 0, 5};
-    layout.scan_time = {128, 16, 0, 0, 65535};
-    layout.button[0] = {144, 1, 0, 0, 1};
+    layout.contact_count = {uint16_t(acer ? 216 : 120), 8, 0, 0, 5};
+    layout.scan_time = {uint16_t(acer ? 200 : 128), 16, 0, 0, 65535};
+    for (uint16_t i = 0; i < layout.buttons; ++i)
+        layout.button[i] = {uint16_t((acer ? 224 : 144) + i), 1, 0, 0, 1};
     return layout;
 }
 
@@ -90,7 +94,7 @@ struct TestTrackpad {
     }
 };
 
-static void testFourFingerSwipe(bool interrupt)
+static void testFourFingerSwipe(bool interrupt, bool acer)
 {
     TestTrackpad pad;
     struct hid_ptp_engine engine = {};
@@ -100,8 +104,10 @@ static void testFourFingerSwipe(bool interrupt)
         [](void *, int32_t, int32_t, uint32_t) { assert(false); },
         TestTrackpad::decoded
     };
-    auto layout = makeLayout();
-    assert(X1ETrackpadSwipe::compatible(layout));
+    auto layout = makeLayout(acer);
+    const uint16_t vendor = acer ? 0x36b6 : 0x0488, product = acer ? 0xc001 : 0x1054;
+    assert(!X1ETrackpadSwipe::compatible(layout, vendor, product + 1));
+    assert(X1ETrackpadSwipe::compatible(layout, vendor, product));
     hid_ptp_engine_init(&engine, &layout);
     assert(hid_mt2_init(&pad.sensor, &layout) == HID_MT2_OK);
     X1ETrackpadSwipe swipe;
@@ -123,9 +129,9 @@ static void testFourFingerSwipe(bool interrupt)
         pad.nowUs += 8000;
     }
     if (!interrupt) {
-        assert(pad.lastY == 1950);
-        assert(engine.stats.reports == 68 && engine.stats.frames == 34);
-        assert(engine.stats.hybrid_partial == 34 && !engine.stats.hybrid_dropped);
+        assert(pad.lastY == layout.y_max / 4);
+        assert(engine.stats.reports == (acer ? 34 : 68) && engine.stats.frames == 34);
+        assert(engine.stats.hybrid_partial == (acer ? 0 : 34) && !engine.stats.hybrid_dropped);
         assert(engine.stats.max_fingers == 4 && !engine.stats.bad_length);
         assert(!pad.sensor.stats.dropped && !pad.sensor.stats.jumps);
         assert(!pad.sensor.stats.duplicate_ids && !pad.sensor.stats.vanished && pad.sensor.stats.lifts == 4);
@@ -137,13 +143,15 @@ static void testFourFingerSwipe(bool interrupt)
     assert(hid_mt2_tick(&pad.sensor, pad.nowUs + 8000, pad.report, sizeof(pad.report)) == 12);
     assert(!hid_mt2_busy(&pad.sensor));
     layout.fingers = 2;
-    assert(!X1ETrackpadSwipe::compatible(layout));
+    assert(!X1ETrackpadSwipe::compatible(layout, vendor, product));
 }
 
 int main()
 {
     testSchedule();
-    testFourFingerSwipe(false);
-    testFourFingerSwipe(true);
-    puts("trackpad PASS: idle handover, bounded kicks, four-finger PTP merge, MT stages, interrupted release");
+    for (int acer = 0; acer <= 1; ++acer) {
+        testFourFingerSwipe(false, acer);
+        testFourFingerSwipe(true, acer);
+    }
+    puts("trackpad PASS: idle handover, bounded kicks, four-finger PTP hybrid and single-packet, MT stages, interrupted release");
 }

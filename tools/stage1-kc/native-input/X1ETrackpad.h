@@ -22,30 +22,38 @@ struct X1ETrackpadSchedule {
 
 struct X1ETrackpadSwipe {
     static constexpr uint32_t kLift = 33;
-    static constexpr uint32_t kBytes = 20;
+    static constexpr uint32_t kMaxBytes = 30;
     uint64_t startedUs = 0;
     uint64_t nextFrameUs = 0;
     uint32_t index = 0;
     uint32_t failures = 0;
 
-    static bool compatible(const struct hid_ptp_layout &layout)
+    static bool compatible(const struct hid_ptp_layout &layout, uint16_t vendor, uint16_t product)
     {
-        return layout.report_bytes == kBytes && layout.fingers == 3 && layout.contact_count.size >= 3 &&
-               layout.finger[0].id.size >= 2 && layout.finger[1].id.size >= 2 && layout.finger[2].id.size >= 2 &&
-               layout.x_max > layout.x_min && layout.y_max > layout.y_min;
+        const bool hybrid = vendor == 0x0488 && product == 0x1054 && layout.fingers == 3 && layout.report_bytes == 20;
+        const bool acer = vendor == 0x36b6 && product == 0xc001 && layout.fingers == 5 && layout.report_bytes == 30;
+        if ((!hybrid && !acer) || layout.contact_count.size < 3 ||
+            layout.x_max <= layout.x_min || layout.y_max <= layout.y_min)
+            return false;
+        for (unsigned i = 0; i < layout.fingers && i < 4; ++i)
+            if (layout.finger[i].id.size < 2)
+                return false;
+        return true;
     }
 
     template <typename Deliver>
     void issue(const struct hid_ptp_layout &layout, uint64_t nowUs, Deliver deliver)
     {
+        if (!layout.fingers || !layout.report_bytes || layout.report_bytes > kMaxBytes)
+            return;
         const uint32_t distance = index < 3 ? 0 : index > 31 ? 28 : index - 3;
         const int64_t width = int64_t(layout.x_max) - layout.x_min;
         const int64_t height = int64_t(layout.y_max) - layout.y_min;
         for (uint32_t base = 0; base < 4; base += layout.fingers) {
-            uint8_t packet[kBytes] = {};
+            uint8_t packet[kMaxBytes] = {};
             packet[0] = layout.report_id;
             auto put = [&](const struct hid_ptp_field &field, uint32_t value) {
-                hid_ptp_put(packet + 1, kBytes - 1, &field, value);
+                hid_ptp_put(packet + 1, layout.report_bytes - 1, &field, value);
             };
             put(layout.contact_count, base ? 0 : 4);
             put(layout.scan_time, uint32_t((nowUs - startedUs) / 100u));
@@ -58,7 +66,7 @@ struct X1ETrackpadSwipe {
                 put(fields.x, layout.x_min + width * (35 + finger * 10) / 100);
                 put(fields.y, layout.y_min + height * (72 * 28 - 47 * distance) / 2800);
             }
-            deliver(packet, kBytes);
+            deliver(packet, layout.report_bytes);
         }
         ++index;
         nextFrameUs = nowUs + 7000u;
