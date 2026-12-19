@@ -1512,7 +1512,7 @@
          return kIOReturnNoInterrupt;
      if (fIrq[source].handler)
          return kIOReturnNoResources;
-@@ -718,10 +790,26 @@
+@@ -718,10 +790,28 @@
      }
 
      while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
@@ -1523,7 +1523,9 @@
 +        }
 +        const bool dedicated = base && fPhys == 0x0A200000ULL && acerIR.enabled;
 +        unsigned pending = 0;
-+        if (dedicated && (mmioRead32(base, 0x20u) & 1u)) {
++        // DWC3 posts Command Ring Stopped after Run/Stop clears. Service
++        // that event and acknowledge ERDP until USBSTS reports HCHalted.
++        if (dedicated && ((mmioRead32(base, 0x20u) & 1u) || !(acerIR.status & 1u))) {
 +            pending = acerRoute();
 +            if (pending) {
 +                mmioWrite32(base, rtsOff + 0x20u, 3u);
@@ -1541,7 +1543,7 @@
                      uint32_t irBase = rtsOff + 0x20u + static_cast<uint32_t>(s) * 0x20u;
                      uint32_t iman = mmioRead32(base, irBase + 0x00u);
                      uint32_t erdpLo = mmioRead32(base, irBase + 0x18u);
-@@ -734,12 +822,27 @@
+@@ -734,12 +824,27 @@
                      }
                  }
                  if (fire) {
@@ -1569,7 +1571,7 @@
                          ml_set_interrupts_enabled(prev);
                      }
                  }
-@@ -857,6 +960,22 @@
+@@ -857,6 +962,22 @@
      {
          auto *shared = x1ePlatformShared();
          const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
@@ -1592,7 +1594,7 @@
          if (mode && client == this && buffer && request.bmRequestType == 0x80 &&
              request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
              request.wLength == 8 && isMonitorPort()) {
-@@ -870,14 +989,14 @@
+@@ -870,14 +991,14 @@
          return IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout);
      }
 
@@ -1611,7 +1613,7 @@
          result = hub->deviceRequest(hub, resume, static_cast<void *>(nullptr), actual, 500);
          if (result) {
              IOLog("X1EUsbTouch: resume failed %x\n", result);
-@@ -889,7 +1008,7 @@
+@@ -889,7 +1010,7 @@
              if (result || actual != 4 || !(data[0] & 4u)) break;
              IOSleep(10);
          }
@@ -1620,7 +1622,7 @@
                data[0], data[1], data[2], result);
      }
 
-@@ -1155,11 +1274,18 @@
+@@ -1155,11 +1276,18 @@
      OSDeclareDefaultStructors(X1EUsbXhci)
 
  public:
@@ -1640,7 +1642,7 @@
              if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
          }
          return AppleUSBXHCI::opaque299_226219(speed, address, flags);
-@@ -1190,6 +1316,18 @@
+@@ -1190,6 +1318,18 @@
      uint32_t regRead32(uint64_t base, uint32_t offset) override
      {
          volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
@@ -1659,7 +1661,7 @@
          return r[offset / 4u];
      }
 
-@@ -1197,6 +1335,12 @@
+@@ -1197,6 +1337,12 @@
      uint64_t XHCI_READ64(void *base, uint32_t offset) override
      {
          volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
@@ -1672,7 +1674,7 @@
          uint32_t lo = r[offset / 4u];
          uint32_t hi = r[(offset + 4u) / 4u];
          uint64_t val = (uint64_t)lo | ((uint64_t)hi << 32);
-@@ -1210,12 +1354,31 @@
+@@ -1210,12 +1356,31 @@
      // Slot 420: intercept 32-bit register writes to prevent DWC3 U3 suspend dead-end
      void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
      {
@@ -1706,21 +1708,24 @@
          } else if (isPortSc) {
              // PORTSC: block LWS=1 && PLS=3 (U3 Suspend), keeping port active in U0
              if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
-@@ -1235,6 +1398,27 @@
+@@ -1235,6 +1400,30 @@
      void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override
      {
          volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
 +        if (volatile auto *p = acerRuntime(this, uintptr_t(base) + offset, true)) {
 +            const uintptr_t rel = uintptr_t(base) + offset - acerIR.start - acerIR.logical;
-+            if (rel == 0x30 || rel == 0x50 || rel == 0x70)
-+                irQueue[rel / 32 - 1].reset(value);
++            if (rel == 0x30 || rel == 0x50 || rel == 0x70) {
++                const unsigned ir = rel / 32 - 1;
++                if (cameraRestoreTable(ir, value)) return;
++                irQueue[ir].reset(value);
++            }
 +            if (rel == 0x30 || rel == 0x38) {
 +                primaryReg[(rel - 0x30)/8] = value & ~8ULL;
 +                if (rel == 0x30) {
 +                    if (value) resetCameraEvents();
 +                    mmioWrite64HiLo(p, 0, value ? cameraTable : 0);
 +                } else if (!(mmioRead32(reinterpret_cast<volatile uint32_t *>(acerIR.start), 0x20) & 1u)) {
-+                    mmioWrite64HiLo(p, 0, value ? cameraTable - 16384 : 0);
++                    mmioWrite64HiLo(p, 0, value ? cameraDequeue(cameraTable - 16384) : 0);
 +                }
 +                return;
 +            }
@@ -1734,7 +1739,7 @@
          r[(offset + 4u) / 4u] = static_cast<uint32_t>(value >> 32);
          __asm__ volatile("dsb sy" ::: "memory");
          r[offset / 4u] = static_cast<uint32_t>(value & 0xffffffffu);
-@@ -1262,6 +1446,31 @@
+@@ -1262,6 +1451,31 @@
  };
  OSDefineMetaClassAndStructors(X1EUsbManager, IOService)
 
@@ -1766,7 +1771,7 @@
  void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
  {
      X1EUsbManager *self = static_cast<X1EUsbManager *>(arg);
-@@ -1277,6 +1486,10 @@
+@@ -1277,6 +1491,10 @@
  #endif
          self->logUsbDiagnostics(tags[i]);
      }
@@ -1777,7 +1782,7 @@
      self->release();
  }
 
-@@ -1287,6 +1500,7 @@
+@@ -1287,6 +1505,7 @@
 
      // 1. Live xHCI controller state (USBCMD, USBSTS, DCBAAP, PORTSC)
      for (const auto &desc : kControllers) {
@@ -1785,7 +1790,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kXhciWindowBytes, kIODirectionInOut);
          if (!md) continue;
          IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
-@@ -1394,6 +1608,22 @@
+@@ -1394,6 +1613,22 @@
                        pid ? pid->unsigned32BitValue() : 0u,
                        prod ? prod->getCStringNoCopy() : "?",
                        e->getName());
@@ -1808,7 +1813,7 @@
                  usbCount++;
              }
              it->release();
-@@ -1429,6 +1659,10 @@
+@@ -1429,6 +1664,10 @@
      if (!IOService::start(provider))
          return false;
 
@@ -1819,7 +1824,7 @@
      uint32_t enableHost = 1;
      uint32_t touchMode = 0;
      PE_parse_boot_argn("x1e-ets", &touchMode, sizeof(touchMode));
-@@ -1447,15 +1681,16 @@
+@@ -1447,15 +1686,16 @@
      PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
      IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
 
@@ -1839,7 +1844,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
          if (!md) {
              IOLog("[x1e-usb] %s @ %#llx: IOMemoryDescriptor failed\n", desc.name, (unsigned long long)desc.phys);
-@@ -1536,6 +1771,15 @@
+@@ -1536,6 +1776,15 @@
                  }
                  IOLog("[x1e-usb]   %s halted for handoff: sts=%#x\n", desc.name, mmioRead32(base, capLen + 0x04u));
              }
@@ -1855,7 +1860,7 @@
              validMask[idx] = true;
              connectedMask[idx] = hasConnectedPort;
              validSids[validCount++] = desc.smmuSid;
-@@ -1546,7 +1790,22 @@
+@@ -1546,7 +1795,22 @@
 
      // Pass 2: enable Stage-1 Write-Back Inner-Shareable identity SMMU context for all halted USB controllers
      if (enableHost && enableSmmu && validCount > 0) {
@@ -1879,7 +1884,7 @@
      }
 
      // Pass 2.5: optional raw xHCI probe (default off now that hardware+SMMU are verified)
-@@ -1561,7 +1820,7 @@
+@@ -1561,7 +1825,7 @@
          }
      }
 

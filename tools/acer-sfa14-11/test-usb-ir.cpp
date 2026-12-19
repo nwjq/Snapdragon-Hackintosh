@@ -49,8 +49,29 @@ int main()
     page[17].control = (39u<<10)|1;
     assert(acerRoute() == 1 && irWrap == 1 && page[193].control == ((39u<<10)|1));
     assert(acerRoute() == 0 && irWrap == 1);
+    // Sleep after a wrap, with distinct physical and logical cursors.
+    // Relay a real Command Ring Stopped event after clearing Run/Stop.
+    page[18] = {0, 1u << 24, (1u << 16) | (32u << 10) | 1};
+    assert(acerRoute() == 2);
+    cameraCommand(0);
+    page[19] = {0, 24u << 24, (33u << 10) | 1};
+    assert(acerRoute() == 1 && !acerRoute());
+    assert(page[194].status == 24u << 24);
+    cameraCommand(1u << 8);
+    cameraCommand(0);
+    assert(cameraRestoreTable(0, 0x10c0) && cameraRestoreTable(2, 0x1080));
+    assert(!cameraRestoreTable(0, 0x1040) && !cameraRestoreTable(1, 0));
+    assert(cameraDequeue(0x1100) == 0x1140);
+    cameraCommand(1u << 9);
+    cameraCommand(0x40d);
+    assert(!cameraRestoreTable(0, 0x10c0));
+    page[20] = {0, 1u << 24, (33u << 10) | 1};
+    assert(acerRoute() == 1 && page[195].status == 1u << 24);
+    cameraCommand(1u << 8);
+    cameraCommand(2);
+    assert(!cameraRestoreTable(0, 0x10c0) && cameraDequeue(0x1100) == 0x1100);
     page[4].status = 0;
-    page[18].control = (1u<<16)|(32u<<10)|1;
+    page[21].control = (1u<<16)|(32u<<10)|1;
     assert(acerRoute() == 0 && irMissed == 1);
     uint32_t base[32] = {};
     base[0x50/4] = 0x1400;
@@ -86,7 +107,7 @@ int main()
     assert(page[112].status == (ir2 | 11) && !page[113].status && page[128].status == 22);
 
     // A stopped endpoint cannot retain a link to a previous transfer ring.
-    page[19] = {0, 27u << 24, (3u << 16) | (32u << 10) | 1};
+    page[22] = {0, 27u << 24, (3u << 16) | (32u << 10) | 1};
     assert(acerRoute() == 4 && cameraTail == 0);
     page[129].control = link;
     page[144] = {0, ir2 | 50, isoch};

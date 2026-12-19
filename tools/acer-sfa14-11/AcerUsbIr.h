@@ -84,9 +84,25 @@ static void resetCameraEvents()
 
 #endif
 static CameraQueue irQueue[3];
+// CSS saves the physical producer position. While macOS replays the
+// logical registers before CRS, keep the corresponding consumers too.
+static bool cameraSaved;
+static bool cameraRestoreTable(unsigned ir, uint64_t value)
+{
+    return cameraSaved && value && (value & ~63ULL) == irQueue[ir].table;
+}
+
+static uint64_t cameraDequeue(uint64_t ring)
+{
+    return ring + (cameraSaved ? hardwareQueue.index * sizeof(XhciTrb) : 0);
+}
+
 static unsigned irWrap;
 static uint32_t cameraCommand(uint32_t command)
 {
+    constexpr uint32_t run = 1u, reset = 2u, save = 1u << 8;
+    if (command & (run | reset)) cameraSaved = false;
+    else if (command & save) cameraSaved = true;
     constexpr uint32_t stopInU3 = 1u << 11;
     return command & ~stopInU3;
 }
