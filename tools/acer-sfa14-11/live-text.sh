@@ -1,0 +1,93 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# 仅供宏碁 27.3 Hexagon 启动项使用。Apple 服务只在本次开机中切换。
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+dir=/usr/local/libexec/acer-live-text
+label=local.acer.live-text
+job=/Library/LaunchDaemons/$label.plist
+ane=com.x1e.aned
+fail() { echo "$*" >&2; exit 1; }
+[[ $EUID == 0 ]] || fail "请在宏碁上用 sudo 运行"
+case ${1:-} in
+  install)
+    cd "$(dirname "$0")"
+    [[ $(sysctl -n debug.x1e_cdsp_fw) == 1 && $(uname -r) == 27.3.0 ]] || fail "请从宏碁 27.3 Hexagon 项启动"
+    [[ ! -e /Library/LaunchDaemons/$ane.plist ]] || fail "先执行 cdsp-npu/ane_system/rollback-aned.sh 恢复系统服务"
+    for bin in /usr/local/bin/{x1e-npud,x1e-ane-stat} /usr/local/libexec/x1e-aned; do
+      [[ -x $bin ]] || fail "缺少 $bin，请先安装 Hexagon 运行时"
+    done
+    install -d -o root -g wheel -m 755 "$dir"
+    install -o root -g wheel -m 755 live-text.sh "$dir/"
+    install -o root -g wheel -m 755 ../cdsp-npu/boot.sh "$dir/x1e-cdsp-npu-boot.sh"
+    install -o root -g wheel -m 644 "../cdsp-npu/ane_system/$ane.plist" "$dir/"
+    install -o root -g wheel -m 644 "$label.plist" "$job"
+    echo "下次以 Hexagon 启动时生效"
+    exit ;;
+  remove)
+    rm -f "$job"
+    echo "下次启动后使用系统服务"
+    exit ;;
+  run) ;;
+  *) fail "用法：live-text.sh install | remove | run" ;;
+esac
+
+[[ $(uname -r) == 27.3.0 ]] || exit 0
+[[ $(sysctl -n debug.x1e_cdsp_fw 2>/dev/null) == 1 ]] || exit 0
+[[ $(sysctl -n debug.x1e_ane_chipid) == 1 ]] || fail "缺少 ANE 兼容标识"
+for ((i=0;i<90;i++)); do
+  pgrep -x WindowServer >/dev/null && break
+  sleep 1
+done
+pgrep -x WindowServer >/dev/null || fail "未进入图形会话"
+# VPU 和 CDSP 共用 SMMU。先完成视频初始化，再复用上游等待与启动顺序。
+case $(sysctl -n debug.x1e_vpu_status) in
+  'st=0 '*|'st=1 '*)
+    sysctl -w debug.x1e_vpu_ctrl=1
+    sysctl -n debug.x1e_vpu_status | grep -q 'mdt=0.*pas9=0/0x1'
+    sysctl -w debug.x1e_vpu_ctrl=2 ;;
+esac
+"$dir/x1e-cdsp-npu-boot.sh"
+/usr/local/bin/x1e-npud &
+pid=$!
+unload() {
+  launchctl bootout "system/$1" 2>/dev/null || true
+  local n
+  for ((n=0;n<50;n++)); do
+    launchctl print "system/$1" >/dev/null 2>&1 || return 0
+    sleep .1
+  done
+  return 1
+}
+temp=/Library/LaunchDaemons/$ane.plist
+restore() {
+  rm -f "$temp"
+  unload "$ane" || true
+  for name in aned aneuserd; do
+    launchctl bootstrap system "/System/Library/LaunchDaemons/com.apple.$name.plist" 2>/dev/null || true
+  done
+}
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+ready() { /usr/local/bin/x1e-ane-stat | grep -q 'npud .*online .*hmx=1 '; }
+for ((i=0;i<30;i++)); do
+  kill -0 "$pid"
+  ready && break
+  sleep 1
+done
+ready || fail "Hexagon 服务未就绪"
+[[ ! -e $temp ]] || fail "已存在独立的 ANE 启动项"
+trap 'restore; kill "$pid" 2>/dev/null || true' EXIT
+for name in aned aneuserd; do
+  unload "com.apple.$name"
+done
+# launchd 从系统启动项目录读取。注册后立即移走文件，其他内核不会加载它。
+install -o root -g wheel -m 644 "$dir/$ane.plist" "$temp"
+launchctl bootstrap system "$temp"
+rm -f "$temp"
+# 先前启动的照片分析服务可能还在使用旧连接。
+uid=$(stat -f%u /dev/console)
+if ((uid >= 501)); then
+  launchctl kickstart -k "gui/$uid/com.apple.mediaanalysisd" || true
+fi
+echo "Hexagon 已接入本次图形会话"
+wait "$pid"

@@ -269,6 +269,12 @@ xcrun clang++ -arch arm64 -O2 -std=c++17 -fobjc-arc -framework Metal -framework 
 | 宏碁笔记本电脑 | UTF-8 共 21 字节，与原文完全相同 |
 | Acer Photo Test 2026 | UTF-8 共 20 字节，与原文完全相同 |
 
+**让第十二项自动加载实况文本。** 在宏碁安装好上述 Hexagon 运行时后，用 `sudo bash tools/acer-sfa14-11/live-text.sh install` 安装启动任务。若用过手动安装脚本，先执行 `sudo bash tools/cdsp-npu/ane_system/rollback-aned.sh`。退出自动加载用 `sudo bash tools/acer-sfa14-11/live-text.sh remove`，重启生效。
+
+启动任务只在 Darwin 27.3.0、CDSP 固件开关和 ANE 兼容标识均匹配时工作。先等图形会话与视频服务就绪，沿用上游的 60 秒启动等待。确认 HMX 可用后才在本次开机切换服务，保留两个 Apple 服务的启用状态。测试发现旧的照片分析进程仍可能返回空文本，切换完成后需要让当前用户的 mediaanalysisd 重新连接。
+
+**05:14–05:16，重启复测通过。** 再选第十二项，登录后自动联网，两个输入总线正常。启动任务只执行一次，VPU 从 0 进入 20，CDSP 到达 11，两个 Apple 服务仍为启用状态。未手动启动计算服务。VisionKit 两轮分别耗时 1779 和 474 毫秒，全文与参考结果相同。执行图计数从 0 增至 20，服务调用和模型执行错误均为 0。重新在「照片」选取两行，剪贴板与上轮的 21 和 20 字节结果分别一致。
+
 ### B10 内屏背光
 
 这台 BOE0AF2 的 eDP 亮度寄存器能回读写入值，65% 调至 1% 时屏幕却未明显变暗。依照[宏碁板级设备树](https://github.com/Ratizux/linux-device-acer-sfa14-11/blob/1496aea353957662ba1ec265beec1c2097056e9f/x1e78100-acer-sfa14-11.dts)，实机从 Ubuntu 依次调到 85%、20%、50%。在同一白色画面上观察到亮、暗、中三档，PM8550 的 PWM3 分别读出 156、489、399，实测周期 851667 纳秒。GPIO8 反相输出，数值越高，背光越暗。
