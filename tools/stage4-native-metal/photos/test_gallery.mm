@@ -28,6 +28,12 @@ int main() {
         assert(photos_policy::select("Photos", path, "com.apple.Photos", "other") == Mode::Original);
         assert(photos_policy::select("Photos", path, "other", "26C60") == Mode::Original);
         assert(photos_policy::select("Photos", "other", "com.apple.Photos", "26C60") == Mode::Original);
+        const char *ws = "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer";
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C62") == Mode::Photos);
+        assert(photos_policy::select("WindowServer", ws, nullptr, "26C62") == Mode::Consumer);
+        assert(photos_policy::select("Photos", path, "other", "26C62") == Mode::Original);
+        assert(photos_policy::select("WindowServer", path, nullptr, "26C62") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C63") == Mode::Original);
         assert(photos_policy::mode() == Mode::Original);
         assert(!edr::chosen(@NO, @YES) && edr::chosen(nil, @YES));
 
