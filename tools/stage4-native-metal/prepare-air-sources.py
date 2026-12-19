@@ -32,23 +32,32 @@ def cache_source(text):
     if (!x1e_air::digest({header}, 96, {payload}, {length}, {digest}))
         return NM_AIR_CACHE_ERR_IO;"""
         text = replace_once(text, original, revised)
-    return text
+    # 旧缓存可能把线程组内存编译成设备写入。保留顶点和片段着色器的缓存。
+    marker = "    put_lstr(buf, nm_air_compiler_revision());"
+    return replace_once(text, marker, marker + """
+    if (!primary_fe || primary_fe->type == NM_AIR_STAGE_COMPUTE)
+        put_lstr(buf, "x1e-threadgroup-pointer-v1");""")
 
 
 def lowering_source(text):
-    text = replace_once(text, "            AirArgMeta arg = raw_arg;", """            const bool dynamic = raw_arg.fc_pred_global_val_id != UINT32_MAX ||
+    text = replace_once(text, "            AirArgMeta arg = raw_arg;", """            const uint32_t tid = fn.arg_type_ids[raw_arg.arg_index];
+            // Some compute libraries omit air.address_space. The LLVM pointer
+            // still identifies threadgroup memory, which has its own slot 0.
+            const bool shared = entry_.stage == AirStage::Compute &&
+                raw_arg.kind == AirArgKind::Buffer && raw_arg.address_space == 0 &&
+                tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer &&
+                cur_mod_->types[tid].addr_space == 3;
+            const bool resolve = shared || raw_arg.fc_pred_global_val_id != UINT32_MAX ||
                                  raw_arg.location_index_global_val_id != UINT32_MAX ||
                                  raw_arg.array_length_global_val_id != UINT32_MAX;
-            AirArgMeta resolved;
-            if (dynamic)
-                resolved = raw_arg;
-            AirArgMeta &arg = resolved;""")
+            AirArgMeta arg;
+            if (resolve) arg = raw_arg;
+            if (shared) arg.address_space = 3;""")
     text = replace_once(text, "const uint32_t vid = fn.arg_value_ids[arg.arg_index];\n"
                         "            const uint32_t tid = fn.arg_type_ids[arg.arg_index];",
-                        "const uint32_t vid = fn.arg_value_ids[raw_arg.arg_index];\n"
-                        "            const uint32_t tid = fn.arg_type_ids[raw_arg.arg_index];")
+                        "const uint32_t vid = fn.arg_value_ids[raw_arg.arg_index];")
     text = replace_once(text, "bind_single_entry_arg(arg, tid, explicit_frag_vars,",
-                        "bind_single_entry_arg(dynamic ? resolved : raw_arg, tid, explicit_frag_vars,")
+                        "bind_single_entry_arg(resolve ? arg : raw_arg, tid, explicit_frag_vars,")
     text = replace_once(text, """        std::string op = name;
         if (starts_with(op, "air.fast_")) {
             op = "air." + op.substr(9);
