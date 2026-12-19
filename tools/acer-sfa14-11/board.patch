@@ -809,6 +809,11 @@
 +            x1e_typec_dp::dpuMirrorCursor(fDpuMdp, mirror, fAcerRates ? acer_dp::cursorSpace : 0u);
          __asm__ volatile("dsb sy" ::: "memory");
          if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+@@ -9078,3 +9230,3 @@
+         fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
+-        const bool sizeValid = fPanel ? (w >= 1280u && w <= 4096u && !(w & 1u) && h <= 2560u && w * 5u == h * 8u)
++        const bool sizeValid = fPanel ? x1e_typec_dp::externalSurface(w, h, fPanelWidth, fPanelHeight)
+                                       : (w == fVideo.v_width && h == fVideo.v_height);
 @@ -9123,16 +9275,26 @@
              if (fmt == x1e_10bit::kFourccB3A8 && ioSurfacePlaneCount(surface) >= 1u) {
                  rowBytes = ioSurfacePlaneBytesPerRow(surface, 0u);
@@ -842,8 +847,10 @@
                  return false;
              }
 @@ -9401,5 +9563,7 @@
-             fExternalHead->fDpuRefreshGate && st->edidSum.product == 0xbc5au && !strcmp(st->edidSum.mfg, "CYS") &&
-             st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
+-            fExternalHead->fDpuRefreshGate && st->edidSum.product == 0xbc5au && !strcmp(st->edidSum.mfg, "CYS") &&
+-            st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
++            fExternalHead->fDpuRefreshGate && st->edidSum.valid && opts == kDesktopOptions &&
++            externalMode(st->mode.hdisplay, st->mode.vdisplay);
 -        if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
 +        const uint32_t fit = fAcerRates && opts == kDesktopOptions ?
 +            acer_dp::fit(st->mode.hdisplay, st->mode.vdisplay) : 0u;
@@ -938,7 +945,11 @@
      if (publish && fTraceOn)
          tracePresent();   // also when nothing changed: the frame is on the panel as of now
      if (any) {
-@@ -10234,14 +10414,24 @@
+@@ -10232,2 +10412,3 @@
+     if (fPanel) {
++        fDpuHeight = height;
+         fTimingCount = fExternalTimings.count ? fExternalTimings.count : 1u;
+@@ -10234,14 +10415,24 @@
          for (uint32_t index = 0; index < fTimingCount; ++index)
              fTimingHz[index] = fExternalTimings.count ? fExternalTimings.hz(index) : fRefreshHz;
      } else {
@@ -968,7 +979,7 @@
      }
      bool done = false;
      OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
-@@ -10250,7 +10440,7 @@
+@@ -10250,7 +10441,7 @@
      OSDictionary *scalingLimits = OSDictionary::withCapacity(2);
      OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(fTimingCount), *timingColors = OSArray::withCapacity(1);
      OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
@@ -977,7 +988,13 @@
      // Keep serial & IOMFBUUID tied to the physical render framebuffer size (2944x1840) so WindowServer digitizer
      // displayUUID binding remains invariant across x1e-notch-mode 0/1/2.
      const uint32_t serialW = fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width);
-@@ -10269,15 +10459,17 @@
+@@ -10257,3 +10448,4 @@
+     const uint32_t serialH = fRenderHeight ? fRenderHeight : static_cast<uint32_t>(fVideo.v_height);
+-    const uint32_t displaySerial = fPanel ? 0x01010125u :
++    const auto &sink = fExternalTimings.identity;
++    const uint32_t displaySerial = fPanel ? sink.modelId :
+         ((serialW == 1280 && serialH == 800) ? 0 : (serialW << 16 | serialH));
+@@ -10269,15 +10461,17 @@
          for (unsigned i = 0; i < fTimingCount; i++) {
              uint32_t hz = fTimingHz[i];
              const auto *mode = fPanel && fExternalTimings.count ? &fExternalTimings.modes[i] : nullptr;
@@ -997,21 +1014,30 @@
              at<uint32_t>(timingData, 44) = mode ? mode->vsyncEnd - mode->vsyncStart : fPanel ? 5u : 6u;
              at<uint32_t>(timingData, 48) = mode ? mode->vtotal - mode->vsyncEnd : fPanel ? 36u : 14u;
              at<uint32_t>(timingData, 52) = mode ? mode->vsyncStart - mode->vdisplay : fPanel ? 4u : 3u;
-@@ -10295,10 +10487,10 @@
+@@ -10295,10 +10489,10 @@
          }
          if (!timingsOk)
              break;
 -        if (!(appendString(product, "ManufacturerID", fPanel ? "CYS" : "APP") &&
 -              appendNumber(product, "ProductID", fPanel ? 0xbc5a : 0xa068) &&
-+        if (!(appendString(product, "ManufacturerID", fPanel ? "CYS" : "BOE") &&
-+              appendNumber(product, "ProductID", fPanel ? 0xbc5a : 0x0af2) &&
++        if (!(appendString(product, "ManufacturerID", fPanel ? (sink.valid ? sink.mfg : "UNK") : "BOE") &&
++              appendNumber(product, "ProductID", fPanel ? sink.product : 0x0af2) &&
                appendNumber(product, "SerialNumber", displaySerial) &&
 -              appendString(product, "ProductName", fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
-+              appendString(product, "ProductName", fPanel ? "TYPEC" : "Acer SFA14-11") &&
-               appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
-               appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
++              appendString(product, "ProductName", fPanel ? (sink.monitorName[0] ? sink.monitorName : "External Display") : "Acer SFA14-11") &&
+-              appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
++              appendNumber(product, "WeekOfManufacture", fPanel ? sink.week : 42) &&
+-              appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
++              appendNumber(product, "YearOfManufacture", fPanel ? sink.year : 2026)))
              break;
-@@ -10435,6 +10627,21 @@
+@@ -10316,4 +10510,4 @@
+               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
+-              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? 34u : (kWidthMM + 5) / 10) &&
+-              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? 22u : (kHeightMM + 5) / 10) &&
++              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? (sink.widthMm + 5) / 10 : (kWidthMM + 5) / 10) &&
++              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? (sink.heightMm + 5) / 10 : (kHeightMM + 5) / 10) &&
+               appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
+@@ -10435,6 +10629,21 @@
  {
      if (colorID != kColorID || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
          return kIOReturnBadArgument;
@@ -1033,7 +1059,7 @@
      uint32_t hz = fTimingHz[timingID - kTimingID];
      if (fPanel) {
          if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) return kIOReturnNotReady;
-@@ -10442,16 +10649,16 @@
+@@ -10442,16 +10651,16 @@
              const IOReturn result = switchExternalRate(hz);
              if (result != kIOReturnSuccess) return result;
          }
@@ -1058,7 +1084,7 @@
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -10475,8 +10682,33 @@
+@@ -10475,8 +10684,33 @@
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }
@@ -1094,12 +1120,13 @@
      at<uint32_t>(this, kDisplayWidth) = dispW;
      at<uint32_t>(this, kDisplayHeight) = dispH;
      setProperty("DisplayWidth", static_cast<uint64_t>(dispW), 32);
-@@ -10489,7 +10721,7 @@
+@@ -10489,7 +10723,8 @@
  IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
  {
      const uint32_t dispW = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));
 -    *pitch = static_cast<unsigned int>(dispW * 25.46 / (fPanel ? 344u : kWidthMM) + 0.5);
-+    *pitch = static_cast<unsigned int>(dispW * 25.4 / (fPanel ? 344.0 : 301.824) + 0.5);
++    const double mm = fPanel ? fExternalTimings.identity.widthMm : 301.824;
++    *pitch = mm > 0 ? static_cast<unsigned int>(dispW * 25.4 / mm + 0.5) : 96u;
      return kIOReturnSuccess;
  }
 

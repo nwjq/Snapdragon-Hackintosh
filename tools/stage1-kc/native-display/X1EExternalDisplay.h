@@ -107,8 +107,14 @@ IOReturn XnuDisplay::externalLinkGated(OSObject *owner, void *state, void *, voi
     }
     const auto &mode = link->mode;
     const uint32_t total = uint32_t(mode.htotal) * mode.vtotal;
-    if (!total || mode.hdisplay != 2560u || mode.vdisplay != 1600u ||
+    if (!total || !x1e_typec_dp::externalMode(mode.hdisplay, mode.vdisplay) ||
         !(link->activeOptions & x1e_typec_dp::kMirOptDualFetch)) return kIOReturnBadArgument;
+    // A newly attached monitor can differ from the previous one on this head.
+    display->fVideo.v_width = display->fRenderWidth = display->fPanelWidth = mode.hdisplay;
+    display->fVideo.v_height = display->fRenderHeight = display->fPanelHeight = mode.vdisplay;
+    display->fVideo.v_rowBytes = mode.hdisplay * 4u;
+    display->fExternalWidth = display->fExternalHeight = 0;
+    display->fDpuScaledW = display->fDpuScaledH = 0;
     display->fDpuIntfOff = link->hardware().intfBase();
     const bool rates = __atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE);
     display->fExternalTimings.build(mode, link->edid, link->edidLen, rates ? link->linkMbps : 0u, link->linkLanes);
@@ -259,7 +265,7 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
     if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) || !fPanel->fDpuSmmuReady)
         return false;
     if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
-        if (!dpuExternalGeometry(fDpuMdp, options, width, height)) return false;
+        if (!dpuExternalGeometry(fDpuMdp, options, width, height, fPanelWidth, fPanelHeight)) return false;
         fExternalWidth = width;
         fExternalHeight = height;
         dpuExternalCursorLayer(fDpuMdp, options, false);

@@ -277,6 +277,10 @@ struct EdidSummary {
     uint16_t vBlank = 0;
     uint32_t refreshMilliHz = 0;
     char     monitorName[14] = {};
+    uint32_t modelId = 0;
+    uint16_t widthMm = 0, heightMm = 0;
+    uint16_t year = 0;
+    uint8_t week = 0;
     /* 5.42: sync details of the preferred DTD */
     uint16_t hFrontPorch = 0, hSyncWidth = 0, vFrontPorch = 0, vSyncWidth = 0;
     bool     hSyncNeg = false, vSyncNeg = false;
@@ -398,6 +402,14 @@ static inline bool parseEdidBlock0(const uint8_t edid[128], EdidSummary &out, ui
     out.mfg[3] = '\0';
     out.product = static_cast<uint16_t>(uint16_t(edid[10]) | (uint16_t(edid[11]) << 8));
 
+    out.modelId = (uint32_t(mfgRaw) << 16) | out.product;
+    out.year = 1990u + edid[17];
+    out.week = edid[16] <= 54 ? edid[16] : 0;
+    if (edid[21] && edid[22]) {
+        out.widthMm = edid[21] * 10u;
+        out.heightMm = edid[22] * 10u;
+    }
+
     /* Parse preferred DTD at offset 54..71 and monitor name descriptor (0xFC) in 54..125 */
     for (uint32_t idx = 0; idx < 4u; ++idx) {
         const uint8_t *d = extensionTiming && idx == timingIndex ? extensionTiming : edid + 54u + idx * 18u;
@@ -412,6 +424,12 @@ static inline bool parseEdidBlock0(const uint8_t edid[128], EdidSummary &out, ui
             out.hSyncWidth  = static_cast<uint16_t>(d[9] | (uint16_t((d[11] >> 4) & 3u) << 8));
             out.vFrontPorch = static_cast<uint16_t>((d[10] >> 4) | (uint16_t((d[11] >> 2) & 3u) << 4));
             out.vSyncWidth  = static_cast<uint16_t>((d[10] & 0x0Fu) | (uint16_t(d[11] & 3u) << 4));
+            const uint16_t widthMm = d[12] | ((d[14] & 0xf0u) << 4);
+            const uint16_t heightMm = d[13] | ((d[14] & 15u) << 8);
+            if (widthMm && heightMm) {
+                out.widthMm = widthMm;
+                out.heightMm = heightMm;
+            }
             /* Digital separate sync (bits 4:3 = 11): bit2 = V+, bit1 = H+ */
             if ((d[17] & 0x18u) == 0x18u) {
                 out.vSyncNeg = (d[17] & 0x04u) == 0u;
@@ -1183,7 +1201,21 @@ static inline uint32_t modeMilliHz(const VideoMode &mode)
     return total ? (uint64_t(mode.pclkKhz) * 1000000u + total / 2u) / total : 0u;
 }
 
+static constexpr bool externalMode(uint32_t width, uint32_t height)
+{
+    return (width == 1920 && (height == 1080 || height == 1200)) ||
+           (width == 2560 && (height == 1440 || height == 1600));
+}
+
+// Validate the complete surface before splitting it over two source pipes.
+static inline bool externalSurface(uint64_t w, uint64_t h, uint32_t outW, uint32_t outH)
+{
+    return externalMode(outW, outH) && w >= 1280 && w <= 4096 && !(w & 1u) &&
+           h <= 2560 && w * outH == h * outW;
+}
+
 struct ExternalTimings {
+    EdidSummary identity{};
     VideoMode modes[3]{};
     uint32_t count = 0;
 
@@ -1193,10 +1225,12 @@ struct ExternalTimings {
     {
         count = 1;
         modes[0] = active;
-        if (mbps != 5400u || lanes != 4u || !edid || length < 128u) return;
-        EdidSummary summary{};
+        identity = {};
+        if (!edid || length < 128u || !parseEdidBlock0(edid, identity) || mbps != 5400u || lanes != 4u)
+            return;
+        const auto &summary = identity;
         VideoMode normal{}, fast{}, highest{};
-        if (!parseEdidBlock0(edid, summary) || summary.product != 0xbc5au || strcmp(summary.mfg, "CYS") ||
+        if (summary.product != 0xbc5au || strcmp(summary.mfg, "CYS") ||
             !videoModeFromEdid(summary, normal) || normal.pclkKhz != 267800u ||
             normal.hdisplay != 2560u || normal.vdisplay != 1600u || normal.htotal != 2720u ||
             normal.vtotal != 1641u || normal.hsyncStart != 2608u || normal.hsyncEnd != 2640u ||
@@ -1594,20 +1628,21 @@ static inline void dpuExternalCursorLayer(volatile uint32_t *mdp, uint32_t opts,
     mdp[control + kCtlFlush / 4u] = flush;
 }
 
-static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, uint32_t width, uint32_t height)
+static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, uint32_t width, uint32_t height,
+                                       uint32_t outW = 2560u, uint32_t outH = 1600u)
 {
-    if (!mdp || !width || !height || (width & 1u) || width > 4096u || height > 2560u ||
-        width * 5u != height * 8u || !(opts & kMirOptDualFetch) || !(opts & kMirOptCtl1) ||
+    if (!mdp || !externalSurface(width, height, outW, outH) ||
+        !(opts & kMirOptDualFetch) || !(opts & kMirOptCtl1) ||
         (opts & (kMirOptBorderOnly | kMirOptDma1))) return false;
     const uint32_t source = (height << 16) | (width / 2u);
-    const uint32_t target = (1600u << 16) | 1280u;
+    const uint32_t target = (outH << 16) | (outW / 2u);
     for (uint32_t part = 0; part < 2; ++part) {
         const uint32_t pipe = part ? kMdpVig3 : kMdpVig2;
         mdp[(pipe + kSsppSrcSize) / 4u] = source;
         mdp[(pipe + kSsppImgSize) / 4u] = (height << 16) | width;
         mdp[(pipe + kSsppSrcXy) / 4u] = part * (width / 2u);
         mdp[(pipe + kSsppOutSize) / 4u] = target;
-        mdp[(pipe + kSsppOutXy) / 4u] = part * 1280u;
+        mdp[(pipe + kSsppOutXy) / 4u] = part * (outW / 2u);
         dpuMirrorScaler(mdp, pipe, source, target);
         for (uint32_t channel = 0; channel < 3u; ++channel)
             mdp[(pipe + 0x108u + channel * 0x10u) / 4u] = source;

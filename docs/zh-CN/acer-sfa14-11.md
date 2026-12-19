@@ -628,6 +628,10 @@ swiftc -parse-as-library tools/acer-sfa14-11/check-dictation.swift -o /tmp/check
 
 **G11、G12 镜像几何。** 用模拟寄存器检查四档 HiDPI 与四种外屏时序的 16 种组合，覆盖连接时取图、切换缩放、中心和右下角指针坐标。1920×1080 和 2560×1440 各侧留黑 96 和 128 像素，1920×1200 和 2560×1600 全幅。切换档位时按当前可见区域更新外屏，避免显示固定画布的空白部分。原生屏幕时序、实际像素和稳定性仍需外屏验证。
 
+**G13 扩展桌面，待实测。** 增加独立启动项 `acer-ext`，复用 `acer-dsp.macho`，启用直接翻帧、第二显示输出和自动连接。默认启动项未改。外屏原来限定为单一型号的 2560×1600 显示器。现在按 EDID 读取厂商、型号和尺寸，按实际输出比例校验桌面缓冲区。主机测试覆盖上述四种时序、切换显示器、截断的 EDID 和比例不匹配的画面。暂未覆盖 4K 输出和双外屏并用。
+
+随 27.3 构建复制 `install-dp.sh`、`org.x1e.dp0.plist` 和 `x1e-dp0d` 到宏碁同一目录。在内屏桌面执行 `sudo bash install-dp.sh`，重启选 `acer-ext`。服务记录写在 `/var/log/x1e-dp0.log`。拔掉外屏后可运行 `sudo bash install-dp.sh remove` 移除服务。
+
 **接屏时核对。** 在启用 `acer-panel` 和 `x1e-batt` 的启动项上读取 `sysctl debug.x1e_typec_status debug.x1e_dp0_port debug.x1e_dp0_changes`。HDMI 看 `hdmiHPD`，−1 表示未取得稳定读数。USB-C 需要启用 `debug.x1e_typec_pan`，观察 p0。端口值低八位 1、2 表示 USB-C 两个方向，5 表示 HDMI。选中端口不代表外屏出画。仍需实测链路训练、画面、拔出恢复和扩展桌面。
 
 ### F04 刷新率切换 · F03 内屏高刷

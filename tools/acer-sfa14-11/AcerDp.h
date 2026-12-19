@@ -33,8 +33,7 @@ struct Connectors : x1e_typec_dp::DpConnectors {
 // Mirror the active 16:10 viewport, not the full 3600x2250 allocation.
 // Both mixers consume equal halves and paint the margins using the black border.
 constexpr uint32_t fit(uint32_t w, uint32_t h) {
-    return ((w == 1920 && (h == 1080 || h == 1200)) ||
-            (w == 2560 && (h == 1440 || h == 1600))) ? h * 8 / 5 : 0;
+    return x1e_typec_dp::externalMode(w, h) ? h * 8 / 5 : 0;
 }
 
 inline void resizeMirror(volatile uint32_t *mdp, uint32_t options, uint32_t w, uint32_t h) {

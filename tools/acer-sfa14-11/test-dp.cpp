@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "AcerDp.h"
 #include <cassert>
+#include <initializer_list>
 
 #define ACER_PANEL_TEST
 static void IOSleep(unsigned) {}
@@ -59,8 +60,57 @@ static void testMirror() {
     }
 }
 
+static void testExtendedDesktop() {
+    using namespace x1e_typec_dp;
+    constexpr uint32_t dual = kDesktopOptions | kMirOptDualFetch;
+    static uint32_t mdp[0x80000 / 4];
+    for (auto width : {1920u, 2560u}) {
+        for (auto height : {width * 9 / 16, width * 5 / 8}) {
+            const uint32_t srcW = 3840, srcH = srcW * height / width;
+            assert(dpuExternalGeometry(mdp, dual, srcW, srcH, width, height));
+            assert(mdp[(kMdpVig2 + kSsppOutSize) / 4] == ((height << 16) | width / 2));
+            assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == width / 2);
+            assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == srcW / 2);
+            assert(mdp[(kMdpVig3 + kSsppOutSize) / 4] == ((height << 16) | width / 2));
+            assert(!dpuExternalGeometry(mdp, dual, srcW, srcH - 1, width, height));
+            assert(dpuExternalGeometry(mdp, dual, width, height, width, height));
+            assert(mdp[(kMdpVig2 + 0xa04) / 4] == (1u << 14));
+        }
+    }
+    assert(!externalSurface(UINT64_MAX, 1, 1920, 1080));
+    assert(!externalSurface(1280, 720, 3840, 2160));
+
+    // A different monitor on the same head must replace, then clear, the previous identity.
+    uint8_t edid[128] = {0,255,255,255,255,255,255,0, 0x04,0x43,0x34,0x12};
+    edid[16] = 21;
+    edid[17] = 35;
+    edid[21] = 52;
+    edid[22] = 29;
+    uint8_t dtd[] = {0x02,0x3a,0x80,0x18,0x71,0x38,0x2d,0x40,88,44,0x45,0, 0xfd,0x1e,0x11,0,0,0x1e};
+    memcpy(edid + 54, dtd, sizeof(dtd));
+    auto checksum = [&]() {
+        edid[127] = 0;
+        for (int i = 0; i < 127; ++i) edid[127] -= edid[i];
+    };
+    checksum();
+    ExternalTimings timings{};
+    timings.build({}, edid, sizeof(edid), 0, 4);
+    const auto &id = timings.identity;
+    assert(id.valid && id.widthMm == 509 && id.heightMm == 286);
+    assert(!strcmp(id.mfg, "ABC") && id.product == 0x1234 && id.modelId == 0x04431234);
+    assert(id.year == 2025 && id.week == 21);
+    memset(edid + 54 + 12, 0, 3);
+    edid[10]++;
+    checksum();
+    timings.build({}, edid, sizeof(edid), 2700, 4);
+    assert(id.valid && id.widthMm == 520 && id.heightMm == 290 && id.product == 0x1235);
+    timings.build({}, edid, 40, 2700, 4);
+    assert(!id.valid && !id.widthMm && !id.modelId);
+}
+
 int main() {
     testMirror();
+    testExtendedDesktop();
     using namespace x1e_typec_dp;
     acer_dp::Connectors ports{};
     const auto usb = packPort(1, 2, 3, 0xff01, true);
