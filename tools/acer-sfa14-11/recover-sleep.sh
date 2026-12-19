@@ -62,6 +62,14 @@ idle && stalled && idle || exit 0
 # Drop the queued request as well as the blocked process. Restore Apple's
 # original on-demand job immediately, even if this script is interrupted.
 restore() {
+    # bootout can return while print still sees the departing job. Only a
+    # successful bootstrap confirms that we installed its replacement.
+    local attempt
+    for attempt in {1..20}; do
+        launchctl bootstrap "$domain" "$plist" 2>/dev/null && return 0
+        sleep 0.25
+    done
+    # A concurrent client may have re-registered the service.
     launchctl print "$service" >/dev/null 2>&1 || launchctl bootstrap "$domain" "$plist"
 }
 trap restore EXIT
