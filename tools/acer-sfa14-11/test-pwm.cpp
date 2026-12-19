@@ -11,6 +11,7 @@ int main()
     assert(matches(0x101eb00, 0, 0x1eb));
     assert(!matches(0x101eb00, 1, 0x1eb));
     assert(!matches(0x100eb00, 0, 0x1eb));
+    assert(sourceForPower(false) == 0 && sourceForPower(true) == 0x82);
     assert(duty(0, false) == 511 && duty(kMax, false) == 511);
     assert(duty(0, true) < 511 && duty(kMax, true) == 0);
     assert(duty(kStart, true) == 374);

@@ -7,8 +7,13 @@ namespace acer_pwm {
 constexpr uint16_t kMax = 2047; // Same units as the display service and key steps.
 constexpr uint16_t kStart = 512;
 
-// GPIO8 inverts the 9-bit PWM. Keep a usable minimum for the slider, but
-// reserve a true zero-light level for display power off.
+// Inverted PWM at 511/512 still leaves the desktop faintly visible.
+// Select constant low only for display power off. Keep the slider usable.
+constexpr uint8_t sourceForPower(bool awake)
+{
+    return awake ? 0x82 : 0x00;
+}
+
 constexpr uint16_t duty(uint16_t raw, bool awake)
 {
     return !awake ? 511 : raw >= kMax ? 0 : (uint16_t)(((kMax - raw) * 499u + kMax / 2u) / kMax);
@@ -22,6 +27,7 @@ constexpr bool matches(uint32_t mapping, uint32_t owner, uint16_t peripheral)
 #ifndef ACER_PWM_TEST
 static bool requested;
 static bool ready;
+static bool restoreSource;
 static unsigned pwm, pin;
 
 struct Region {
@@ -116,7 +122,7 @@ static bool initialize()
     if (clock != 0x0507 && !put(pwm, 0x41, 0x0507, 2)) return false;
     if (!setDuty(duty(kStart, true))) return false;
     if (!(control & 0x80) && !put(pwm, 0x46, 0x80)) return false;
-    if (source != 0x82 && !put(pin, 0x44, 0x82)) return false;
+    if (source != sourceForPower(true) && !put(pin, 0x44, sourceForPower(true))) return false;
     return true;
 }
 
@@ -128,6 +134,15 @@ static int apply(XnuDisplay *display, uint16_t raw, bool awake)
     const uint16_t target = duty(raw, awake);
     IOLockLock(gX1EEdpAuxLock);
     bool ok = setDuty(target);
+    if (!awake || restoreSource) {
+        // Program duty before reconnecting PWM. Retry on the next update
+        // if either the source write or its readback failed on wake.
+        uint16_t actual = 0;
+        const uint8_t source = sourceForPower(awake);
+        bool switched = put(pin, 0x44, source) && get(pin, 0x44, actual) && actual == source;
+        restoreSource = !awake || !switched;
+        ok = ok && switched;
+    }
     if (ok) {
         gX1EBrightnessRaw = raw;
         __atomic_store_n(&gX1EBrightnessPct, (int)pct, __ATOMIC_RELEASE);
@@ -135,7 +150,8 @@ static int apply(XnuDisplay *display, uint16_t raw, bool awake)
     }
     IOLockUnlock(gX1EEdpAuxLock);
     char info[112];
-    snprintf(info, sizeof(info), "pct=%u raw=%u/%u duty=%u/511 verified=%u", pct, raw, kMax, target, ok);
+    snprintf(info, sizeof(info), "pct=%u raw=%u/%u duty=%u/511 verified=%u source=%#x",
+             pct, raw, kMax, target, ok, sourceForPower(awake));
     display->setProperty("AcerBacklight", info);
     return ok ? 0 : EIO;
 }
