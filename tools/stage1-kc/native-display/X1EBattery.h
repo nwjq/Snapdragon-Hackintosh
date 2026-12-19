@@ -254,10 +254,22 @@ struct BattSnapshot {
     bool limitHeld;
 };
 
-static inline uint32_t capacityMah(uint32_t value, uint32_t powerUnit)
+static inline uint32_t nominalMv(const BattSnapshot &s)
 {
-    return powerUnit == 0u
-        ? static_cast<uint32_t>((static_cast<uint64_t>(value) * 1000ULL) / kNominalVoltageMv)
+    if (s.designMv >= 3000u && s.designMv <= 25000u) return s.designMv;
+    // Acer's 50.01 Wh 3S pack reports zero design voltage via GLINK.
+    if (s.powerUnit == 0u && s.designCap == 50010u &&
+        !__builtin_memcmp(s.model, "418577PV-3S", sizeof("418577PV-3S")))
+        return 11550u;
+    return kNominalVoltageMv;
+}
+
+static inline uint32_t capacityMah(uint32_t value, const BattSnapshot &s)
+{
+    // Energy is in mWh. Use the pack rating, not the instantaneous charge voltage.
+    const uint32_t mv = nominalMv(s);
+    return s.powerUnit == 0u
+        ? static_cast<uint32_t>((static_cast<uint64_t>(value) * 1000ULL) / mv)
         : value;
 }
 
@@ -289,9 +301,9 @@ static inline OSDictionary *createBatteryData(const BattSnapshot &s)
 {
     OSDictionary *data = OSDictionary::withCapacity(12);
     if (!data) return nullptr;
-    const uint32_t remaining = capacityMah(s.curCap, s.powerUnit);
-    const uint32_t maximum = capacityMah(s.fullCap, s.powerUnit);
-    const uint32_t design = capacityMah(s.designCap, s.powerUnit);
+    const uint32_t remaining = capacityMah(s.curCap, s);
+    const uint32_t maximum = capacityMah(s.fullCap, s);
+    const uint32_t design = capacityMah(s.designCap, s);
     bool ok = dictionarySetString(data, "Serial", s.stableSerial[0] ? s.stableSerial : "X1E-BATTERY") &&
         dictionarySetNumber(data, "RemainingCapacity", remaining) &&
         dictionarySetNumber(data, "MaxCapacity", maximum) &&
@@ -365,9 +377,13 @@ public:
         setFlag("FullyCharged", s.full);
         setFlag("AppleRawExternalConnected", s.external);
         setNum("InstantAmperage", s.amperageMa);
-        uint32_t rawCurMah = x1e_batt::capacityMah(s.curCap, s.powerUnit);
-        uint32_t rawFullMah = x1e_batt::capacityMah(s.fullCap, s.powerUnit);
-        uint32_t rawDesMah = x1e_batt::capacityMah(s.designCap, s.powerUnit);
+        if (s.infoValid) {
+            setNum("DesignVoltage", s.designMv);
+            setNum("X1ECapacityVoltage", x1e_batt::nominalMv(s));
+        }
+        uint32_t rawCurMah = x1e_batt::capacityMah(s.curCap, s);
+        uint32_t rawFullMah = x1e_batt::capacityMah(s.fullCap, s);
+        uint32_t rawDesMah = x1e_batt::capacityMah(s.designCap, s);
         if (rawFullMah > 0) {
             setNum("AppleRawCurrentCapacity", rawCurMah);
             setNum("AppleRawMaxCapacity", rawFullMah);
@@ -417,14 +433,9 @@ public:
                 const bool wireless = (s.chgSource == 3u);
                 x1e_batt::dictionarySetNumber(adapterDetails, "AdapterID", 0x1001);
                 x1e_batt::dictionarySetNumber(adapterDetails, "FamilyCode", static_cast<int64_t>(static_cast<int32_t>(0xe000400aU)), 64u);
-                x1e_batt::dictionarySetNumber(adapterDetails, "Watts", 65);
-                x1e_batt::dictionarySetNumber(adapterDetails, "AdapterVoltage", 20000);
-                x1e_batt::dictionarySetNumber(adapterDetails, "Current", 3250);
-                x1e_batt::dictionarySetNumber(adapterDetails, "AdapterPowerTier", 2);
                 x1e_batt::dictionarySetBool(adapterDetails, "IsWireless", wireless);
                 x1e_batt::dictionarySetString(adapterDetails, "Description", wireless ? "wireless charger" : "pd charger");
-                x1e_batt::dictionarySetString(adapterDetails, "Name", "65W USB-C Power Adapter");
-                x1e_batt::dictionarySetString(adapterDetails, "Manufacturer", "Lenovo");
+                x1e_batt::dictionarySetString(adapterDetails, "Name", wireless ? "Wireless Charger" : "USB-C Power Adapter");
                 setDictionary("AdapterDetails", adapterDetails);
                 OSArray *rawAdapters = OSArray::withCapacity(1);
                 if (rawAdapters) {
