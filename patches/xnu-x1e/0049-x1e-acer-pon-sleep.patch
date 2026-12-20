@@ -1,0 +1,139 @@
+Subject: [PATCH] x1e: sample power key release latch during Acer S2Idle
+
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -87,6 +87,9 @@
+
+ static volatile int x1e_sleep_on = 0;
+ static uint32_t x1e_sleep_poll_ms = 50u;
++static uint32_t acer_latch_status;
++static volatile uint32_t *acer_pon_write;
++static bool acer_poll_explicit;
+ static volatile uint32_t x1e_sleep_max_s = 0u;
+ static uint32_t x1e_sleep_kbd_wake = 1u;
+ static uint32_t x1e_sleep_wdt_en = 1u;
+@@ -265,6 +268,44 @@
+ 	return (sts & X1E_PON_KPDPWR_BIT) ? 1 : 0;
+ }
+
++/* Only consume the HLOS power-key release latch. Do not change the
++ * interrupt enable, polarity, interrupt routing or reset policy. */
++static int
++acer_latched_key(void)
++{
++	uint8_t st = 0;
++	if (x1e_spmi_read_obsrvr(x1e_pon_apid, 0x18, &st, 1u)) {
++		return -1;
++	}
++	return (st & X1E_PON_KPDPWR_BIT) != 0;
++}
++
++static bool
++acer_arm_latched_key(void)
++{
++	uint8_t subtype = 0, cfg[3] = {}, en = 0;
++	volatile uint32_t *ch = acer_pon_write;
++	if (!ch || x1e_pon_apid < 0 || (x1e_spmi_cnfg[x1e_pon_apid] & 7u) ||
++	    x1e_spmi_read_obsrvr(x1e_pon_apid, 0x05, &subtype, 1u) || subtype != 9u ||
++	    x1e_spmi_read_obsrvr(x1e_pon_apid, 0x11, cfg, 3u) ||
++	    x1e_spmi_read_obsrvr(x1e_pon_apid, 0x15, &en, 1u) ||
++	    !(cfg[0] & ~cfg[1] & cfg[2] & en & X1E_PON_KPDPWR_BIT)) {
++		return false;
++	}
++	int pending = acer_latched_key();
++	if (pending == 1) {
++		ch[4] = X1E_PON_KPDPWR_BIT;
++		__builtin_arm_dsb(DSB_SY);
++		ch[0] = 0x14u << 4; /* write one byte to INT_LATCHED_CLR */
++		__builtin_arm_dsb(DSB_SY);
++		if (!x1e_spmi_wait_done(&ch[2], 50000)) {
++			return false;
++		}
++		pending = acer_latched_key();
++	}
++	return pending == 0;
++}
++
+ static void
+ x1e_s2idle_hw_setup(void)
+ {
+@@ -291,6 +332,9 @@
+ 		if ((ver >> 28) == 7u && cnt != 0u && cnt <= 1024u) {
+ 			x1e_spmi_count = cnt;
+ 			x1e_pon_apid = x1e_spmi_find_apid(X1E_PON_PPID);
++			if (panel == 2 && x1e_pon_apid >= 0 && !(x1e_spmi_cnfg[x1e_pon_apid] & 7u)) {
++				acer_pon_write = (volatile uint32_t *)ml_io_map(0xc500000ULL + (uint64_t)x1e_pon_apid * 0x1000u, 0x1000u);
++			}
+ 		}
+ 	}
+
+@@ -674,6 +718,8 @@
+ 		x1e_wait_pwrkey_release(ipi);
+ 	}
+
++	bool latch = acer_arm_latched_key();
++	acer_latch_status = latch ? 1u : 0u;
+ 	x1e_sleep_last_polls = 0ULL;
+ 	for (;;) {
+ 		int cur_lid = x1e_read_tlmm_io(x1e_gpio92);
+@@ -691,6 +737,16 @@
+ 			x1e_wait_pwrkey_release(ipi);
+ 			return X1E_WAKE_POWER_KEY;
+ 		}
++		if (latch) {
++			int released = acer_latched_key();
++			if (released == 1) {
++				acer_latch_status = 2;
++				return X1E_WAKE_POWER_KEY;
++			} else if (released < 0) {
++				latch = false;
++				acer_latch_status = 3;
++			}
++		}
+
+ 		if (x1e_sleep_kbd_wake && cur_lid != 0) {
+ 			if ((kbd_at_entry == 1 && x1e_read_tlmm_io(x1e_gpio67) == 0) ||
+@@ -708,7 +764,14 @@
+ 			last_ping = now;
+ 		}
+
+-		x1e_timer_in(poll_ticks);
++		uint64_t next = poll_ticks;
++		if (latch && !acer_poll_explicit && (now - start_cnt) >= 2u * frq && !lid_open_debounce) {
++			next = frq / 4u;
++		}
++		if (acer_pon_write && limit_ticks && next > limit_ticks - (now - start_cnt)) {
++			next = limit_ticks - (now - start_cnt);
++		}
++		x1e_timer_in(next);
+ 		__builtin_arm_dsb(DSB_SY);
+ 		x1e_wait_idle(cpu_number(), true);
+
+@@ -949,7 +1012,7 @@
+ 	}
+ 	int n = snprintf(buf, len,
+ 	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d"
+-	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu cl=%u groups=%#x denied=%#x clrc=%d",
++	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu latch=%u cl=%u groups=%#x denied=%#x clrc=%d",
+ 	    x1e_sleep_enabled() ? 1 : 0,
+ 	    x1e_sleep_count, x1e_sleep_aborts,
+ 	    x1e_s2idle_reason_name(x1e_sleep_last_reason_val), x1e_sleep_last_reason_val,
+@@ -960,7 +1023,7 @@
+ 	    x1e_sleep_last_polls, os_atomic_load(&x1e_retained, relaxed),
+ 	    os_atomic_load(&x1e_retention_failed, relaxed), os_atomic_load(&x1e_retention_rc, relaxed),
+ 	    (x1e_retention_ticks * 1000ULL) / __builtin_arm_rsr64("CNTFRQ_EL0"),
+-	    acer_cluster_level, os_atomic_load(&acer_cluster_ok, relaxed),
++	    acer_latch_status, acer_cluster_level, os_atomic_load(&acer_cluster_ok, relaxed),
+ 	    os_atomic_load(&acer_cluster_failed, relaxed), os_atomic_load(&acer_cluster_rc, relaxed));
+ 	if (n < 0) {
+ 		return 0u;
+@@ -975,7 +1038,7 @@
+ 	if (PE_parse_boot_argn("x1e-sleep", &on, sizeof(on)) && on != 0u) {
+ 		os_atomic_store(&x1e_sleep_on, 1, release);
+ 	}
+-	PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));
++	acer_poll_explicit = PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));
+ 	if (x1e_sleep_poll_ms < 10u) {
+ 		x1e_sleep_poll_ms = 10u;
+ 	} else if (x1e_sleep_poll_ms > 500u) {
