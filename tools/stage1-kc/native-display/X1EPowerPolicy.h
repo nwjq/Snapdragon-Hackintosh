@@ -40,6 +40,8 @@ struct CpuBudget {
     uint32_t busyMs = 0;
     bool warm = false;
     bool hot = false;
+    bool parallel = false;
+    bool cooling = false;
 
     void sample(uint32_t sum, uint32_t ms, int32_t mc)
     {
@@ -47,9 +49,11 @@ struct CpuBudget {
         // gives isolated short dips in demand time to settle.
         if (sum >= 220) busyMs = busyMs + ms > 2200 ? 2200 : busyMs + ms;
         else if (sum < 180) busyMs = busyMs > ms ? busyMs - ms : 0;
+        parallel = sum >= 650 || (parallel && sum >= 500);
         if (mc <= 0) return;
         warm = mc >= 62500 || (warm && mc >= 56000);
         hot = mc >= 72500 || (hot && mc >= 64500);
+        cooling = mc >= 77500 || (cooling && mc >= 71000);
     }
     uint32_t limit(uint32_t mode, bool primary, bool input) const
     {
@@ -58,6 +62,14 @@ struct CpuBudget {
         if (mode == saver) {
             if (primary && input) return 8;
             return hot || (warm && sustained) ? 6 : sustained ? 7 : 8;
+        }
+        // Starting all three clusters at 3.42 GHz can reach 90 C before
+        // the next thermal sample. Keep the first parallel burst at 2.71
+        // and settle at 2.52 GHz unless the die needs to cool further.
+        if (parallel) {
+            if (cooling) return 7;
+            if (primary && input) return hot ? 9 : 10;
+            return hot || busyMs >= 1700 ? 8 : 9;
         }
         if (primary && input) return hot ? 10 : 12;
         if (sustained && hot) return 7;
