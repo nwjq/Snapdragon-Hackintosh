@@ -35,21 +35,53 @@ esac
 [[ $(uname -r) == 27.3.0 ]] || exit 0
 [[ $(sysctl -n debug.x1e_cdsp_fw 2>/dev/null) == 1 ]] || exit 0
 [[ $(sysctl -n debug.x1e_ane_chipid) == 1 ]] || fail "缺少 ANE 兼容标识"
+# 图形会话可能早于显示驱动的 VPU 接口。不能把查询失败当作已完成初始化。
+video=
 for ((i=0;i<90;i++)); do
-  pgrep -x WindowServer >/dev/null && break
+  if pgrep -x WindowServer >/dev/null && video=$(sysctl -n debug.x1e_vpu_status 2>/dev/null); then
+    break
+  fi
   sleep 1
 done
-pgrep -x WindowServer >/dev/null || fail "未进入图形会话"
+[[ -n $video ]] || fail "未进入图形会话或视频驱动未就绪"
 # VPU 和 CDSP 共用 SMMU。先同步完成视频初始化，再由启动脚本复查状态。
-case $(sysctl -n debug.x1e_vpu_status) in
+case $video in
   'st=0 '*|'st=1 '*)
     sysctl -w debug.x1e_vpu_ctrl=1
-    sysctl -n debug.x1e_vpu_status | grep -q 'mdt=0.*pas9=0/0x1'
-    sysctl -w debug.x1e_vpu_ctrl=2 ;;
+    case "$(sysctl -n debug.x1e_vpu_status) " in
+      'st=20 err=0 '*) ;;  # 其他客户端已完成初始化
+      'st=1 err=0 '*mdt=0*' pas9=0/0x1 '*) sysctl -w debug.x1e_vpu_ctrl=2 ;;
+      *) fail "VPU 固件预检失败" ;;
+    esac ;;
 esac
 X1E_ACER_BUILD=$(sw_vers -buildVersion) "$dir/x1e-cdsp-npu-boot.sh"
-/usr/local/bin/x1e-npud &
-pid=$!
+
+# 开机磁盘繁忙时，先读入模块，避免在 DSP 等待下一次文件回调时才读盘。
+skel=/usr/local/lib/dsp/libx1e_npu_skel.so
+if [[ -f $skel ]]; then
+  cat "$skel" >/dev/null || echo "预读模块失败，沿用运行时搜索路径" >&2
+fi
+ready() { /usr/local/bin/x1e-ane-stat | grep -q "npud .*online pid=$pid .*hmx=1 "; }
+# npud 仅在初始化 DSP 失败时返回 2。允许重新打开一次会话，不重复上电。
+for attempt in 1 2; do
+  /usr/local/bin/x1e-npud &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true' EXIT
+  for ((i=0;i<=30;i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    ready && break 2
+    ((i < 30)) || fail "Hexagon 服务未就绪"
+    sleep 1
+  done
+  status=0
+  wait "$pid" || status=$?
+  trap - EXIT
+  [[ $attempt == 1 && $status == 2 ]] || fail "Hexagon 服务启动失败，退出码 $status"
+  [[ $(sysctl -n debug.x1e_cdsp_pas) == 11 ]] || fail "CDSP 已离线"
+  echo "Hexagon 首次初始化失败，重开一次推理会话"
+  sleep 1
+done
+
 unload() {
   launchctl bootout "system/$1" 2>/dev/null || true
   local n
@@ -67,14 +99,6 @@ restore() {
     launchctl bootstrap system "/System/Library/LaunchDaemons/com.apple.$name.plist" 2>/dev/null || true
   done
 }
-trap 'kill "$pid" 2>/dev/null || true' EXIT
-ready() { /usr/local/bin/x1e-ane-stat | grep -q 'npud .*online .*hmx=1 '; }
-for ((i=0;i<30;i++)); do
-  kill -0 "$pid"
-  ready && break
-  sleep 1
-done
-ready || fail "Hexagon 服务未就绪"
 [[ ! -e $temp ]] || fail "已存在独立的 ANE 启动项"
 trap 'restore; kill "$pid" 2>/dev/null || true' EXIT
 for name in aned aneuserd; do
