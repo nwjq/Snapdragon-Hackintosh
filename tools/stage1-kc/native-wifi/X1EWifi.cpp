@@ -1151,7 +1151,11 @@ IOService *findX1EEthernet()
             while (OSObject *o = it->getNextObject()) {
                 IOService *intf = OSDynamicCast(IOService, o);
                 OSString *name = intf ? OSDynamicCast(OSString, intf->getProperty("IOInterfaceName")) : nullptr;
-                IOService *ctl = (name && name->isEqualTo("en0")) ? intf->getProvider() : nullptr;
+                // The controller publishes its role before BSD assigns en0. Waiting
+                // for the name can leave airportd racing the one-second retry.
+                OSString *role = intf ? OSDynamicCast(OSString, intf->getProperty("IO80211InterfaceRole")) : nullptr;
+                const bool infra = name ? name->isEqualTo("en0") : role && role->isEqualTo("Infrastructure");
+                IOService *ctl = infra ? intf->getProvider() : nullptr;
                 if (ctl && ctl->metaCast("X1EEthernet")) {
                     ctl->retain();
                     found = ctl;

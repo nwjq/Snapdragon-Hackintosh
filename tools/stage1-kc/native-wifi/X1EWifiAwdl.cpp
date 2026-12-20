@@ -582,7 +582,11 @@ IOService *findAwdlEthernet()
             while (OSObject *o = it->getNextObject()) {
                 IOService *intf = OSDynamicCast(IOService, o);
                 OSString *name = intf ? OSDynamicCast(OSString, intf->getProperty("IOInterfaceName")) : nullptr;
-                IOService *ctl = (name && name->isEqualTo("awdl0")) ? intf->getProvider() : nullptr;
+                // en0 can attach before BSD names either interface. Discover the
+                // companion by its distinct role during the same early window.
+                OSString *role = intf ? OSDynamicCast(OSString, intf->getProperty("IO80211VirtualInterfaceRole")) : nullptr;
+                const bool airLink = name ? name->isEqualTo("awdl0") : role && role->isEqualTo("AirLink");
+                IOService *ctl = airLink ? intf->getProvider() : nullptr;
                 if (ctl && ctl->metaCast("X1EEthernet")) {
                     ctl->retain();
                     found = ctl;

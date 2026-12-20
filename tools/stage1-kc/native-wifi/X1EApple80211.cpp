@@ -43,6 +43,8 @@ extern "C" {
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
 
+extern "C" void x1e_a80211_driver_available(void);
+
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 // X1EWifi.cpp
@@ -146,7 +148,7 @@ constexpr uint32_t kChanWidth160 = 0x0800u;
 constexpr uint32_t kChanBand6Ghz = 0x2000u;
 bool gAssocModern;
 bool gJoinPending;
-bool gDriverAvailablePosted;
+bool gFirstCapsReported;
 unsigned gScanCursor, gScanning, gResultsShown;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
@@ -1028,11 +1030,10 @@ int apple80211(bool set, apple80211req &rq)
             for (const unsigned bit : kExtraCaps)
                 out.raw[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
         }
-        if (!__atomic_exchange_n(&gDriverAvailablePosted, true, __ATOMIC_ACQ_REL)) {
-            driver_availability_event ev{};
-            ev.available = 1;
-            post_event(kEvDriverAvailable, &ev, sizeof ev);
-        }
+        // A successful radio scan may post availability before airportd starts
+        // listening. Announce it once at discovery even if the radio won the race.
+        if (!__atomic_exchange_n(&gFirstCapsReported, true, __ATOMIC_ACQ_REL))
+            x1e_a80211_driver_available();
         return answer_bytes(rq, out.raw, kCardCapsBytes);
     case kPhyMode: { // {version, supported, active}: 0x2 a, 0x4 b, 0x8 g, 0x10 n, 0x80 ac, 0x100 ax (W8)
         w[0] = 1;
@@ -1173,7 +1174,6 @@ extern "C" void x1e_a80211_driver_available(void)
 {
     driver_availability_event ev{};
     ev.available = 1;
-    __atomic_store_n(&gDriverAvailablePosted, true, __ATOMIC_RELEASE);
     post_event(kEvDriverAvailable, &ev, sizeof ev);
 }
 
