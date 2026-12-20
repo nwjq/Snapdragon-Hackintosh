@@ -96,6 +96,13 @@ def measure(paths, trim=0, timing=False, reference=None):
           f"跨刷新周期分布 {dict(sorted(steps.items()))}，"
           f"中间无新提交的周期 {empty}/{span}，同周期额外提交 {steps[0]}")
     if timing:
+        # Driver programming times, not the physical panel scan. Short
+        # traces cannot resolve a 1% tail independently of the worst gap.
+        if len(dt) >= 100:
+            tail = math.ceil(len(dt) / 100)
+            print(f"驱动更新间隔 P99 {dt[math.ceil(.99 * len(dt)) - 1]:.2f} ms，"
+                  f"最慢 1%（{tail} 个间隔）折合 {1000 / statistics.mean(dt[-tail:]):.1f} 帧/秒，"
+                  f"最长 {dt[-1]:.2f} ms")
         report_timing(rows, deltas)
 
 
