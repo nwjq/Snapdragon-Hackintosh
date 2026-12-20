@@ -10,6 +10,30 @@ inline uint64_t interactionNs(uint32_t mode)
     return mode == saver ? 96000000ULL : mode == normal ? 160000000ULL : 550000000ULL;
 }
 
+// The sampling period changes from 16 to 8 ms during animation. Counting
+// consecutive non-empty ticks therefore drops the boost on a smooth 60 Hz
+// stream and even on 120 Hz when the timer straddles a frame boundary.
+struct Animation {
+    uint32_t creditUs = 0;
+    bool active = false;
+
+    bool sample(uint64_t frames, uint64_t elapsedUs, bool highRefreshOnly)
+    {
+        if (elapsedUs > 64000 || frames > 8) {
+            *this = {};
+            return false;
+        }
+        // Require sustained >52 Hz, or >76 Hz during VPU playback and
+        // battery saver. A delayed tick can carry two 120 Hz frames.
+        const uint32_t perFrame = highRefreshOnly ? 13000 : 19000;
+        const uint32_t available = creditUs + (frames > 2 ? 2u : uint32_t(frames)) * perFrame;
+        creditUs = available > elapsedUs ? available - uint32_t(elapsedUs) : 0;
+        if (creditUs > 48000) creditUs = 48000;
+        active = creditUs >= 22000 || (active && creditUs > 0);
+        return active;
+    }
+};
+
 // Keep short bursts responsive, then trade frequency for efficiency when
 // multiple cores stay busy. This never overrides a lower TSENS safety cap.
 struct CpuBudget {

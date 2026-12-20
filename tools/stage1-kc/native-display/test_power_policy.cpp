@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "X1EPowerPolicy.h"
 #include <cassert>
+#include <initializer_list>
 
 int main()
 {
@@ -9,6 +10,27 @@ int main()
                             2188800,2515200,2707200,2976000,3206400,3417600};
     assert(interactionNs(normal) < interactionNs(legacy));
     assert(interactionNs(saver) < interactionNs(normal));
+    // Exercise the actual 8/16 ms feedback loop at different scan phases.
+    for (unsigned phase = 0; phase < 16000; phase += 500) {
+        for (unsigned hz : {24u, 30u, 60u, 120u}) {
+            for (bool high : {false, true}) {
+                Animation anim;
+                for (unsigned t = phase; t < 1000000;) {
+                    unsigned dt = anim.active ? 8000 : 16000;
+                    unsigned frames = ((t + dt) * hz) / 1000000 - (t * hz) / 1000000;
+                    bool enabled = anim.sample(frames, dt, high);
+                    if (t >= 250000) assert(enabled == (hz == 120 || (hz == 60 && !high)));
+                    t += dt;
+                }
+                assert(!anim.sample(0, 48000, high));
+            }
+        }
+    }
+    Animation burst;
+    assert(!burst.sample(1, 8000, false) && burst.sample(1, 8000, false));
+    assert(burst.sample(0, 16000, false));
+    assert(!burst.sample(1, 80000, false));
+    assert(!burst.sample(UINT64_MAX, 8000, false));
     GpuBudget gpu;
     const auto tick = [&](uint32_t pct, bool video = true, bool input = false,
                           uint32_t maxOpp = 11, unsigned mode = normal) {

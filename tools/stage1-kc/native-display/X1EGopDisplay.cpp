@@ -2117,16 +2117,22 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
 
     uint64_t frames = gX1EDisplay ? __atomic_load_n(&gX1EDisplay->fFrames, __ATOMIC_RELAXED) : 0u;
-    bool uiActive = (frames != gX1ECpuGovLastFrames);
+    const uint64_t delivered = frames - gX1ECpuGovLastFrames;
+    bool uiActive = delivered != 0;
     gX1ECpuGovLastFrames = frames;
-    static uint32_t gX1ECpuAnimStreak = 0u;
-    if (uiActive && gov == 3 && boostEnabled) {
-        if (gX1ECpuAnimStreak < 20u)
-            gX1ECpuAnimStreak++;
+    static x1e_power::Animation animation;
+    static uint64_t lastTick = 0;
+    uint64_t elapsedNs = 0;
+    if (lastTick && sampleTime >= lastTick)
+        absolutetime_to_nanoseconds(sampleTime - lastTick, &elapsedNs);
+    lastTick = sampleTime;
+    if (gov == 3 && boostEnabled && elapsedNs) {
+        const bool video = shared && __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED);
+        animation.sample(delivered, elapsedNs / 1000, video || mode == x1e_power::saver);
     } else {
-        gX1ECpuAnimStreak = 0u;
+        animation = {};
     }
-    const bool animBoost = (gX1ECpuAnimStreak >= 3u);
+    const bool animBoost = animation.active;
 
     if (gov == 3) {
         uint32_t maxU[3] = { 0u, 0u, 0u };
