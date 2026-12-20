@@ -9,6 +9,26 @@ int main()
                             2188800,2515200,2707200,2976000,3206400,3417600};
     assert(interactionNs(normal) < interactionNs(legacy));
     assert(interactionNs(saver) < interactionNs(normal));
+    CpuBudget budget;
+    for (int i = 0; i < 18; ++i) budget.sample(850, 16, 60000);
+    assert(budget.limit(normal, true, false) == 12);
+    budget.sample(850, 16, 60000);
+    assert(budget.limit(normal, true, false) == 12);
+    assert(budget.limit(normal, true, true) == 12);
+    budget.sample(850, 8, 66000);
+    assert(budget.limit(normal, false, false) == 11);
+    for (int i = 0; i < 90; ++i) budget.sample(850, 16, 66000);
+    assert(budget.limit(normal, false, false) == 8);
+    budget.sample(850, 8, 78000);
+    assert(budget.limit(normal, false, true) == 7);
+    assert(budget.limit(normal, true, true) == 10);
+    assert(budget.limit(saver, false, false) == 6);
+    assert(budget.limit(legacy, false, false) == 12);
+    budget.sample(0, 8, 67000);
+    assert(budget.hot);
+    for (int i = 0; i < 140; ++i) budget.sample(50, 16, 55000);
+    assert(!budget.warm && !budget.hot && !budget.busyMs);
+    assert(budget.limit(normal, true, false) == 12);
     for (unsigned m = normal; m <= saver; ++m) {
         for (unsigned i = 0; i <= 12; ++i) {
             // Only the active cluster needs the HID floor.

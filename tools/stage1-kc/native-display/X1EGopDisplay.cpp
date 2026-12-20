@@ -2102,13 +2102,16 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     }
 
     static uint64_t lastThermalSample = 0;
+    static int32_t budgetTempMc = 0;
+    static x1e_power::CpuBudget budget;
     const uint64_t sampleTime = mach_absolute_time();
     uint64_t sinceThermal = 0;
     if (sampleTime >= lastThermalSample)
         absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
     if (!lastThermalSample || sampleTime < lastThermalSample || sinceThermal >= 450000000ULL) {
         lastThermalSample = sampleTime;
-        (void)x1eTsensSampleAndUpdate();
+        const auto snap = x1eTsensSampleAndUpdate();
+        budgetTempMc = snap.valid ? snap.overallMaxMc : 0;
     }
     uint32_t thermalMaxLvl = __atomic_load_n(&gX1EThermalMaxLvl, __ATOMIC_ACQUIRE);
     if (thermalMaxLvl > 12u) thermalMaxLvl = 12u;
@@ -2172,6 +2175,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
 
             uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
+            budget.sample(totalBusyPct, (inputBoost || animBoost) ? 8u : 16u, budgetTempMc);
             uint32_t busiestCluster = 0u;
             if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
             if (sumU[2] > sumU[busiestCluster]) busiestCluster = 2u;
@@ -2192,16 +2196,17 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                                         d == top1Cluster, d == top2Cluster, inputBoost, animBoost, uiActive) :
                     x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                         inputBoost, animBoost, top1Cluster, top2Cluster);
-                if (wantL > thermalMaxLvl)
-                    wantL = thermalMaxLvl;
+                uint32_t cap = budget.limit(mode, d == top1Cluster, inputBoost);
+                if (cap > thermalMaxLvl) cap = thermalMaxLvl;
+                if (wantL > cap) wantL = cap;
 
                 if (wantL > curL) {
                     nextL[d] = wantL;
                     gX1EClusterHoldTicks[d] = mode ? ((inputBoost || animBoost) ? 4u : 2u) :
                                                      ((inputBoost || animBoost) ? 16u : 6u);
                     gX1EClusterDownDiv[d] = 0u;
-                } else if (curL > thermalMaxLvl || (mode == x1e_power::saver && curL > 8u)) {
-                    nextL[d] = (mode == x1e_power::saver && thermalMaxLvl > 8u) ? 8u : thermalMaxLvl;
+                } else if (curL > cap) {
+                    nextL[d] = cap;
                     gX1EClusterHoldTicks[d] = 0u;
                     gX1EClusterDownDiv[d] = 0u;
                 } else if (wantL < curL) {
