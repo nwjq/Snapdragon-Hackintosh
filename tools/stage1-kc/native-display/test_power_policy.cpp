@@ -9,6 +9,34 @@ int main()
                             2188800,2515200,2707200,2976000,3206400,3417600};
     assert(interactionNs(normal) < interactionNs(legacy));
     assert(interactionNs(saver) < interactionNs(normal));
+    GpuBudget gpu;
+    const auto tick = [&](uint32_t pct, bool video = true, bool input = false,
+                          uint32_t maxOpp = 11, unsigned mode = normal) {
+        return gpu.limit(mode, input, video, 0, 10000000, pct * 100000, maxOpp);
+    };
+    for (int i = 0; i < 15; ++i) assert(tick(i % 3 ? 0 : 33) == 11);
+    assert(tick(0) == 4);
+    assert(tick(0, true, false, 8, saver) == 3);
+    assert(tick(0, true, false, 2) == 2);
+    for (int i = 0; i < 32; ++i) assert(tick(i % 3 ? 0 : 55) == 4);
+    assert(tick(95) == 4);
+    assert(tick(85) == 11);
+    for (int i = 0; i < 32; ++i) assert(tick(12, false) == 11);
+    for (int i = 0; i < 16; ++i)
+        gpu.limit(normal, false, false, i % 3 == 0, 10000000, 1000000, 11);
+    assert(tick(0) == 4);
+    assert(tick(0, true, true) == 11);
+    for (int i = 0; i < 16; ++i) tick(10);
+    assert(gpu.limit(normal, false, true, 0, 90000000, 0, 11) == 11);
+    for (int i = 0; i < 16; ++i) tick(10);
+    assert(tick(10, true, false, 11, legacy) == 11);
+    for (int i = 0; i < 16; ++i)
+        gpu.limit(normal, false, false, i % 2, 10000000, 3100000, 11);
+    assert(tick(31) == 6);
+    assert(tick(31, true, false, 8, saver) == 4);
+    for (int i = 0; i < 16; ++i)
+        gpu.limit(normal, false, false, 1, 10000000, 2000000, 11);
+    assert(tick(31) == 11);
     CpuBudget budget;
     for (int i = 0; i < 18; ++i) budget.sample(850, 16, 60000);
     assert(budget.limit(normal, true, false) == 12);

@@ -78,4 +78,40 @@ inline uint32_t gpuFloor(uint32_t mode, uint32_t busyPct, bool input)
         return busyPct >= 40u ? 8u : input ? 6u : 4u;
     return busyPct >= 40u ? 11u : busyPct >= 22u ? 9u : input ? 8u : 6u;
 }
+
+// A 30 fps film can occupy a large fraction of one 10 ms tick while
+// leaving the next two ticks idle. Measure over several complete frames.
+struct GpuBudget {
+    uint64_t elapsed = 0, busy = 0, frames = 0;
+    bool light = false, steady = false, saturated = false;
+
+    uint32_t limit(uint32_t mode, bool input, bool video, uint64_t swaps,
+                   uint64_t dtNs, uint64_t busyNs, uint32_t maxOpp)
+    {
+        if (!mode || input || !dtNs || dtNs > 50000000ULL) {
+            *this = {};
+            return maxOpp;
+        }
+        const bool full = busyNs * 100 >= dtNs * 70;
+        if (full && saturated) {
+            *this = {};
+            return maxOpp;
+        }
+        saturated = full;
+        elapsed += dtNs;
+        busy += busyNs;
+        frames += swaps;
+        if (elapsed >= 160000000ULL) {
+            // Leave high-refresh animation and compute alone. A 60 Hz
+            // stream can straddle the boundaries of two sampling windows.
+            const bool paced = (video || frames >= 2) && frames * 1000000000ULL <= 72u * elapsed;
+            light = paced && busy * 100 <= elapsed * (light ? 28u : 17u);
+            steady = paced && busy * 100 <= elapsed * (steady ? 43u : 34u);
+            elapsed = busy = frames = 0;
+        }
+        if (!steady) return maxOpp;
+        const uint32_t cap = mode == saver ? (light ? 3u : 4u) : (light ? 4u : 6u);
+        return cap < maxOpp ? cap : maxOpp;
+    }
+};
 } // namespace x1e_power

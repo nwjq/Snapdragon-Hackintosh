@@ -1297,6 +1297,7 @@ static void gpuDcvsThread(void *, wait_result_t)
     uint32_t consecutiveFails = 0;
     uint32_t slumberFails = 0;
     x1e_slumber::CpuFloor cpuFloor{};
+    x1e_power::GpuBudget gpuBudget{};
 
     x1e_dcvs::X1EDcvsState dcvsState = {};
     dcvsState.curOpp = cur;
@@ -1307,6 +1308,7 @@ static void gpuDcvsThread(void *, wait_result_t)
 
         const bool isSleeping = __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE);
         const bool isSlumbering = x1eGpuIsSlumbering();
+        if (isSleeping || isSlumbering) gpuBudget = {};
         if (isSleeping) {
             cpuFloor = {};
             if (isSlumbering)
@@ -1352,6 +1354,7 @@ static void gpuDcvsThread(void *, wait_result_t)
         X1EPlatformShared *shared = x1ePlatformShared();
         const uint32_t mode = shared ? __atomic_load_n(&shared->powerMode, __ATOMIC_ACQUIRE) : 0;
         const bool saver = mode == x1e_power::saver;
+        const bool video = shared && __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED);
         if (saver && rtLock == 0) {
             if (tmCap > 8 && minOpp <= 8u) tmCap = 8;
             if (rtSwapOpp > 4) rtSwapOpp = 4;
@@ -1406,8 +1409,7 @@ static void gpuDcvsThread(void *, wait_result_t)
             minBwIdx = mode ? (saver ? 6u : 7u) : 8u;
         if (ddrFloor != 0 &&
             (cpuBw ||
-             (shared && (__atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
-                         __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u)) ||
+             video || (shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED)) ||
              cur >= 9u)) {
             if (minBwIdx < 8u)
                 minBwIdx = 8u;
@@ -1559,7 +1561,9 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (ddrFloor != 0 && sampleBusyPct >= 55u && minBwIdx < 8u)
             minBwIdx = 8u;
 
-        want = x1e_dcvs::clampOpp(want, minOpp, effMaxOpp);
+        const uint32_t cap = gpuBudget.limit(mode, inputActive || rtLock || displayOff,
+                                              video, swapDelta, dtNs, busyNs, effMaxOpp);
+        want = x1e_dcvs::clampOpp(want, minOpp, cap < minOpp ? minOpp : cap);
         uint32_t wantBw = bwIndexForOpp(want);
         if (wantBw < minBwIdx)
             wantBw = minBwIdx;
