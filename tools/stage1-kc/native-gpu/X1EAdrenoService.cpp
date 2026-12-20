@@ -1857,9 +1857,11 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
         return EPERM;
     X1EGpuSlumberStats ss{};
     x1eGpuGetSlumberStats(&ss);
-    char buf[256] = {};
+    char buf[416] = {};
+    uint64_t busyNs = 0;
+    const bool measured = x1eGmuReadBusyNs(&busyNs);
     snprintf(buf, sizeof(buf),
-             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u",
+             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u busy_ns=%llu measured=%d",
              __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE),
              ss.slumbering ? 1 : 0,
              ss.gxPowered ? 1 : 0,
@@ -1872,7 +1874,7 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
              static_cast<unsigned long long>(ss.totalSleepMs),
              static_cast<unsigned long long>(ss.lastWakeUs),
              static_cast<unsigned long long>(ss.maxWakeUs),
-             x1eGmuGetCurMHz());
+             x1eGmuGetCurMHz(), static_cast<unsigned long long>(busyNs), measured ? 1 : 0);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 

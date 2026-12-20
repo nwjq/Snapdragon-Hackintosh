@@ -13,6 +13,7 @@
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
 #include "X1EPlatformShared.h"
+#include "X1EPowerPolicy.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -1348,6 +1349,14 @@ static void gpuDcvsThread(void *, wait_result_t)
         int32_t tmCap = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED);
         if (tmCap < static_cast<int32_t>(minOpp)) tmCap = static_cast<int32_t>(minOpp);
         if (tmCap > static_cast<int32_t>(dynMaxOpp)) tmCap = static_cast<int32_t>(dynMaxOpp);
+        X1EPlatformShared *shared = x1ePlatformShared();
+        const uint32_t mode = shared ? __atomic_load_n(&shared->powerMode, __ATOMIC_ACQUIRE) : 0;
+        const bool saver = mode == x1e_power::saver;
+        if (saver && rtLock == 0) {
+            if (tmCap > 8 && minOpp <= 8u) tmCap = 8;
+            if (rtSwapOpp > 4) rtSwapOpp = 4;
+            if (rtTarget < 60) rtTarget = 60;
+        }
         const uint32_t effMaxOpp = static_cast<uint32_t>(tmCap);
         if (rtLock < 0) rtLock = 0;
         if (rtLock > static_cast<int32_t>(effMaxOpp)) rtLock = static_cast<int32_t>(effMaxOpp);
@@ -1360,8 +1369,7 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (cBoost < 0) cBoost = 0;
         if (cBoost > static_cast<int32_t>(effMaxOpp)) cBoost = static_cast<int32_t>(effMaxOpp);
 
-        // S1 + M3 + 5.36: 550ms HID/cursor pre-lift + sustained UI animation streak + CPU/DPU DDR bandwidth floor.
-        X1EPlatformShared *shared = x1ePlatformShared();
+        // Share the HID window with the per-cluster CPU governor.
         const int32_t ddrFloor = __atomic_load_n(&gX1EDdrBwFloor, __ATOMIC_RELAXED);
         const int32_t slumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
         const bool displayOff = shared && __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE);
@@ -1377,7 +1385,7 @@ static void gpuDcvsThread(void *, wait_result_t)
                 } else {
                     uint64_t inputAgeNs = 0ULL;
                     absolutetime_to_nanoseconds(now - lastIn, &inputAgeNs);
-                    inputActive = (inputAgeNs <= 550000000ULL);
+                    inputActive = (inputAgeNs <= x1e_power::interactionNs(mode));
                 }
             }
         }
@@ -1395,7 +1403,7 @@ static void gpuDcvsThread(void *, wait_result_t)
         const bool animActive = (rtAnimOpp > 0 && swapAnimStreak >= 3u &&
                                  (!shared || __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u));
         if ((inputActive || animActive) && ddrFloor != 0)
-            minBwIdx = 8u;
+            minBwIdx = mode ? (saver ? 6u : 7u) : 8u;
         if (ddrFloor != 0 &&
             (cpuBw ||
              (shared && (__atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
@@ -1509,7 +1517,8 @@ static void gpuDcvsThread(void *, wait_result_t)
         // Under preempt=3, all non-WindowServer UI apps share Ring 1 with compute workloads.
         // Only trigger full compute boost on real compute bursts (>=4 submits/10ms) or heavy GPU busy (>=55%),
         // preventing light animated desktop apps from pinning 1250 MHz and starving CPU multi-core power budget.
-        const bool realComputeBurst = (computeDelta >= 4ULL) || (computeDelta > 0ULL && sampleBusyPct >= 55u);
+        const bool realComputeBurst = (computeDelta >= 4ULL && (!mode || sampleBusyPct >= 25u)) ||
+                                      (computeDelta > 0ULL && sampleBusyPct >= 55u);
         if (realComputeBurst) {
             lastComputeNs = nowNs;
             hasLastCompute = true;
@@ -1521,7 +1530,15 @@ static void gpuDcvsThread(void *, wait_result_t)
                 want = floorOpp;
             dcvsState.downCount = 0u;
         }
-        if (inputActive && rtLock == 0) {
+        if (mode && (inputActive || animActive) && rtLock == 0) {
+            uint32_t floor = x1e_power::gpuFloor(mode, sampleBusyPct, inputActive);
+            if (!inputActive && floor > static_cast<uint32_t>(rtAnimOpp))
+                floor = static_cast<uint32_t>(rtAnimOpp);
+            if (want < floor) {
+                want = floor;
+                dcvsState.downCount = 0u;
+            }
+        } else if (inputActive && rtLock == 0) {
             // Active mouse/trackpad/keyboard interaction: instantly lift to effMaxOpp (1250 MHz) for 90Hz fluidity.
             const uint32_t inputFloor = effMaxOpp;
             if (want < inputFloor) {

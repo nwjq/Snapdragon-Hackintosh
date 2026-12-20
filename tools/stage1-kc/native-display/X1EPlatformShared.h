@@ -22,6 +22,7 @@ struct X1EPlatformShared {
     uint64_t magic;
     IOLock *scmLock;
     volatile uint32_t scmOwnerTag;
+    volatile uint32_t powerMode; // former padding before scmCallCount
     volatile uint64_t scmCallCount;
     volatile uint64_t scmContendCount;
     volatile uint64_t lastUserInputAbs;

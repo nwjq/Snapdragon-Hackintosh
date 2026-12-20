@@ -48,6 +48,7 @@
 #include "X1EFastRpcStd.h"
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
+#include "X1EPowerPolicy.h"
 #include "X1EIomfbSwapCompat.h"
 #include "../native-audio/X1EAudioEngine.h"
 #include "../native-video/X1EVpu33Engine.h"
@@ -1997,6 +1998,21 @@ static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const ui
     return lvl;
 }
 
+static int x1ePowerModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    X1EPlatformShared *shared = x1ePlatformShared();
+    if (!shared) return ENODEV;
+    int value = (int)__atomic_load_n(&shared->powerMode, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || (uint32_t)value > x1e_power::saver) return EINVAL;
+    __atomic_store_n(&shared->powerMode, (uint32_t)value, __ATOMIC_RELEASE);
+    x1eWakeCpuGovAsync();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1ePowerModeSysctl, "I", "X1E CPU/GPU policy (0=legacy, 1=normal, 2=saver)");
+
 static int x1eInputBoostSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -2026,6 +2042,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
     X1EPlatformShared *shared = x1ePlatformShared();
     const bool boostEnabled = (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
+    const uint32_t mode = shared ? __atomic_load_n(&shared->powerMode, __ATOMIC_ACQUIRE) : 0;
     bool inputBoost = false;
     if (gov == 3 && shared && boostEnabled) {
         const uint64_t lastIn = __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_ACQUIRE);
@@ -2033,7 +2050,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         if (lastIn != 0ULL && nowAbs >= lastIn) {
             uint64_t dtNs = 0ULL;
             absolutetime_to_nanoseconds(nowAbs - lastIn, &dtNs);
-            if (dtNs <= 550000000ULL)
+            if (dtNs <= x1e_power::interactionNs(mode))
                 inputBoost = true;
         }
     }
@@ -2120,17 +2137,21 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             bool anyChange = false;
             for (uint32_t d = 0; d < 3u; ++d) {
                 uint32_t curL = gX1EClusterHwLvl[d];
-                uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
-                                                     inputBoost, animBoost, top1Cluster, top2Cluster);
+                uint32_t wantL = mode ?
+                    x1e_power::cpuLevel(mode, kX1EOppKhz, curL, maxU[d], sumU[d],
+                                        d == top1Cluster, d == top2Cluster, inputBoost, animBoost, uiActive) :
+                    x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
+                                        inputBoost, animBoost, top1Cluster, top2Cluster);
                 if (wantL > thermalMaxLvl)
                     wantL = thermalMaxLvl;
 
                 if (wantL > curL) {
                     nextL[d] = wantL;
-                    gX1EClusterHoldTicks[d] = (inputBoost || animBoost) ? 16u : 6u; // hold ~200-300 ms before down-stepping
+                    gX1EClusterHoldTicks[d] = mode ? ((inputBoost || animBoost) ? 4u : 2u) :
+                                                     ((inputBoost || animBoost) ? 16u : 6u);
                     gX1EClusterDownDiv[d] = 0u;
-                } else if (curL > thermalMaxLvl) {
-                    nextL[d] = thermalMaxLvl;
+                } else if (curL > thermalMaxLvl || (mode == x1e_power::saver && curL > 8u)) {
+                    nextL[d] = (mode == x1e_power::saver && thermalMaxLvl > 8u) ? 8u : thermalMaxLvl;
                     gX1EClusterHoldTicks[d] = 0u;
                     gX1EClusterDownDiv[d] = 0u;
                 } else if (wantL < curL) {
@@ -4593,6 +4614,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_relbuf_info);
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_period);
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_publish);
+    sysctl_register_oid(&sysctl__debug_x1e_power_mode);
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
     sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
     sysctl_register_oid(&sysctl__debug_x1e_input_boost);
@@ -4715,6 +4737,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         PE_parse_boot_argn("x1e-input-boost", &ib, sizeof(ib));
         __atomic_store_n(&gX1EInputBoost, (ib != 0u) ? 1 : 0, __ATOMIC_RELEASE);
         if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
+            uint32_t mode = 0;
+            PE_parse_boot_argn("x1e-power", &mode, sizeof(mode));
+            __atomic_store_n(&shared->powerMode, mode <= x1e_power::saver ? mode : 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&shared->inputBoostDisabled, (ib != 0u) ? 0u : 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&shared->wakeCpuGovFn, x1eWakeCpuGovAsync, __ATOMIC_RELEASE);
         }
@@ -5063,6 +5088,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_relbuf_info);
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_period);
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_publish);
+            sysctl_unregister_oid(&sysctl__debug_x1e_power_mode);
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
