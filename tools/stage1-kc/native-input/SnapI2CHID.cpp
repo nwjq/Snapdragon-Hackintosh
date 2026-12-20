@@ -662,6 +662,7 @@ private:
  * codes, Consumer usages and F-row/navigation keys, never a key that types a character. */
 class SnapI2CHIDKeyboard : public IOHIDEventService {
     OSDeclareDefaultStructors(SnapI2CHIDKeyboard)
+    friend class SnapI2CHIDBus;
 
 public:
     bool initWithBus(SnapI2CHIDBus *bus);
@@ -703,7 +704,7 @@ private:
     SnapI2CHIDBus *fBus = nullptr;
     OSString *fProductName = nullptr;
     struct hid_kbd_state fState;
-    struct hid_kbd_state fTypingState;  /* never used for dispatch */
+    struct hid_kbd_activity fActivity{};  /* never used for dispatch */
     uint64_t fNow = 0;
     uint32_t fReports = 0, fTransitions = 0, fNextLog = 1, fLeds = 0, fLedRequests = 0;
     uint32_t fYieldedReports = 0, fNextYieldLog = 1;

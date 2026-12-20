@@ -96,18 +96,44 @@ int hid_kbd_translate(struct hid_kbd_state *s, const uint8_t *r, uint32_t len,
     return HID_KBD_IGNORED;
 }
 
-static void note_typing(void *ctx, uint32_t page, uint32_t usage, uint32_t down)
+static void count_change(void *ctx, uint32_t page, uint32_t usage, uint32_t down)
 {
-    if (down && page == HID_KBD_PAGE_KEYBOARD && usage <= HID_KBD_MAX_KEY)
-        *(int *)ctx = 1;
+    struct hid_kbd_activity *a = ctx;
+    a->transitions++;
+    if (!down)
+        return;
+    if (page == HID_KBD_PAGE_CONSUMER)
+        a->consumers++;
+    else if (usage <= HID_KBD_MAX_KEY)
+        a->downs++;
+    else
+        a->modifiers++;
 }
 
-int hid_kbd_observe_typing(struct hid_kbd_state *s, const uint8_t *report, uint32_t len)
+int hid_kbd_observe(struct hid_kbd_activity *a, const uint8_t *report, uint32_t len)
 {
-    int pressed = 0;
-    if (report && len && report[0] == HID_KBD_REPORT_KEYS)
-        hid_kbd_translate(s, report, len, note_typing, &pressed);
-    return pressed;
+    if (!a || !report || !len)
+        return 0;
+    if (report[0] == HID_KBD_REPORT_KEYS)
+        a->key_reports++;
+    else if (report[0] == HID_KBD_REPORT_CONSUMER)
+        a->consumer_reports++;
+    else {
+        a->other_reports++;
+        /* ITE 048d:8987 has a relative radio button and three absolute system buttons. */
+        if (len == 2 && report[0] == 0x34)
+            return report[1] & 1u;
+        if (len == 2 && report[0] == 0x35) {
+            uint8_t prev = a->system;
+            a->system = report[1] & 7u;
+            return prev != a->system;
+        }
+        return 1; /* unknown vendor button */
+    }
+    const uint32_t before = a->transitions;
+    if (hid_kbd_translate(&a->held, report, len, count_change, a) == HID_KBD_ROLLOVER_REPORT)
+        a->rollovers++;
+    return a->transitions != before;
 }
 
 void hid_kbd_release_all(struct hid_kbd_state *s, hid_kbd_emit_fn emit, void *ctx)

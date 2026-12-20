@@ -5,9 +5,11 @@ import CoreGraphics
 import IOKit
 
 typealias Counters = [String: Int]
-let fields = ["X1EHidBus", "X1EHidIrq", "X1ETrackpad"]
+let fields = ["X1EHidBus", "X1EHidIrq", "X1EKeyboard", "X1ETrackpad"]
 let metrics = Set(["reports", "badDesc", "badRdesc", "transfersFailed", "reinits", "dropped",
-                   "rejected", "ptp", "two", "three", "fourPlus", "releases", "hybridLost", "bad",
+                   "keyReports", "consumerReports", "otherReports", "downs", "modifiers",
+                   "consumers", "transitions", "rollovers", "rejected", "ptp", "two", "three", "fourPlus",
+                   "releases", "hybridLost", "bad",
                    "failed", "sent", "ptpPalms", "mtPalms", "fallbackTaps", "typingBlocked"])
 
 func parse(_ properties: [String: String]) -> Counters {

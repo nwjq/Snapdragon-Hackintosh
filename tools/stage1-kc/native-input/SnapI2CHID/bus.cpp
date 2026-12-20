@@ -86,7 +86,19 @@ void SnapI2CHIDBus::flushPendingReports()
 #if X1E_TRACKPAD_TEST
         cancelTrackpadTest();
 #endif
-        if (fDev && __atomic_load_n(&fDev->state, __ATOMIC_RELAXED) == I2C_HID_S_RUNNING)
+        bool activity = true;
+        if (fKeyboard) {
+            auto &a = fKeyboard->fActivity;
+            const uint32_t downs = a.downs;
+            const bool changed = hid_kbd_observe(&a, report, len);
+            if (fDev && fDev->desc.vendor_id == 0x048d && fDev->desc.product_id == 0x8987)
+                activity = changed;
+            if (fKeyboard->fSuppressed && downs != a.downs) {
+                clock_get_uptime(&fKeyboard->fNow);
+                __atomic_store_n(&gSnapLastKeyDownUs, uptimeUs(fKeyboard->fNow), __ATOMIC_RELAXED);
+            }
+        }
+        if (activity && fDev && __atomic_load_n(&fDev->state, __ATOMIC_RELAXED) == I2C_HID_S_RUNNING)
             x1eNoteUserInteraction();
         if (fKeyboard)
             fKeyboard->handleReport(report, len);
@@ -554,6 +566,15 @@ void SnapI2CHIDBus::publishIrqTelemetry(bool force)
              (unsigned long long)fStepBuckets[3],
              (unsigned long long)fStepBuckets[4]);
     setProperty("X1EHidStepUs", stepBuf);
+    if (fKeyboard) {
+        const auto &a = fKeyboard->fActivity;
+        snprintf(buf, sizeof(buf),
+                 "keyReports=%u consumerReports=%u otherReports=%u downs=%u modifiers=%u "
+                 "consumers=%u transitions=%u rollovers=%u",
+                 a.key_reports, a.consumer_reports, a.other_reports, a.downs, a.modifiers,
+                 a.consumers, a.transitions, a.rollovers);
+        setProperty("X1EKeyboard", buf);
+    }
     if (fPointer && fPtpArmed) {
         const auto &stats = fPointer->fEngine.stats;
         snprintf(buf, sizeof(buf),

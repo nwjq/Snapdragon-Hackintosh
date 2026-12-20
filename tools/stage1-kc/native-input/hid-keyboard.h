@@ -56,8 +56,15 @@ enum hid_kbd_result { HID_KBD_EVENTS = 0, HID_KBD_IGNORED, HID_KBD_ROLLOVER_REPO
  * press), and update *state. Returns how the report was taken. */
 int hid_kbd_translate(struct hid_kbd_state *state, const uint8_t *report, uint32_t len,
                       hid_kbd_emit_fn emit, void *ctx);
-/* Track ordinary key-down edges while the system owns dispatch. No events are sent. */
-int hid_kbd_observe_typing(struct hid_kbd_state *state, const uint8_t *report, uint32_t len);
+/* Independent of who owns dispatch. Only totals, never the held state, may be published. */
+struct hid_kbd_activity {
+    struct hid_kbd_state held;
+    uint32_t key_reports, consumer_reports, other_reports;
+    uint32_t downs, modifiers, consumers, transitions, rollovers;
+    uint8_t system;
+};
+/* Return whether a report warrants input boost. Never discard the HID report itself. */
+int hid_kbd_observe(struct hid_kbd_activity *activity, const uint8_t *report, uint32_t len);
 /* Release everything held (stop, or a re-initialised device). */
 void hid_kbd_release_all(struct hid_kbd_state *state, hid_kbd_emit_fn emit, void *ctx);
 
