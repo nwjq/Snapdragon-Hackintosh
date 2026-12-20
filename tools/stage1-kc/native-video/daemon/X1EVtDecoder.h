@@ -1022,6 +1022,7 @@ private:
 
     void workerLoop(X1EVtVpuDecOpenReq openReq) {
         bool vpuDrainedForFin = false;
+        auto firstSubmission = std::chrono::steady_clock::time_point{};
         bool retried = false;
         auto retryStartup = [&](int rc) {
             if (rc != kDecSystemError || retried) return false;
@@ -1084,7 +1085,13 @@ private:
                     vpuDrainedForFin = false;
                     sendStatusReply(cc("dfin"), req, 0);
                 } else if (finishWanted && submitSlot == UINT32_MAX && haveSubmitted && !vpuDrainedForFin) {
-                    needDrainForFin = true;
+                    // AVPlayer primes AV1 with one DoNotOutput sample and
+                    // immediately finishes it. Let that picture complete on its
+                    // own. Draining during startup can wedge VPU33 after resume.
+                    const bool priming = cfg.hfiCodec == 4u && totalSubmitted == 1 &&
+                        frames.size() == 1 && (frames.front().dfl & 2u);
+                    needDrainForFin = !priming ||
+                        std::chrono::steady_clock::now() - firstSubmission >= std::chrono::milliseconds(100);
                 }
             }
 
@@ -1095,6 +1102,7 @@ private:
                     for (auto &f : frames) {
                         if (f.token == submitToken) { f.submitted = true; break; }
                     }
+                    if (totalSubmitted == 0) firstSubmission = std::chrono::steady_clock::now();
                     ++totalSubmitted;
                     vpuDrainedForFin = false;
                 } else if (subRc < 0) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // swiftc -O -swift-version 6 check-video.swift -o /tmp/check-video
-// Use a 3840 x 2160, 30 fps constant-rate clip starting at PTS zero.
+// Constant-rate clips starting at PTS zero. Only use --preroll when
+// the decoder trace confirms one extra DoNotOutput submission.
 import AVFoundation
 import Cocoa
 import QuartzCore
@@ -34,6 +35,9 @@ final class Playback: NSObject {
     let player = AVPlayer()
     let item: AVPlayerItem
     let count: Int
+    let hd = CommandLine.arguments.dropFirst(3).contains("--1080p25")
+    let preroll = CommandLine.arguments.dropFirst(3).contains("--preroll")
+    var rate: Int32 { hd ? 25 : 30 }
     let before = decodedFrames()
     var last = -1
     var ended = false
@@ -44,19 +48,19 @@ final class Playback: NSObject {
         count = frames
         item = AVPlayerItem(url: URL(fileURLWithPath: path))
         super.init()
-        item.forwardPlaybackEndTime = CMTime(value: Int64(count), timescale: 30)
+        item.forwardPlaybackEndTime = CMTime(value: Int64(count), timescale: rate)
         item.add(output)
         player.isMuted = true
         player.replaceCurrentItem(with: item)
         layer.player = player
         window.contentView?.wantsLayer = true
         window.contentView?.layer = layer
-        window.title = "宏碁 4K 硬解检查"
+        window.title = hd ? "宏碁 1080p 硬解检查" : "宏碁 4K 硬解检查"
         window.center()
         window.makeKeyAndOrderFront(nil)
         NotificationCenter.default.addObserver(self, selector: #selector(finish),
             name: AVPlayerItem.didPlayToEndTimeNotification, object: item)
-        deadline = CACurrentMediaTime() + Double(count) / 30 + 15
+        deadline = CACurrentMediaTime() + Double(count) / Double(rate) + 15
         Timer.scheduledTimer(timeInterval: 0.006, target: self, selector: #selector(poll),
                              userInfo: nil, repeats: true)
         player.play()
@@ -72,10 +76,10 @@ final class Playback: NSObject {
         if time.isNumeric, output.hasNewPixelBuffer(forItemTime: time) {
             let (frame, pts) = output.pixelBufferAndDisplayTime(forItemTime: time)
             guard let buffer = frame, pts.isNumeric else { fail("无法读取视频帧或时间戳") }
-            guard buffer.size.width == 3840, buffer.size.height == 2160 else {
-                fail("样片必须是 3840×2160")
+            guard buffer.size.width == (hd ? 1920 : 3840), buffer.size.height == (hd ? 1080 : 2160) else {
+                fail(hd ? "样片必须是 1920×1080" : "样片必须是 3840×2160")
             }
-            let index = Int((pts.seconds * 30).rounded())
+            let index = Int((pts.seconds * Double(rate)).rounded())
             if index > last {
                 offsets.append(abs(pts.seconds - item.currentTime().seconds) * 1000)
                 last = index
@@ -90,14 +94,16 @@ final class Playback: NSObject {
         guard layer.isReadyForDisplay, offsets.count == count, last == count - 1 else {
             fail("画面未就绪、缺帧或时间戳不连续")
         }
-        guard delta == count else { fail("硬解计数不符，请关掉其他视频并查看编码服务日志") }
+        guard delta - count == (preroll ? 1 : 0) else { fail("硬解计数不符，请关掉其他视频并查看解码服务日志") }
         exit(0)
     }
 }
 
-guard CommandLine.arguments.count == 3, let count = Int(CommandLine.arguments[2]),
+let flags = CommandLine.arguments.dropFirst(3)
+guard CommandLine.arguments.count >= 3, Set(flags).count == flags.count,
+      Set(flags).isSubset(of: ["--1080p25", "--preroll"]), let count = Int(CommandLine.arguments[2]),
       count > 0 else {
-    fail("用法 check-video <4K 30 fps 文件> <从片头播放的帧数>")
+    fail("用法 check-video <4K 30 fps 文件> <从片头播放的帧数> [--1080p25] [--preroll]")
 }
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
