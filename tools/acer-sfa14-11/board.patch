@@ -1,12 +1,13 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -33,5 +33,7 @@
+@@ -33,5 +33,8 @@
  #include "X1EDpuTiming.h"
  #include "X1EEdpAux.h"
 -#include "X1ETypecDp.h"
 +#include "AcerDp.h"
 +#include "AcerBattery.h"
 +#include "AcerBlank.h"
++#include "AcerEdpSleep.h"
  #include "X1EDpuPcc.h"
  #include "X1EDpu10Bit.h"
 @@ -141,5 +142,7 @@
@@ -18,7 +19,7 @@
 +static volatile uint8_t *gAcerHpd = nullptr;
  static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
  static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
-@@ -421,7 +424,15 @@
+@@ -421,7 +424,16 @@
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -30,6 +31,7 @@
 +    uint32_t fDpuHeight = 0; // physical lines, independent of the HiDPI canvas
 +    uint64_t fAcerWakeTime = 0;
 +    acer_blank::State fAcerBlank;
++    acer_edp::Panel fAcerEdp;
 +    acer_blank::WakeLight fAcerLight;
 +    void restoreBacklight(uint16_t raw);
      uint32_t fTimingCount;
@@ -462,13 +464,16 @@
      if (!on) {
          if (gX1EBrightnessRaw > 0u)
              gX1EBrightnessSavedRaw = gX1EBrightnessRaw;
-@@ -6000,10 +6121,16 @@
+@@ -6000,10 +6121,19 @@
          }
          if (fVBL) fVBL->cancelTimeout();
          (void)x1eEdpSetRaw(0u, false);
 +        fAcerLight.off(sleptMs());
 +        standbyFill(true);
++        if (fAcerBlank.active && !gX1EBrightnessRaw && acer_pwm::requested)
++            fAcerEdp.setSleep(this, gX1EEdpAuxLock, true);
      } else {
++        fAcerEdp.setSleep(this, gX1EEdpAuxLock, false);
 +        standbyFill(false);
          fPrevVblTs = 0;
          fVBLDue = 0;
