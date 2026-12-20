@@ -44,12 +44,11 @@ static constexpr uint32_t kMaxConsecutiveFailures = 3u;
 static constexpr uint32_t kDdrBwFloorBlockIdx     = 6u;
 static constexpr uint32_t kDisplayOffOnly         = 3u;
 
-// The CPU governor reports the busiest core every 50 ms. While the panel is
-// off, require sustained CPU demand before powering GX up for its DDR vote.
-// Input, GPU commands, video and DSP requests do not pass through this filter.
+// A single busy CPU sample can wake an idle GX just to request more DDR
+// bandwidth. Input, rendering, video and DSP work bypass this delay.
 struct CpuFloor {
     uint64_t sinceNs;
-    bool request(bool filter, bool busy, uint64_t nowNs)
+    bool request(bool filter, bool busy, uint64_t nowNs, uint64_t delayNs = 200000000ULL)
     {
         if (!filter || !busy) {
             sinceNs = 0;
@@ -57,7 +56,7 @@ struct CpuFloor {
         }
         if (!sinceNs || nowNs < sinceNs)
             sinceNs = nowNs;
-        return nowNs - sinceNs >= 200000000ULL;
+        return nowNs - sinceNs >= delayNs;
     }
 };
 

@@ -156,6 +156,11 @@ int main()
         assert(f.request(true, true, 300000002));
         assert(!f.request(true, true, 1));
         assert(f.request(false, true, 2));
+        assert(!f.request(true, true, 3, 64000000ULL));
+        assert(!f.request(true, true, 64000002, 64000000ULL));
+        assert(f.request(true, true, 64000003, 64000000ULL));
+        assert(!f.request(true, false, 70000000, 64000000ULL));
+        assert(!f.request(true, true, 80000000, 64000000ULL));
     }
     std::printf("test_gpu_slumber: ALL PASSED\n");
     return 0;

@@ -1376,8 +1376,13 @@ static void gpuDcvsThread(void *, wait_result_t)
         const int32_t ddrFloor = __atomic_load_n(&gX1EDdrBwFloor, __ATOMIC_RELAXED);
         const int32_t slumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
         const bool displayOff = shared && __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE);
-        const bool cpuBw = cpuFloor.request(displayOff && slumberMode == x1e_slumber::kDisplayOffOnly,
-            ddrFloor && shared && __atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 45u, nowNs);
+        const bool managed = mode && slumberMode == 1;
+        // Keep the quiet period used by display-only slumber on a dark panel.
+        // On a lit panel debounce CPU-only votes while GX is actually asleep.
+        const bool dark = displayOff && (managed || slumberMode == x1e_slumber::kDisplayOffOnly);
+        const bool cpuBw = cpuFloor.request(dark || (managed && isSlumbering),
+            ddrFloor && shared && __atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 45u,
+            nowNs, dark ? 200000000ULL : 64000000ULL);
         uint32_t minBwIdx = 0u;
         bool inputActive = false;
         if (shared && __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u) {
@@ -1421,7 +1426,7 @@ static void gpuDcvsThread(void *, wait_result_t)
         const int32_t slumberMs = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_RELAXED);
 
         x1e_slumber::X1EGpuSlumberConfig sCfg = {
-            static_cast<uint32_t>(slumberMode),
+            dark ? x1e_slumber::kDisplayOffOnly : static_cast<uint32_t>(slumberMode),
             (slumberMs > 0) ? static_cast<uint32_t>(slumberMs) : x1e_slumber::kDefaultIdleThresholdMs
         };
         x1e_slumber::X1EGpuSlumberInput sIn = {
