@@ -11,10 +11,32 @@ static void IOSleep(unsigned) {
 }
 #define ACER_PANEL_TEST
 #include "AcerPanel.h"
+#include "AcerSplash.h"
 
 int main()
 {
     using namespace acer_panel;
+    // Rendering a new timing into the same allocation must erase the old
+    // mark without shifting it off centre or writing past the last row.
+    static std::array<unsigned, largest.w * largest.h + 1> screen;
+    screen.back() = 0x4321;
+    Canvas previous{0, 0};
+    for (const auto &next : presets) {
+        acerSplashPlace(screen.data(), largest.w, next.w, next.h, previous.w, previous.h);
+        const auto size = acerSplashSize(next.w);
+        const auto origin = (next.h - size) / 2 * largest.w + (next.w - size) / 2;
+        for (unsigned y = 0; y < size; ++y)
+            for (unsigned x = 0; x < size; ++x) {
+                auto &pixel = screen[origin + y * largest.w + x];
+                assert(pixel == acerSplashPixel(x, y, size));
+                pixel = 0;
+            }
+        for (unsigned i = 0; i < largest.w * largest.h; ++i)
+            assert(!screen[i]);
+        assert(screen.back() == 0x4321);
+        acerSplashDraw(screen.data() + origin, largest.w, size);
+        previous = next;
+    }
     mdp[0x15000/4] = mdp[0x15004/4] = 0x100002d;
     mdp[0x44004/4] = mdp[0x45004/4] = 0x06400500;
     for (unsigned i = 0; i < 2; i++) {

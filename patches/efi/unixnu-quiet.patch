@@ -1,0 +1,128 @@
+Subject: [PATCH] UniXNU: let a key reveal the boot menu on quiet starts
+
+diff --git a/UniXNUPkg/Library/UniXNULib/Menu.c b/UniXNUPkg/Library/UniXNULib/Menu.c
+--- a/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -13,4 +13,5 @@
+
+ #include "Internal.h"
++#include "AcerSplash.h"
+
+ #define TICK_MS             100
+@@ -84,4 +85,55 @@
+ }
+
++STATIC
++VOID
++DrawBootMark (
++  IN UNIXNU_UI  *Ui
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black = { 0, 0, 0, 0 };
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Mark;
++  UINT32                         Size;
++
++  Ui->Gop->Blt (Ui->Gop, &Black, EfiBltVideoFill, 0, 0, 0, 0, Ui->Width, Ui->Height, 0);
++  Size = acerSplashSize (Ui->Width);
++  if ((Size == 0) || (Size > 512) || (Size > Ui->Height)) {
++    return;
++  }
++  Mark = AllocatePool (Size * Size * sizeof (*Mark));
++  if (Mark != NULL) {
++    acerSplashDraw ((UINT32 *)Mark, Size, Size);
++    Ui->Gop->Blt (Ui->Gop, Mark, EfiBltBufferToVideo, 0, 0,
++                  (Ui->Width - Size) / 2, (Ui->Height - Size) / 2, Size, Size, 0);
++    FreePool (Mark);
++  }
++}
++
++STATIC
++VOID
++DrawMenu (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config,
++  IN UINTN          Selected,
++  IN BOOLEAN        HasInput
++  )
++{
++  UINTN  Index;
++
++  UniXNUUiDrawFrame (Ui, Config);
++  for (Index = 0; Index < Config->EntryCount; Index++) {
++    UniXNUUiDrawEntry (Ui, Config, Index, Index == Selected);
++  }
++
++  UniXNUUiDrawStatus (
++    Ui,
++    1,
++    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
++             : L"No input device: the default entry boots when the timer ends"
++    );
++  if (Ui->Notice[0] != L'\0') {
++    UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
++  }
++}
++
+ UINTN
+ UniXNUMenuRun (
+@@ -99,5 +151,5 @@
+   UINTN          Selected;
+   UINTN          Previous;
+-  UINTN          Index;
++  BOOLEAN        Quiet;
+   BOOLEAN        HasInput;
+   BOOLEAN        UserActive;
+@@ -125,17 +177,13 @@
+   }
+
+-  UniXNUUiDrawFrame (Ui, Config);
+-  for (Index = 0; Index < Count; Index++) {
+-    UniXNUUiDrawEntry (Ui, Config, Index, Index == Selected);
+-  }
+-
+-  UniXNUUiDrawStatus (
+-    Ui,
+-    1,
+-    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
+-             : L"No input device: the default entry boots when the timer ends"
+-    );
+-  if (Ui->Notice[0] != L'\0') {
+-    UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
++  // Hide only the initial timed menu. Errors and manual boots keep the UI.
++  Quiet = Countdown && (RemainingMs >= 0) && (Ui->Mode == UniXNUUiGraphics) &&
++          (Ui->Gop != NULL) && (Ui->Notice[0] == 0) &&
++          (Config->Entries[Selected].Args != NULL) &&
++          (StrnCmp (Config->Entries[Selected].Args, L"-aq ", 4) == 0);
++  if (Quiet) {
++    DrawBootMark (Ui);
++  } else {
++    DrawMenu (Ui, Config, Selected, HasInput);
+   }
+
+@@ -174,5 +222,5 @@
+     INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
+
+-    if (Second != LastShownSecond) {
++    if (!Quiet && (Second != LastShownSecond)) {
+       DrawCountdown (Ui, Config, RemainingMs, HasInput);
+       LastShownSecond = Second;
+@@ -195,5 +243,5 @@
+       }
+
+-      if (!UserActive && (RotateMs > 0) && (Count > 1)) {
++      if (!Quiet && !UserActive && (RotateMs > 0) && (Count > 1)) {
+         RotateAccum += TICK_MS;
+         if (RotateAccum >= RotateMs) {
+@@ -212,4 +260,12 @@
+         // highlight returns to the default before the key applies.
+         //
++        if (Quiet) {
++          if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
++              (Key.UnicodeChar == L' ')) {
++            break;
++          }
++          Quiet = FALSE;
++          DrawMenu (Ui, Config, Selected, HasInput);
++        }
+         UserActive  = TRUE;
+         RemainingMs = -1;

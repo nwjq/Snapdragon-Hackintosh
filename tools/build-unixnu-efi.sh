@@ -48,6 +48,10 @@ fi
 rm -rf "$SRC_STAGE/package" "$SRC_STAGE/DarwinBoot"
 cp -a "$ROOT_DIR/refs/UniXNU_UniXNU/package" "$SRC_STAGE/package"
 cp -a "$ROOT_DIR/refs/UniXNU_DarwinBoot" "$SRC_STAGE/DarwinBoot"
+cp "$ROOT_DIR/tools/acer-sfa14-11/AcerSplash.h" "$SRC_STAGE/package/UniXNUPkg/Library/UniXNULib/"
+for p in "$ROOT_DIR"/patches/efi/unixnu-*.patch; do
+  [ -f "$p" ] && patch -p1 -d "$SRC_STAGE/package" -i "$p"
+done
 for p in "$ROOT_DIR"/patches/efi/darwinboot-*.patch; do
   [ -f "$p" ] && patch -p1 -d "$SRC_STAGE/DarwinBoot" -i "$p"
 done

@@ -1,11 +1,12 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -33,5 +33,8 @@
+@@ -33,5 +33,9 @@
  #include "X1EDpuTiming.h"
  #include "X1EEdpAux.h"
 -#include "X1ETypecDp.h"
 +#include "AcerDp.h"
 +#include "AcerBattery.h"
++#include "AcerSplash.h"
 +#include "AcerBlank.h"
 +#include "AcerEdpSleep.h"
  #include "X1EDpuPcc.h"
@@ -372,13 +373,27 @@
      if (memory) {
          // Bare-metal X1E80100 UEFI GOP framebuffer: write-only Write-Combining mapping.
          // Gunyah EL2 maps 0xe4800000 non-cacheable, so never read from fScanout; diff against
-@@ -4864,6 +4885,19 @@
+@@ -4864,6 +4885,33 @@
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
 +    fDpuHeight = static_cast<uint32_t>(fVideo.v_height);
++    uint32_t quiet = 0;
++    const bool quietBoot = usePanel && PE_parse_boot_argn("-aq", &quiet, sizeof(quiet));
 +    if (usePanel) {
-+        const char *error = acer_panel::activate(preset == 1 ? acer_panel::hidpi : canvas, canvas.stride());
++        const auto source = preset == 1 ? acer_panel::hidpi : canvas;
++        if (quietBoot) {
++            // Widening the stride exposes bytes outside the GOP image. Use
++            // aligned, write-only stores, including padding between rows.
++            volatile uint64_t *dst = reinterpret_cast<volatile uint64_t *>(fScanout);
++            for (size_t i = 0; i < bytes / sizeof(*dst); ++i)
++                dst[i] = 0;
++            acerSplashPlace(reinterpret_cast<volatile unsigned *>(fScanout), canvas.w,
++                            source.w, source.h, 0, 0);
++            __asm__ volatile("dsb sy" ::: "memory");
++            setProperty("AcerQuietBoot", kOSBooleanTrue);
++        }
++        const char *error = acer_panel::activate(source, canvas.stride());
 +        char desc[64];
 +        snprintf(desc, sizeof(desc), "%ux%u -> 2560x1600", canvas.w, canvas.h);
 +        setProperty("AcerPanel", error ? error : desc);
@@ -392,6 +407,30 @@
      uint32_t scale = 2;
      PE_parse_boot_argn("x1e-scale", &scale, sizeof(scale));
      if (scale != 2 || fVideo.v_width < 1600 || (fVideo.v_width & 1) || (fVideo.v_height & 1))
+@@ -4928,14 +4928,17 @@
+           fVideo.v_baseAddr, fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes,
+           fRenderWidth, fRenderHeight, fRenderScale, fShadow ? "RAM shadow dirty-span" : "direct");
+-    // Clear to a solid colour until the first frame: the boot console's text goes away and the screen shows that this mapping reaches it.
+-    for (unsigned long y = 0; y < fVideo.v_height; y++) {
+-        auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
+-        for (unsigned long x = 0; x < fVideo.v_width; x++)
+-            row[x] = 0xff203050;
++    // Preserve the handoff mark until the first real frame. The shadow
++    // starts with a non-opaque sentinel to force the first software copy.
++    if (!quietBoot) {
++        for (unsigned long y = 0; y < fVideo.v_height; y++) {
++            auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
++            for (unsigned long x = 0; x < fVideo.v_width; x++)
++                row[x] = 0xff203050;
++        }
+     }
+     if (fShadow) {
+         auto *spx = reinterpret_cast<uint32_t *>(fShadow);
+         for (size_t i = 0, n = static_cast<size_t>(fRenderWidth) * fRenderHeight; i < n; i++)
+-            spx[i] = 0xff203050;
++            spx[i] = quietBoot ? 0x00203050u : 0xff203050u;
+     }
+     __builtin_arm_dsb(0xf);
 @@ -4977,6 +5011,9 @@
      // On bare-metal GOP scanout, omit CursorPlane so WindowServer composites the cursor into the main surface.
      if (useGpu)
@@ -1362,7 +1401,7 @@
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -10475,8 +10684,33 @@
+@@ -10475,8 +10684,40 @@
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }
@@ -1379,6 +1418,13 @@
 +            const bool flip = fDpuFlipMode >= 2 && fDpuSmmuReady;
 +            const char *err = acer_panel::configure(fDpuMdp, canvas, acer_panel::largest.stride(), true,
 +                flip ? fDpuCtlLayer0Cur : 0x100002d, flip ? fDpuCtlLayer1Cur : 0x100002d, flip);
++            if (!err && !fFrames && !fDpuFlips && fScanout && getProperty("AcerQuietBoot") &&
++                fDpuMdp[0x4014 / 4] == acer_panel::base && fAcerViewport < acer_panel::presetCount) {
++                const auto old = acer_panel::presets[fAcerViewport];
++                acerSplashPlace(reinterpret_cast<volatile unsigned *>(fScanout), acer_panel::largest.w,
++                                canvas.w, canvas.h, old.w, old.h);
++                __asm__ volatile("dsb sy" ::: "memory");
++            }
 +            if (!err)
 +                acer_dp::resizeMirror(fDpuMdp, __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE), canvas.w, canvas.h);
 +            IOLockUnlock(fDpuCtlLock);

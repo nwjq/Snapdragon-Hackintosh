@@ -1,0 +1,101 @@
+Subject: [PATCH] x1e: keep normal boot diagnostics off the panel with -aq
+
+Leave the console ring, early fault screen and panic output available.
+Only the leading four-byte marker is read before the MMU is enabled.
+
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -369,4 +369,5 @@
+ 	DECLARE("BA_MEM_SIZE", offsetof(struct boot_args, memSize));
+ 	DECLARE("BA_TOP_OF_KERNEL_DATA", offsetof(struct boot_args, topOfKernelData));
++	DECLARE("BA_COMMAND_LINE", offsetof(struct boot_args, CommandLine));
+ 	DECLARE("BA_BOOT_FLAGS", offsetof(struct boot_args, bootFlags));
+
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -499,4 +499,12 @@
+ 	// X1E Stage 1 early diagnostic: draw solid BGRA bar (MMU OFF, preserves x20-x26, lr)
+ .macro X1E_EARLY_FB_BAR row_start, row_count, color_lo, color_hi
++	// Keep the red failure marker. x20 still points to boot_args.
++	.if \color_lo != 0x2222
++	ldr		w9, [x20, BA_COMMAND_LINE]
++	mov		w10, #0x612d
++	movk	w10, #0x2071, lsl #16		// "-aq "
++	cmp		w9, w10
++	b.eq	9f
++	.endif
+ 	ldr		x9, [x20, #0x28]					// Video.v_baseAddr
+ 	cbz		x9, 9f
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -361,4 +361,5 @@
+ static volatile bool x1e_vm_done = false;
+ volatile bool x1e_console_ready = false;
++bool x1e_quiet_boot = false;
+
+ static volatile uint32_t *
+@@ -398,5 +399,7 @@
+ x1e_early_fb_bar_early(uint32_t y_start, uint32_t rows, uint32_t bgra)
+ {
+-	x1e_draw_rect(x1e_get_fb_ptr(), y_start, rows, bgra);
++	if (!x1e_quiet_boot) {
++		x1e_draw_rect(x1e_get_fb_ptr(), y_start, rows, bgra);
++	}
+ }
+
+@@ -503,4 +506,6 @@
+ #if defined(BCM2837)
+ 	if (args != NULL && args->Video.v_baseAddr != 0 && args->Video.v_rowBytes != 0) {
++		x1e_quiet_boot = args->CommandLine[0] == '-' && args->CommandLine[1] == 'a' &&
++		    args->CommandLine[2] == 'q' && args->CommandLine[3] == ' ';
+ 		x1e_fb_pa = args->Video.v_baseAddr & ~3UL;
+ 		x1e_fb_stride_px = (uint32_t)(args->Video.v_rowBytes / 4);
+@@ -824,5 +829,5 @@
+ 	PE_create_console();
+ #if defined(BCM2837)
+-	x1e_draw_rect(x1e_early_fb_va, 300, 16, 0xFFCC44FFU); /* Purple: PE_create_console returned */
++	x1e_early_fb_bar_early(300, 16, 0xFFCC44FFU); /* Purple: PE_create_console returned */
+ #endif
+ 	port_crumb = 6;
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -123,4 +123,15 @@
+
+ extern int       disableConsoleOutput;
++static inline bool
++vc_quiet_boot(void)
++{
++#if defined(BCM2837)
++	extern bool x1e_quiet_boot;
++	return x1e_quiet_boot && !panic_active();
++#else
++	return false;
++#endif
++}
++
+ static boolean_t gc_enabled     = FALSE;
+ static boolean_t gc_initialized = FALSE;
+@@ -439,6 +450,8 @@
+ 		VCPUTC_LOCK_UNLOCK();
+
+-		gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
+-		gc_ops.show_cursor(gc_x, gc_y);
++		if (!vc_quiet_boot()) {
++			gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
++			gc_ops.show_cursor(gc_x, gc_y);
++		}
+
+ 		gc_ops.enable(TRUE);
+@@ -1232,4 +1245,8 @@
+ vcputc_options(char c, __unused bool poll)
+ {
++	/* vcputc has already written the byte to the X1E diagnostic ring. */
++	if (vc_quiet_boot()) {
++		return;
++	}
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
+ 	if (gc_initialized && gc_enabled) {
