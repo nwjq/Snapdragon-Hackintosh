@@ -2437,31 +2437,26 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_R
 // X1E80100 Yoga Slim 7x EC Fan Telemetry (I2C5 0xB94000 @ 0x76) & SMEM Probe (4.65)
 // ============================================================================
 static IOLock *gX1EEcLock = nullptr;
-static int gX1EEcFanRpm = -1;
+
+static IOMemoryMap *x1eEcMap()
+{
+    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
+    if (!m) return nullptr;
+    IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+    m->release();
+    return mm;
+}
 
 static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
-    if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
-    if (gX1EEcLock) IOLockLock(gX1EEcLock);
-
-    x1e_yoga_ec::FanResult fr = { -1, 0, 0, 0, {} };
-    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
-    if (m) {
-        IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
-        m->release();
-        if (mm) {
-            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
-            fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs);
-            mm->release();
-        }
-    }
-    if (fr.rc == 0)
-        gX1EEcFanRpm = (int)fr.rpm;
-    else
-        gX1EEcFanRpm = fr.rc;
-
-    if (gX1EEcLock) IOLockUnlock(gX1EEcLock);
+    if (!gX1EEcLock) return ENOMEM;
+    IOMemoryMap *mm = x1eEcMap();
+    if (!mm) return ENOMEM;
+    IOLockLock(gX1EEcLock);
+    const auto fr = x1e_yoga_ec::readFanRpm(reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress()), x1eAuxDelayUs);
+    IOLockUnlock(gX1EEcLock);
+    mm->release();
 
     if (gX1EDisplay) {
         char buf[160];
@@ -2469,7 +2464,7 @@ static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
                  fr.rc, fr.rpm, fr.fwRev, fr.irqSt, fr.reply[0], fr.reply[1], fr.reply[2]);
         gX1EDisplay->setProperty("X1EYogaEcFan", buf);
     }
-    int val = gX1EEcFanRpm;
+    int val = fr.rc ? fr.rc : (int)fr.rpm;
     return sysctl_handle_int(oidp, &val, 0, req);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_fan, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -4625,6 +4620,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_tsens);
     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
+    if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);

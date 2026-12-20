@@ -184,6 +184,54 @@
 +    const uint32_t bus = link->portIndex == 0 ? displayUsbBus(0) : 0;
      const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
          !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
+@@ -4511,4 +4525,25 @@
+ }
+
++#include "AcerEc.h"
++
++static void acerEcStandby(bool enter)
++{
++    static acer_ec::Standby state;
++    if (!gX1EEcLock || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return;
++    if (enter && !x1e_sleep_enabled()) return;
++    IOLockLock(gX1EEcLock);
++    if (state.pending != enter) {
++        IOMemoryMap *mm = x1eEcMap();
++        auto *base = mm ? reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress()) : nullptr;
++        state.notify(enter, base, x1eAuxDelayUs, [](uint32_t ms) { IOSleep(ms); });
++        if (mm) mm->release();
++        char buf[100];
++        snprintf(buf, sizeof(buf), "entries=%u exits=%u enterRc=%d exitRc=%d pending=%u",
++                 state.entries, state.exits, state.lastEnter, state.lastExit, state.pending);
++        gX1EDisplay->setProperty("AcerEcSleep", buf);
++    }
++    IOLockUnlock(gX1EEcLock);
++}
++
+ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
+                                           void *messageArgument, vm_size_t)
+@@ -4529,4 +4564,5 @@
+                 gpuFn();
+         }
++        acerEcStandby(true);
+         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+         if (gX1ECpuFreqReady)
+@@ -4536,5 +4572,9 @@
+         return kIOReturnSuccess;
+     }
++    case kIOMessageSystemWillNotSleep:
++        acerEcStandby(false);
++        return kIOReturnSuccess;
+     case kIOMessageSystemWillPowerOn: {
++        acerEcStandby(false);
+         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
+         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
+@@ -4560,4 +4600,5 @@
+     }
+     case kIOMessageSystemHasPoweredOn: {
++        acerEcStandby(false); // retry if the bus was unavailable at WillPowerOn
+         const int lidOpen = x1eReadLidOpenRaw();
+         __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
 @@ -4601,7 +4615,7 @@
      sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
      sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
