@@ -276,6 +276,12 @@ IOReturn SnapI2CHIDBus::gatedStart(OSObject *owner, void *, void *, void *, void
         if (self->fAttention)
             i2c_hid_set_attention(self->fDev, attention, self);
     }
+    // Keep the firmware timing snapshot after the early boot log rolls over.
+    // fBusHz is the transfer budget's nominal rate, not a clock measurement.
+    char timing[96];
+    snprintf(timing, sizeof(timing), "nominalHz=%u clock=0x%x scl=0x%x",
+             self->fBusHz, self->fBus.clock_cfg, self->fBus.scl_counters);
+    self->setProperty("X1EHidTiming", timing);
     self->registerSleepHooks();
     IOLog(LOG_PREFIX "addr 0x%02x clock 0x%x scl 0x%x fifo %u/%u policy %u%s\n",
           self->fCfg.address, self->fBus.clock_cfg, self->fBus.scl_counters,
