@@ -20,7 +20,7 @@
 +static volatile uint8_t *gAcerHpd = nullptr;
  static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
  static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
-@@ -421,7 +424,24 @@
+@@ -421,7 +424,26 @@
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -29,6 +29,8 @@
 +    uint32_t fAcerRates = 0;
 +    uint32_t fAcerTiming = 0;
 +    uint32_t fAcerViewport = 0;
++    uint32_t fAcerPendingViewport = UINT32_MAX; // guarded by fDpuCtlLock
++    void acerStageViewportLocked();
 +    uint32_t fDpuHeight = 0; // physical lines, independent of the HiDPI canvas
 +    uint64_t fAcerWakeTime = 0;
 +    acer_blank::State fAcerBlank;
@@ -1115,6 +1117,31 @@
 +            x1e_typec_dp::dpuMirrorCursor(fDpuMdp, mirror, fAcerRates ? acer_dp::cursorSpace : 0u);
          __asm__ volatile("dsb sy" ::: "memory");
          if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+@@ -9056,4 +9056,18 @@
+ }
+
++void XnuDisplay::acerStageViewportLocked()
++{
++    if (fAcerPendingViewport >= acer_panel::presetCount) return;
++    const auto canvas = acer_panel::presets[fAcerPendingViewport];
++    const char *error = acer_panel::configure(fDpuMdp, canvas, acer_panel::largest.stride(), true,
++        fDpuCtlLayer0Cur, fDpuCtlLayer1Cur, true, true);
++    if (error) {
++        setProperty("AcerViewportError", error);
++        return;
++    }
++    fAcerPendingViewport = UINT32_MAX;
++    removeProperty("AcerViewportError");
++}
++
+ // 4.75: point VIG_0 / VIG_1 back at the GOP framebuffer (identity-mapped by the CB4 L1 block 0xC0000000-0xFFFFFFFF) so the
+ // CPU copy path's scaled frames are what the panel shows. The next panel-sized surface flips straight back (dpuDirectFlip
+@@ -9069,4 +9083,5 @@
+         return;
+     if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
++    acerStageViewportLocked();
+     programVig01LinearLocked(fDpuBootAddr, fDpuBootStride);
+     fDpuVigIsUbwc = false;
 @@ -9078,3 +9230,3 @@
          fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
 -        const bool sizeValid = fPanel ? (w >= 1280u && w <= 4096u && !(w & 1u) && h <= 2560u && w * 5u == h * 8u)
@@ -1152,6 +1179,12 @@
                  fDpuFlipFallbacks++;
                  return false;
              }
+@@ -9372,4 +9387,5 @@
+     // Atomic hardware flip: update VIG_0 (left half) and VIG_1 (right half), then CTL_0 FLUSH.
+     if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
++    if (!refresh) acerStageViewportLocked();
+     if (isUbwc) {
+         programVig01UbwcLocked(iova, pixelOffset, static_cast<uint32_t>(rowBytes), metaStride);
 @@ -9401,5 +9563,7 @@
 -            fExternalHead->fDpuRefreshGate && st->edidSum.product == 0xbc5au && !strcmp(st->edidSum.mfg, "CYS") &&
 -            st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
@@ -1401,7 +1434,7 @@
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -10475,8 +10684,40 @@
+@@ -10475,8 +10684,46 @@
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }
@@ -1416,8 +1449,14 @@
 +            if (!fDpuMdp || !fDpuCtlLock) return kIOReturnNotReady;
 +            IOLockLock(fDpuCtlLock);
 +            const bool flip = fDpuFlipMode >= 2 && fDpuSmmuReady;
-+            const char *err = acer_panel::configure(fDpuMdp, canvas, acer_panel::largest.stride(), true,
-+                flip ? fDpuCtlLayer0Cur : 0x100002d, flip ? fDpuCtlLayer1Cur : 0x100002d, flip);
++            // A live frame still belongs to the old timing. Leave it alone
++            // until the replacement is ready, including on a login or wake.
++            const bool defer = flip && fDpuFlips && !fDpuOnBootFb &&
++                !__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
++            fAcerPendingViewport = defer ? index : UINT32_MAX;
++            const char *err = defer ? nullptr :
++                acer_panel::configure(fDpuMdp, canvas, acer_panel::largest.stride(), true,
++                    flip ? fDpuCtlLayer0Cur : 0x100002d, flip ? fDpuCtlLayer1Cur : 0x100002d, flip);
 +            if (!err && !fFrames && !fDpuFlips && fScanout && getProperty("AcerQuietBoot") &&
 +                fDpuMdp[0x4014 / 4] == acer_panel::base && fAcerViewport < acer_panel::presetCount) {
 +                const auto old = acer_panel::presets[fAcerViewport];
@@ -1425,7 +1464,7 @@
 +                                canvas.w, canvas.h, old.w, old.h);
 +                __asm__ volatile("dsb sy" ::: "memory");
 +            }
-+            if (!err)
++            if (!err && !defer)
 +                acer_dp::resizeMirror(fDpuMdp, __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE), canvas.w, canvas.h);
 +            IOLockUnlock(fDpuCtlLock);
 +            if (err) {

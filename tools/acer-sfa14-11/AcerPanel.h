@@ -54,7 +54,8 @@ constexpr bool validPresets() {
 static_assert(validPresets(), "unsupported GOP canvas");
 
 inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned stride = 0, bool resize = false,
-                             unsigned left = 0x100002d, unsigned right = 0x100002d, bool flip = false)
+                             unsigned left = 0x100002d, unsigned right = 0x100002d, bool flip = false,
+                             bool stageForFlip = false)
 {
     auto reg = [mdp](unsigned offset) -> volatile uint32_t & { return mdp[offset / 4]; };
     constexpr unsigned flush = 0x15018, half = (height << 16) | (width / 2);
@@ -125,7 +126,8 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned str
             if (scale || off <= 0xa04) reg(0x4000 + i * 0x2000 + off) = value;
         }
     }
-    if (commit()) return nullptr;
+    // The flip path latches geometry and the new buffer in one CTL flush.
+    if (stageForFlip || commit()) return nullptr;
     for (unsigned i = 0; i < 2; ++i)
         for (unsigned j = 0; j < count; ++j)
             reg(0x4000 + i * 0x2000 + settings[j].offset) = saved[i][j];

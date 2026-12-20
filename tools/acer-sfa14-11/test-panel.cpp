@@ -71,6 +71,11 @@ int main()
     // One fixed-pitch allocation with the active image anchored at the top left.
     mdp = initial;
     assert(!configure(mdp.data(), hidpi, largest.stride()));
+    const unsigned before = ticks;
+    assert(!configure(mdp.data(), largest, largest.stride(), true, 0x100002d, 0x100002d, true, true));
+    assert(ticks == before && !mdp[0x15018 / 4]);
+    assert(mdp[0x4000 / 4] == (largest.h << 16 | largest.w / 2));
+    assert(mdp[0x6008 / 4] == largest.w / 2);
     for (auto c : {presets[1], presets[3], presets[2], presets[0]}) {
         ticks = 0;
         assert(!configure(mdp.data(), c, largest.stride(), true));
