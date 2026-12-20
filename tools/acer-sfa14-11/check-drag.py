@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 import math
 from pathlib import Path
+import re
 import runpy
 import statistics
 import sys
@@ -27,7 +28,7 @@ def report_timing(rows, steps):
               f"后一帧驱动耗时中位数 {statistics.median(latency):.3f} ms")
 
 
-def measure(paths, trim=0, timing=False):
+def measure(paths, trim=0, timing=False, reference=None):
     if not math.isfinite(trim) or trim < 0:
         raise ValueError("裁剪秒数须为非负有限值")
     frames = {}
@@ -59,8 +60,16 @@ def measure(paths, trim=0, timing=False):
         raise ValueError('画面更新时间未递增')
     # Validate the complete trace before excluding button-down / button-up.
     # Use elapsed time so that a slower run does not discard more seconds.
-    if trim:
-        low, high = times[0] + trim * 1e9, times[-1] - trim * 1e9
+    if reference is not None or trim:
+        if reference is not None:
+            ranges = re.findall(r'\bsample_ns=(\d+)\.\.(\d+)(?=\s|$)', reference.read_text())
+            if len(ranges) != 1:
+                raise ValueError('请提供同一轮 check-drag-reference 的单次完整输出')
+            low, high = map(int, ranges[0])
+            if not times[0] <= low < high <= times[-1]:
+                raise ValueError('驱动记录没有覆盖本轮窗口采样区间')
+        else:
+            low, high = times[0] + trim * 1e9, times[-1] - trim * 1e9
         rows = [r for r, t in zip(rows, times) if low <= t <= high]
         times = [t for t in times if low <= t <= high]
         if len(rows) < 2:
@@ -77,7 +86,9 @@ def measure(paths, trim=0, timing=False):
     # intentional when the window moves less than a point in one period.
     span = sum(delta * count for delta, count in steps.items())
     empty = sum((delta - 1) * count for delta, count in steps.items() if delta > 1)
-    if trim:
+    if reference is not None:
+        print(f"窗口采样区间内保留 {(times[-1]-times[0])/1e9:.3f} 秒，", end="")
+    elif trim:
         print(f"首尾各裁 {trim:g} 秒，保留 {(times[-1]-times[0])/1e9:.3f} 秒，", end="")
     print(f"{hz} Hz，直接翻帧 {sum(r['flipped'] for r in rows)}/{len(rows)}，"
           f"每秒更新 {1000/statistics.mean(dt):.2f} 次，"
@@ -91,12 +102,15 @@ def measure(paths, trim=0, timing=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('paths', type=Path, nargs='+')
-    parser.add_argument('--trim', type=float, default=0,
-                        help='从首尾各去除指定秒数，默认保留完整的拖动区间')
+    interval = parser.add_mutually_exclusive_group()
+    interval.add_argument('--trim', type=float, default=0,
+                          help='从首尾各去除指定秒数，默认保留完整的拖动区间')
+    interval.add_argument('--reference', type=Path,
+                          help='只统计同一轮 check-drag-reference 输出所覆盖的时间')
     parser.add_argument('--timing', action='store_true',
                         help='对比连续刷新和跨过刷新周期时的提交节奏及驱动耗时')
     args = parser.parse_args()
     try:
-        measure(args.paths, args.trim, args.timing)
+        measure(args.paths, args.trim, args.timing, args.reference)
     except (ValueError, OSError) as err:
         sys.exit(str(err))

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// F03. Compare pointer and title-bar movement without moving the user's windows.
+// F03. Compare pointer and title-bar movement. Only the test panel accepts synthetic events.
 // This measures WindowServer geometry, not presentation at the panel.
 #import <Cocoa/Cocoa.h>
 #include <time.h>
@@ -15,6 +15,24 @@ static CGRect bounds(CGWindowID window) {
         CGRectMakeWithDictionaryRepresentation(
             (__bridge CFDictionaryRef)items[0][(id)kCGWindowBounds], &box);
     return box;
+}
+
+// A bundle ID selects the frontmost normal window for passive USB measurements.
+// Do not fall through to the next window if the requested app lost focus.
+static CGWindowID frontWindow(NSString *bundleID) {
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (![app.bundleIdentifier isEqualToString:bundleID])
+        return kCGNullWindowID;
+    NSArray *items = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *item in items) {
+        if ([item[(id)kCGWindowLayer] intValue] != 0)
+            continue;
+        if ([item[(id)kCGWindowOwnerPID] intValue] != app.processIdentifier)
+            break;
+        return [item[(id)kCGWindowNumber] unsignedIntValue];
+    }
+    return kCGNullWindowID;
 }
 
 static bool onPanel(CGWindowID window, CGPoint point) {
@@ -52,7 +70,7 @@ static bool measure(CGWindowID window, int rate) {
     if (CGRectIsEmpty(box))
         return false;
     if (!rate) {
-        // Passive mode for a real USB mouse. Only follow this panel, starting with
+        // Passive mode for a real USB mouse. Only follow this window, starting with
         // the first visible title-bar displacement. Never post events or warp.
         printf("drag %.0f %.0f\n", origin.x, origin.y);
         fflush(stdout);
@@ -134,21 +152,24 @@ static bool measure(CGWindowID window, int rate) {
     if (interrupted || elapsed < 8 || last - first < 6.9 || lastDrag - firstDrag < 6.5)
         return false;
     double duration = last - first;
+    // CLOCK_UPTIME_RAW and X1EFrameTrace submit_ns both exclude system sleep.
     printf("source=%s samples=%u seconds=%.3f pointer/s=%.2f window/s=%.2f "
-           "pointer_pt/s=%.2f window_pt/s=%.2f one_pt=%u/%u\n",
+           "pointer_pt/s=%.2f window_pt/s=%.2f one_pt=%u/%u sample_ns=%.0f..%.0f\n",
            rate == 125   ? "125"
            : rate == 240 ? "240"
                          : "usb",
            samples, duration, moves / duration, drags / duration,
-           pointerTravel / duration, windowTravel / duration, singlePoint, drags);
+           pointerTravel / duration, windowTravel / duration, singlePoint, drags,
+           (start + first) * 1e9, (start + last) * 1e9);
     return true;
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 2 ||
-            (strcmp(argv[1], "125") && strcmp(argv[1], "240") && strcmp(argv[1], "usb"))) {
-            fprintf(stderr, "Usage: %s 125|240|usb\n", argv[0]);
+        bool usb = argc > 1 && !strcmp(argv[1], "usb");
+        bool synthetic = argc == 2 && (!strcmp(argv[1], "125") || !strcmp(argv[1], "240"));
+        if (!synthetic && !(usb && (argc == 2 || argc == 3))) {
+            fprintf(stderr, "Usage: %s 125|240|usb [bundle-id for USB only]\n", argv[0]);
             return 2;
         }
         int rate = atoi(argv[1]);
@@ -164,17 +185,27 @@ int main(int argc, char **argv) {
                             "measurement.\n");
             return 1;
         }
-        NSRect frame = NSMakeRect(NSMidX(screen) - 228, NSMidY(screen) - 110, 456, 220);
-        NSPanel *panel = [[NSPanel alloc]
-            initWithContentRect:frame
-                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskNonactivatingPanel
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-        panel.title = @"F03";
-        panel.level = NSFloatingWindowLevel;
-        panel.hidesOnDeactivate = NO;
-        [panel orderFrontRegardless];
-        CGWindowID window = (CGWindowID)panel.windowNumber;
+        NSPanel *panel = nil;
+        CGWindowID window;
+        if (usb && argc == 3) {
+            window = frontWindow([NSString stringWithUTF8String:argv[2]]);
+            if (!window) {
+                fprintf(stderr, "Bring a window of %s to the front first.\n", argv[2]);
+                return 1;
+            }
+        } else {
+            NSRect frame = NSMakeRect(NSMidX(screen) - 228, NSMidY(screen) - 110, 456, 220);
+            panel = [[NSPanel alloc]
+                initWithContentRect:frame
+                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskNonactivatingPanel
+                            backing:NSBackingStoreBuffered
+                              defer:NO];
+            panel.title = @"F03";
+            panel.level = NSFloatingWindowLevel;
+            panel.hidesOnDeactivate = NO;
+            [panel orderFrontRegardless];
+            window = (CGWindowID)panel.windowNumber;
+        }
         __block int result = 1;
         dispatch_after(
             dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
