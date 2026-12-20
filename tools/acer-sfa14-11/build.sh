@@ -48,7 +48,7 @@ clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
 cp tools/acer-sfa14-11/install-mode.sh "$out/"
 cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcMode.h tools/acer-sfa14-11/AcerUvcSession.h tools/acer-sfa14-11/AcerUsbIr.h "$out/"
 display=tools/stage1-kc/native-display
-cp "$display/X1EDpuTiming.h" tools/acer-sfa14-11/{AcerDp,AcerBattery,AcerEc,AcerBlank,AcerEdpSleep,AcerVideoSleep,AcerDspSleep}.h "$out/"
+cp "$display/X1EDpuTiming.h" tools/acer-sfa14-11/{AcerDp,AcerBattery,AcerEc,AcerBlank,AcerEdpSleep,AcerVideoSleep,AcerDspSleep,AcerAdspStandby}.h "$out/"
 clang++ -std=c++17 -I"$display" tools/acer-sfa14-11/test-ec.cpp -o "$out/test-ec"
 "$out/test-ec"
 clang -c tools/stage1-kc/native-video/X1EVpu33Hfi.c -o "$out/test-hfi.o"
@@ -56,6 +56,9 @@ clang++ -std=c++17 tools/acer-sfa14-11/test-video-sleep.cpp "$out/test-hfi.o" -o
 "$out/test-video-sleep"
 clang++ -std=c++17 tools/acer-sfa14-11/test-dsp-sleep.cpp -o "$out/test-dsp-sleep"
 "$out/test-dsp-sleep"
+clang -std=c11 -c "$display/QcomGlink.c" -o "$out/test-glink.o"
+clang++ -std=c++17 -I"$display" tools/acer-sfa14-11/test-adsp-standby.cpp "$out/test-glink.o" -o "$out/test-adsp-standby"
+"$out/test-adsp-standby"
 audio=tools/stage1-kc/native-audio
 clang++ -std=c++17 "$audio/test_audio_standby.cpp" -o "$out/test-audio-standby"
 "$out/test-audio-standby"

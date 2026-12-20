@@ -74,6 +74,20 @@ static inline Sample read(const QcomSmem &smem, uint16_t host, uint16_t item)
 }
 
 #ifndef ACER_DSP_HOST_TEST
+static void acerAdspStandby(bool enter)
+{
+    if (!gX1EBattLock || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return;
+    if (enter && !x1e_sleep_enabled()) return;
+    auto &p = gAcerPowerLimits;
+    char line[124]{};
+    IOLockLock(gX1EBattLock);
+    if (gX1EBattRunning && p.notify(gX1EGlink, enter, x1eAuxDelayUs))
+        snprintf(line, sizeof(line), "entries=%u exits=%u enterRc=%d exitRc=%d pending=%u",
+                 p.entries, p.exits, p.enterRc, p.exitRc, p.pending);
+    IOLockUnlock(gX1EBattLock);
+    if (line[0]) gX1EDisplay->setProperty("AcerAdspStandby", line);
+}
+
 static void acerDspStandby(bool enter)
 {
     static acer_dsp::Sample adsp{}, cdsp{};

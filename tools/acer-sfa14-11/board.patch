@@ -184,7 +184,20 @@
 +        gX1EDpConnectors.sample(x1e_typec_dp::mmioRd32(gAcerHpd, 4u));
      bool qrtrFast = false;
      if (gX1EQrtrEnabled && !gX1EQrtrState.eolSeen && gX1EQrtrFastTicks < 100u) {
-@@ -4099,4 +4111,6 @@
+@@ -3414,2 +3426,5 @@
++#include "AcerAdspStandby.h"
++static acer_dsp::PowerLimits gAcerPowerLimits;
++
+ static int x1eBattStartLocked()
+ {
+@@ -3456,3 +3471,6 @@
+     gX1EAudioChan = qcom_glink_channel(&gX1EGlink, "adsp_apps", 512u, 16u, gX1EAudioRxStorage, &kAudioClient, nullptr, 1);
++    uint32_t panel = 0;
++    if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2)
++        gAcerPowerLimits.attach(gX1EGlink);
+     if (gX1EQrtrEnabled)
+         (void)x1eQrtrAttachLocked();
+@@ -4099,4 +4117,6 @@
              tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
      }
 +    const size_t used = strlen(out);
@@ -234,33 +247,37 @@
 +
  static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
                                            void *messageArgument, vm_size_t)
-@@ -4529,4 +4574,8 @@
+@@ -4529,4 +4574,9 @@
                  gpuFn();
          }
 +        acerAudioStandby(true);
 +        acerVideoStandby(true);
 +        acerEcStandby(true);
++        acerAdspStandby(true);
 +        acerDspStandby(true);
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          if (gX1ECpuFreqReady)
-@@ -4536,5 +4585,14 @@
+@@ -4536,5 +4586,16 @@
          return kIOReturnSuccess;
      }
 +    case kIOMessageSystemWillNotSleep:
++        acerAdspStandby(false);
 +        acerEcStandby(false);
 +        acerVideoStandby(false);
 +        acerAudioStandby(false);
 +        return kIOReturnSuccess;
      case kIOMessageSystemWillPowerOn: {
 +        acerDspStandby(false);
++        acerAdspStandby(false);
 +        acerEcStandby(false);
 +        acerVideoStandby(false);
 +        acerAudioStandby(false);
          IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
          __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
-@@ -4560,4 +4618,7 @@
+@@ -4560,4 +4621,8 @@
      }
      case kIOMessageSystemHasPoweredOn: {
++        acerAdspStandby(false);
 +        acerVideoStandby(false);
 +        acerAudioStandby(false);
 +        acerEcStandby(false); // retry if the bus was unavailable at WillPowerOn
