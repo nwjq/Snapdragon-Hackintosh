@@ -49,6 +49,7 @@
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
 #include "X1EPowerPolicy.h"
+#include "X1EActivity.h"
 #include "X1EIomfbSwapCompat.h"
 #include "../native-audio/X1EAudioEngine.h"
 #include "../native-video/X1EVpu33Engine.h"
@@ -1998,6 +1999,51 @@ static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const ui
     return lvl;
 }
 
+// Pair the busy ticks with the *preceding* frequency in the governor. A
+// slow UI sampler would otherwise attribute an entire second to one OPP.
+static X1EActivity gX1EActivity = {};
+static uint32_t gX1EActivitySeq;
+
+static void x1eRecordActivity(const uint64_t *ticks, const uint64_t *busy)
+{
+    // Single writer: the existing governor callback. No extra timer or I/O.
+    __atomic_fetch_add(&gX1EActivitySeq, 1u, __ATOMIC_ACQ_REL);
+    for (unsigned d = 0; d < 3; ++d) {
+        const uint64_t khz = __atomic_load_n(&gX1EClusterCurKhz[d], __ATOMIC_ACQUIRE);
+        if (!khz) continue;
+        auto &c = gX1EActivity.clusters[d];
+        __atomic_fetch_add(&c.ticks, ticks[d], __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c.busy, busy[d], __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c.ticksKHz, ticks[d] * khz, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c.busyKHz, busy[d] * khz, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&gX1EActivitySeq, 1u, __ATOMIC_RELEASE);
+}
+
+static int x1eActivitySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    X1EActivity sample;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        const uint32_t seq = __atomic_load_n(&gX1EActivitySeq, __ATOMIC_ACQUIRE);
+        if (seq & 1u) continue;
+        for (unsigned d = 0; d < 3; ++d) {
+            const auto &c = gX1EActivity.clusters[d];
+            sample.clusters[d] = {
+                __atomic_load_n(&c.ticks, __ATOMIC_RELAXED),
+                __atomic_load_n(&c.busy, __ATOMIC_RELAXED),
+                __atomic_load_n(&c.ticksKHz, __ATOMIC_RELAXED),
+                __atomic_load_n(&c.busyKHz, __ATOMIC_RELAXED)
+            };
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (seq == __atomic_load_n(&gX1EActivitySeq, __ATOMIC_RELAXED))
+            return SYSCTL_OUT(req, &sample, sizeof(sample));
+    }
+    return EAGAIN;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpu_activity, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eActivitySysctl, "S,X1EActivity", "X1E per-cluster time and frequency integrals");
+
 static int x1ePowerModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     X1EPlatformShared *shared = x1ePlatformShared();
@@ -2082,6 +2128,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     if (gov == 3) {
         uint32_t maxU[3] = { 0u, 0u, 0u };
         uint32_t sumU[3] = { 0u, 0u, 0u };
+        uint64_t ticks[3] = {}, busy[3] = {};
         bool okSample = true;
         for (uint32_t c = 0; c < 12u; ++c) {
             uint64_t b = 0, idl = 0;
@@ -2096,6 +2143,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 uint32_t u = (tot > 0ULL) ? static_cast<uint32_t>((db * 100ULL) / tot) : 0u;
                 if (u > 100u) u = 100u;
                 uint32_t d = c >> 2;
+                ticks[d] += tot;
+                busy[d] += db;
                 if (u > maxU[d]) maxU[d] = u;
                 sumU[d] += u;
             }
@@ -2103,6 +2152,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             gX1EPrevCpuIdle[c] = idl;
         }
         if (okSample && gX1EPerCpuInit) {
+            x1eRecordActivity(ticks, busy);
             uint32_t rIdx = gX1EUtilRingIdx;
             gX1EUtilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
             if (gX1EUtilRingCount < kX1EUtilWinTicks)
@@ -4647,6 +4697,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_period);
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_publish);
     sysctl_register_oid(&sysctl__debug_x1e_power_mode);
+    sysctl_register_oid(&sysctl__debug_x1e_cpu_activity);
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
     sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
     sysctl_register_oid(&sysctl__debug_x1e_input_boost);
@@ -5106,6 +5157,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_period);
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_publish);
             sysctl_unregister_oid(&sysctl__debug_x1e_power_mode);
+            sysctl_unregister_oid(&sysctl__debug_x1e_cpu_activity);
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
