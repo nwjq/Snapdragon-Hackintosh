@@ -43,7 +43,7 @@ sub sample {
     }
     my $gpu = qx{/usr/sbin/sysctl -n debug.x1e_gpu_slumber_stats 2>/dev/null};
     $record{gpu} = counters($gpu) if $gpu =~ /\bentries=/;
-    for my $key (qw(AcerEcSleep AcerEdpSleep AcerTimingGate AcerWakeLight AcerVideoSleep AcerDspSleep)) {
+    for my $key (qw(AcerEcSleep AcerEdpSleep AcerTimingGate AcerWakeLight AcerVideoSleep AcerDspSleep AcerAudioSleep)) {
         $record{$key} = counters($1) if $power =~ /"\Q$key\E" = "([^"]*)"/;
     }
     $record{AcerVideoSleep}{skip} = $1 if $power =~ /"AcerVideoSleep" = "[^"]*\bskip=(\w+)/;
@@ -99,13 +99,13 @@ if (ref $b->{AcerDspSleep} eq 'HASH') {
             $name, $ms, $idle, 100 * $idle / $ms, $entries;
     }
 }
-for my $item (qw(gpu AcerEcSleep AcerEdpSleep AcerTimingGate AcerVideoSleep)) {
+for my $item (qw(gpu AcerEcSleep AcerEdpSleep AcerTimingGate AcerVideoSleep AcerAudioSleep)) {
     next unless ref $b->{$item} eq 'HASH';
     # The first power notification creates some registry properties.
-    my $first = $item eq 'AcerVideoSleep' && !defined $a->{$item} && !$a->{count};
+    my $first = $item =~ /^Acer(Video|Audio)Sleep$/ && !defined $a->{$item} && !$a->{count};
     next unless $first || ref $a->{$item} eq 'HASH';
     my @delta;
-    for my $key (qw(entries exits wakes fail errors stops starts faults busy)) {
+    for my $key (qw(entries exits wakes fail errors stops starts faults busy late)) {
         my $before = $first ? 0 : $a->{$item}{$key};
         next unless defined $before && defined $b->{$item}{$key};
         push @delta, "$key=" . ($b->{$item}{$key} - $before);
@@ -113,6 +113,11 @@ for my $item (qw(gpu AcerEcSleep AcerEdpSleep AcerTimingGate AcerVideoSleep)) {
     next unless @delta;
     print "$item delta @delta";
     print " skip=$b->{$item}{skip}" if defined $b->{$item}{skip};
+    if ($item eq 'AcerAudioSleep') {
+        for my $key (qw(released pending)) {
+            printf " %s=%#x", $key, $b->{$item}{$key} if defined $b->{$item}{$key};
+        }
+    }
     print "\n";
 }
 printf "power=%s->%s percent=%u->%u mWh=%u->%u awake_s=%.1f\n",

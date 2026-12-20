@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "X1EAudioPeriods.h"
+#include "X1EAudioStandby.h"
 #include "X1ESoundWireDout.h"
 
 extern "C" {
@@ -315,6 +316,7 @@ struct EngineState {
     volatile uint32_t gprRxTotal = 0;
     volatile uint32_t lastGprOp = 0;
     volatile uint32_t lastGprSt = 0;
+    uint32_t idleWaits = 0;
     volatile uint32_t halClients = 0;
     volatile uint32_t halWant = 0; // bit0=out, bit1=in
     volatile uint32_t ctrlReq = 0; // bit0=play tone, bit1=mic probe, bit2=mute/stop
@@ -517,7 +519,18 @@ static inline void onGlinkRx(const uint8_t *data, uint32_t len)
     IOLockUnlock(gEng.lock);
 }
 
-static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot = UINT32_MAX)
+// The AudioReach worker owns the GPR token space and response queue. The
+// system power handler only posts requests and waits for a bounded reply.
+static AudioClocks gClocks;
+static struct {
+    uint32_t request; // 1 = sleep, 2 = wake, 0 = no request
+    bool parked;
+    unsigned entries, exits, busy, errors, late;
+    uint32_t released, pending, offMs, onMs;
+} gPm;
+
+static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot = UINT32_MAX,
+                      uint32_t pollUs = 3000u)
 {
     const uint64_t deadline = nowMs() + timeoutMs;
     for (;;) {
@@ -541,13 +554,14 @@ static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot
         if (now >= deadline || (halSnapshot != UINT32_MAX &&
             (__atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) != halSnapshot ||
              __atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) ||
-             __atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE)))) {
+             __atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)))) {
             IOLockUnlock(gEng.lock);
             return false;
         }
-        const uint32_t step = ((deadline - now) > 3ULL) ? 3u : (uint32_t)(deadline - now);
+        const uint32_t leftUs = (uint32_t)(deadline - now) * 1000u;
         uint64_t absDl = 0;
-        clock_interval_to_deadline(step, kMillisecondScale, &absDl);
+        clock_interval_to_deadline(leftUs < pollUs ? leftUs : pollUs, kMicrosecondScale, &absDl);
         IOLockSleepDeadline(gEng.lock, &gEng.rxHead, absDl, THREAD_ABORTSAFE);
         IOLockUnlock(gEng.lock);
     }
@@ -555,14 +569,17 @@ static bool popAnswer(X1EArAnswer &out, uint32_t timeoutMs, uint32_t halSnapshot
 
 static bool handlePeriodAnswer(const X1EArAnswer &answer);
 
-static bool sendCmdWait(const uint8_t *pkt, uint32_t len, uint32_t expectOp, uint32_t *outVal = nullptr)
+static bool sendCmdWait(const uint8_t *pkt, uint32_t len, uint32_t expectOp, uint32_t *outVal = nullptr,
+                        uint32_t timeoutMs = 1200u, uint32_t pollUs = 3000u)
 {
     X1EGprPacket command{};
     if (x1e_gpr_decode(pkt, len, &command) != X1EGprOk || !x1eAudioGlinkSend(pkt, len)) return false;
-    const uint64_t deadline = nowMs() + 1200ULL;
+    const uint64_t deadline = nowMs() + timeoutMs;
     while (nowMs() < deadline) {
         X1EArAnswer a;
-        if (!popAnswer(a, 200u)) continue;
+        // PRM replies during standby arrive in sequence. Avoid paying
+        // the normal 3 ms period-pump poll on every clock edge.
+        if (!popAnswer(a, timeoutMs < 200u ? timeoutMs : 200u, UINT32_MAX, pollUs)) continue;
         if (handlePeriodAnswer(a) || a.token != command.token) continue;
         if (expectOp == X1E_AR_OP_MEM_MAP && a.opcode == X1E_AR_OP_MEM_MAP_DONE) {
             if (outVal) *outVal = a.handle;
@@ -585,6 +602,15 @@ static bool sendCmdWait(const uint8_t *pkt, uint32_t len, uint32_t expectOp, uin
 }
 
 // ---- Step 30: PRM votes & clocks ----
+static constexpr uint32_t kClks[AudioClocks::count] = {
+    0x30Cu,                     // TX
+    0x305u, 0x306u,             // WSA core / NPL
+    0x310u, 0x311u,             // WSA2 core / 2x
+    0x307u, 0x308u,             // VA core / 2x
+    0x314u, 0x315u,             // WSA TX / SoundWire
+    0x316u, 0x317u,             // WSA2 TX / SoundWire
+};
+
 static bool bringUpPrm()
 {
     uint8_t pkt[X1E_GPR_MAX_PACKET];
@@ -602,29 +628,17 @@ static bool bringUpPrm()
         okMask |= 1u << 1;
     gEng.prmStatus |= (st & 0xFFu) << 8;
 
-    static const struct { uint32_t id; uint32_t bit; } kClks[11] = {
-        { 0x30Cu,  2u }, // TX_CORE_MCLK (DT 57)
-        { 0x305u,  3u }, // WSA_CORE_MCLK
-        { 0x306u,  4u }, // WSA_CORE_NPL_MCLK
-        { 0x310u,  5u }, // WSA2_CORE_MCLK
-        { 0x311u,  6u }, // WSA2_CORE_2X_MCLK
-        { 0x307u,  7u }, // VA_CORE_MCLK
-        { 0x308u,  8u }, // VA_CORE_2X_MCLK
-        { 0x314u,  9u }, // WSA_CORE_TX_MCLK (DT 66 - Yoga Slim 7x WSA0 MCLK!)
-        { 0x315u, 10u }, // WSA_CORE_TX_2X_MCLK (WSA0 2X / SoundWire!)
-        { 0x316u, 11u }, // WSA2_CORE_TX_MCLK (DT 68 - Yoga Slim 7x WSA2 MCLK!)
-        { 0x317u, 12u }, // WSA2_CORE_TX_2X_MCLK (WSA2 2X / SoundWire!)
-    };
-    for (unsigned c = 0; c < 11u; ++c) {
+    for (unsigned c = 0; c < AudioClocks::count; ++c) {
         static const struct { uint32_t hz, attr; } tries[3] = {
             { 19200000u, 1u }, { 9600000u, 1u }, { 19200000u, 0u }
         };
         for (unsigned t = 0; t < 3u; ++t) {
             st = 0xFFu;
             if (sendCmdWait(pkt, x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
-                                                  kClks[c].id, tries[t].hz, tries[t].attr),
+                                                  kClks[c], tries[t].hz, tries[t].attr),
                             X1E_AR_OP_PRM_REQUEST, &st)) {
-                okMask |= (1u << kClks[c].bit);
+                gClocks.rate[c] = {tries[t].hz, tries[t].attr};
+                okMask |= AudioClocks::bit(c);
                 break;
             }
         }
@@ -1538,6 +1552,81 @@ static bool runStepGraphsAndServe()
     return true;
 }
 
+static void handleStandby()
+{
+    const uint32_t cmd = __atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE);
+    const uint64_t start = nowMs();
+    auto vote = [&](unsigned c, uint32_t hz, uint32_t attr) {
+        uint8_t pkt[X1E_GPR_MAX_PACKET];
+        const uint32_t len = x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID,
+                                              ++gEng.token, kClks[c], hz, attr);
+        return sendCmdWait(pkt, len, hz ? X1E_AR_OP_PRM_REQUEST : X1E_AR_OP_PRM_RELEASE, nullptr, 35u, 80u);
+    };
+
+    const bool busy = gEng.spkRunning || gEng.micRunning || gEng.speakersActive ||
+                      __atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) ||
+                      __atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) ||
+                      __atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE) ||
+                      __atomic_load_n(&gEng.doutState, __ATOMIC_ACQUIRE);
+    bool ok = false;
+    if (cmd == 1 && !busy && x1eAudioGlinkIsUp())
+        ok = gClocks.release(gEng.prmMask, vote);
+    if (cmd == 2 && x1eAudioGlinkIsUp())
+        ok = gClocks.restore(vote);
+
+    IOLockLock(gEng.lock);
+    if (cmd == 1) {
+        gPm.released = gClocks.pending;
+        gPm.offMs = (uint32_t)(nowMs() - start);
+        if (busy) ++gPm.busy;
+        else if (ok) ++gPm.entries;
+        else ++gPm.errors;
+    } else if (cmd == 2) {
+        gPm.onMs = (uint32_t)(nowMs() - start);
+        if (ok) ++gPm.exits;
+        else ++gPm.errors;
+    }
+    gPm.pending = gClocks.pending;
+    gPm.parked = gClocks.pending != 0;
+    if (__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE) == cmd)
+        __atomic_store_n(&gPm.request, 0u, __ATOMIC_RELEASE);
+    IOLockWakeup(gEng.lock, &gPm.request, false);
+    // Keep all SoundWire and graph setup on hold until every clock is
+    // back. A failed wake is retried at HasPoweredOn or on fresh demand.
+    while (gPm.parked && !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
+        IOLockSleep(gEng.lock, &gEng.rxHead, THREAD_UNINT);
+        if (cmd == 2 && !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&gPm.request, 2u, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(gEng.lock);
+}
+
+static inline bool setAudioStandby(bool sleep, char *out, size_t cap)
+{
+    if (!gEng.lock || gEng.stage != 70) return false;
+    IOLockLock(gEng.lock);
+    const uint32_t cmd = sleep ? 1u : 2u;
+    if (gPm.parked != sleep || __atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gPm.request, cmd, __ATOMIC_RELEASE);
+        IOLockWakeup(gEng.lock, &gEng.rxHead, false);
+        uint64_t limit;
+        clock_interval_to_deadline(90u, kMillisecondScale, &limit);
+        while (__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE) == cmd) {
+            if (mach_absolute_time() >= limit) {
+                ++gPm.late;
+                break;
+            }
+            IOLockSleepDeadline(gEng.lock, &gPm.request, limit, THREAD_UNINT);
+        }
+    }
+    snprintf(out, cap, "entries=%u exits=%u errors=%u busy=%u late=%u released=0x%x pending=0x%x off_ms=%u on_ms=%u",
+             gPm.entries, gPm.exits, gPm.errors, gPm.busy, gPm.late,
+             gPm.released, gPm.pending, gPm.offMs, gPm.onMs);
+    IOLockUnlock(gEng.lock);
+    return true;
+}
+
 static void workerThread(void *, wait_result_t)
 {
     IOLog("X1EAudio: thread started (x1e-audio=%d, zero-MMIO until full ADSP PAS ready)\n", gEng.bootMode);
@@ -1564,6 +1653,10 @@ static void workerThread(void *, wait_result_t)
     }
 
     for (;;) {
+        if (__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
+            handleStandby();
+            continue;
+        }
         const uint32_t sreq = __atomic_exchange_n(&gEng.stepReq, 0u, __ATOMIC_ACQ_REL);
         const uint32_t creq = __atomic_exchange_n(&gEng.ctrlReq, 0u, __ATOMIC_ACQ_REL);
         if (creq & 4u) {
@@ -1627,7 +1720,26 @@ static void workerThread(void *, wait_result_t)
         else if (!(want & 2u) && gEng.micRunning) stopInputPath();
 
         X1EArAnswer answer;
-        if (popAnswer(answer, (gEng.spkRunning || gEng.micRunning) ? 10u : 100u, hal))
+        // No queued periods or probes. HAL, diagnostics, sleep and GPR
+        // callbacks all signal rxHead. Recheck under the lock they wake
+        // to avoid a lost start between the last period and this wait.
+        const bool playing = gEng.spkRunning || gEng.micRunning;
+        if (gEng.stage == 70 && !playing && !want) {
+            IOLockLock(gEng.lock);
+            if (gEng.rxHead == gEng.rxTail) {
+                if (!__atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
+                    __atomic_add_fetch(&gEng.idleWaits, 1u, __ATOMIC_RELAXED);
+                    IOLockSleep(gEng.lock, &gEng.rxHead, THREAD_UNINT);
+                }
+                IOLockUnlock(gEng.lock);
+                continue;
+            }
+            IOLockUnlock(gEng.lock);
+        }
+        if (popAnswer(answer, playing ? 10u : 100u, hal))
             handlePeriodAnswer(answer);
         else
             fillPeriods();
@@ -1643,7 +1755,7 @@ static inline void formatStatus(char *buf, size_t cap)
         "swr2(v=0x%x,l=0x%x,d=0x%x,n=%u,id0=0x%llx,id1=0x%llx) "
         "mh=0x%x gs=0x%x spk(ok=%u,run=%u,wr=%u/%u) mic(ok=%u,run=%u,rd=%u/%u,pk=%d,mn=%d,nz=%u) "
         "gpr(rx=%u,op=0x%x,st=0x%x) hal=%u dout=%d periodErr=%u pcmNZ=%u doutFail=%u/0x%x/0x%x/0x%x "
-        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x",
+        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x idleWaits=%u",
         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
@@ -1663,7 +1775,8 @@ static inline void formatStatus(char *buf, size_t cap)
         __atomic_load_n(&gEng.ampState[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[1], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampState[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[3], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE));
+        __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gEng.idleWaits, __ATOMIC_RELAXED));
 }
 
 static inline void startIfEnabled()

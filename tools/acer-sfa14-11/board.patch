@@ -191,12 +191,20 @@
 +    const uint32_t bus = link->portIndex == 0 ? displayUsbBus(0) : 0;
      const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
          !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
-@@ -4511,4 +4525,27 @@
+@@ -4511,4 +4525,35 @@
  }
 
 +#include "AcerEc.h"
 +#include "AcerVideoSleep.h"
 +#include "AcerDspSleep.h"
++
++static void acerAudioStandby(bool enter)
++{
++    char buf[196];
++    if (gX1EDisplay && gX1EDisplay->getProperty("AcerPanel") &&
++        x1e_audio::setAudioStandby(enter, buf, sizeof(buf)))
++        gX1EDisplay->setProperty("AcerAudioSleep", buf);
++}
 +
 +static void acerEcStandby(bool enter)
 +{
@@ -219,31 +227,35 @@
 +
  static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
                                            void *messageArgument, vm_size_t)
-@@ -4529,4 +4566,7 @@
+@@ -4529,4 +4574,8 @@
                  gpuFn();
          }
++        acerAudioStandby(true);
 +        acerVideoStandby(true);
 +        acerEcStandby(true);
 +        acerDspStandby(true);
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          if (gX1ECpuFreqReady)
-@@ -4536,5 +4576,12 @@
+@@ -4536,5 +4585,14 @@
          return kIOReturnSuccess;
      }
 +    case kIOMessageSystemWillNotSleep:
 +        acerEcStandby(false);
 +        acerVideoStandby(false);
++        acerAudioStandby(false);
 +        return kIOReturnSuccess;
      case kIOMessageSystemWillPowerOn: {
 +        acerDspStandby(false);
 +        acerEcStandby(false);
 +        acerVideoStandby(false);
++        acerAudioStandby(false);
          IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
          __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
-@@ -4560,4 +4607,6 @@
+@@ -4560,4 +4618,7 @@
      }
      case kIOMessageSystemHasPoweredOn: {
 +        acerVideoStandby(false);
++        acerAudioStandby(false);
 +        acerEcStandby(false); // retry if the bus was unavailable at WillPowerOn
          const int lidOpen = x1eReadLidOpenRaw();
          __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);

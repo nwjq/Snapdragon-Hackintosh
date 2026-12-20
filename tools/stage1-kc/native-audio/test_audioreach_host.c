@@ -78,7 +78,15 @@ int main(void)
     n = x1e_ar_prm_vote(pkt, sizeof(pkt), X1E_AR_PRM_IID, 14u, X1E_AR_HW_MACRO, 1);
     assert(n > 24u && n <= 512u);
     n = x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, 15u, X1E_AR_CLK_WSA_CORE_MCLK, 19200000u, 1u);
-    assert(n > 24u && n <= 512u);
+    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.opcode == X1E_AR_OP_PRM_REQUEST);
+    assert(dec.payload_bytes == 52u);
+    n = x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, 16u, X1E_AR_CLK_WSA_CORE_MCLK, 0, 0);
+    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.opcode == X1E_AR_OP_PRM_RELEASE);
+    /* Clock release carries a count and ID only. */
+    uint8_t release[8];
+    put32(release, 1u);
+    put32(release + 4u, X1E_AR_CLK_WSA_CORE_MCLK);
+    assert(dec.payload_bytes == 40u && !memcmp(dec.payload + 32u, release, sizeof(release)));
 
     /* 4. Parse synthetic answers */
     uint8_t pl[56] = {0};
@@ -89,6 +97,13 @@ int main(void)
     n = x1e_gpr_encode(pkt, sizeof(pkt), &rp, pl, 4u);
     X1EArAnswer ans;
     assert(x1e_ar_parse(pkt, n, &ans) == X1EArMapped && ans.handle == 0x12345678u && ans.token == 11u);
+    rp.opcode = X1E_AR_OP_PRM_RELEASE_DONE;
+    put32(pl, 0u);
+    n = x1e_gpr_encode(pkt, sizeof(pkt), &rp, pl, 4u);
+    assert(x1e_ar_parse(pkt, n, &ans) == X1EArPrmDone && !ans.status);
+    put32(pl + 4, 9u);
+    n = x1e_gpr_encode(pkt, sizeof(pkt), &rp, pl, 8u);
+    assert(x1e_ar_parse(pkt, n, &ans) == X1EArPrmDone && ans.status == 9u);
 
     rp.opcode = X1E_AR_OP_READ_DONE;
     rp.token = 13u;

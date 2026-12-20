@@ -56,6 +56,9 @@ clang++ -std=c++17 tools/acer-sfa14-11/test-video-sleep.cpp "$out/test-hfi.o" -o
 "$out/test-video-sleep"
 clang++ -std=c++17 tools/acer-sfa14-11/test-dsp-sleep.cpp -o "$out/test-dsp-sleep"
 "$out/test-dsp-sleep"
+audio=tools/stage1-kc/native-audio
+clang++ -std=c++17 "$audio/test_audio_standby.cpp" -o "$out/test-audio-standby"
+"$out/test-audio-standby"
 clang++ -std=c++17 tools/acer-sfa14-11/test-blank.cpp -o "$out/test-blank"
 "$out/test-blank"
 clang++ -std=c++17 tools/acer-sfa14-11/test-battery.cpp -o "$out/test-battery"
