@@ -30,8 +30,7 @@ case ${1:-} in
         plutil -insert RunAtLoad -bool true "$agent"
         launchctl bootstrap "$domain" "$agent"
         exit 0 ;;
-    login) sleep 30 ;;
-    '') ;;
+    login|'') ;;
     *) echo "Usage: bash $0 [install|remove]" >&2; exit 2 ;;
 esac
 
@@ -53,7 +52,16 @@ stalled() {
         core && /mach_msg2_trap/ && $2 == count {waiting=1}
         END {exit !(locked && waiting)}'
 }
-pid=$(library_pid)
+pid=$(library_pid || true)
+# The library can already be waiting before login items run. Check it now,
+# allowing up to 30 seconds for launchd to start a late instance.
+if [[ ${1:-} == login ]]; then
+    for attempt in {1..15}; do
+        [[ -z $pid ]] || break
+        sleep 2
+        pid=$(library_pid || true)
+    done
+fi
 [[ -n $pid && -f $plist ]] || exit 0
 idle && stalled || exit 0
 sleep 3
