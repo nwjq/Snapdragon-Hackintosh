@@ -109,6 +109,32 @@ static void testDcvsPolicyBounds()
     p12Lock.oppLock = 12u;
     auto d12 = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, p12Lock, st, s);
     assert(d12.wantOpp == 12u && d12.locked);
+
+    // A single expensive frame followed by a stream of cheap swaps must
+    // settle at the desktop floor. The floor is not a lock on the peak.
+    st = {};
+    st.curOpp = 11;
+    p11.targetPct = 50;
+    p11.swapFloorOpp = 6;
+    s.busyNs = 500000;
+    s.swapDelta = 1;
+    for (unsigned i = 0; i < 64; ++i) {
+        s.nowNs += s.dtNs;
+        auto d = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, p11, st, s);
+        assert(d.swapFloorActive && d.wantOpp >= 6 && d.wantOpp <= st.curOpp);
+        if (d.wantOpp != st.curOpp)
+            st.downCount = 0;
+        st.curOpp = d.wantOpp;
+    }
+    assert(st.curOpp == 6 && st.downCount == 0);
+    s.nowNs += s.dtNs;
+    s.busyNs = s.dtNs;
+    assert(x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, p11, st, s).wantOpp == 11);
+    s.nowNs += p11.swapHoldNs + 1;
+    s.busyNs = s.swapDelta = 0;
+    s.ringBusy = false;
+    auto idle = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, p11, st, s);
+    assert(!idle.swapFloorActive && idle.wantOpp == p11.minOpp);
 }
 
 int main()

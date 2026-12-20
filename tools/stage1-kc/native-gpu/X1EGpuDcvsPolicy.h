@@ -20,7 +20,7 @@ struct X1EDcvsParams {
     uint32_t maxOpp;
     uint32_t wakeOpp;
     uint32_t targetPct;
-    uint32_t swapFloorOpp; // 0 = disabled, otherwise 1..11 (e.g. 9 = 1000 MHz)
+    uint32_t swapFloorOpp; // 0 = disabled, otherwise 1..11 (e.g. 6 = 800 MHz)
     uint32_t oppLock;      // 0 = auto, 1..11 = force fixed OPP
     uint64_t swapHoldNs;   // keep swap floor active for this long after last swap (e.g. 120 ms)
     uint64_t idleFloorNs;  // drop to minOpp after this long without work (e.g. 80 ms)
@@ -172,9 +172,12 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
 
     if (swapActive) {
         const uint32_t swapFloor = clampOpp(rawParams.swapFloorOpp, minOpp, maxOpp);
-        if (want < swapFloor)
+        // Above the floor, keep accumulating low-utilization samples. Clearing
+        // the counter on every swap pins even a light animation at its peak.
+        if (want <= swapFloor) {
             want = swapFloor;
-        st.downCount = 0u;
+            st.downCount = 0u;
+        }
         out.swapFloorActive = true;
     }
 
