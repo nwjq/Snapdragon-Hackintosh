@@ -218,11 +218,50 @@ static void load_default_vsc_rules_locked(struct x1e_bt_h4 *h4)
     (void)set_vsc_rule_locked(h4, HCI_OP_WRITE_DEF_ERR_DATA_REPORT, X1E_BT_VSC_ACT_SYNTH, 0x00u, NULL, 0u);
 }
 
+// Called by the same worker that feeds the H4 decoder. Leave queued host
+// packets in the tty until the controller actually acknowledges WAKE_IND.
+bool x1e_bt_h4_tx_ready(struct x1e_bt_h4 *h4, bool pending, bool suspending)
+{
+    if (!h4->ibs.enabled) return true;
+    uint64_t now = h4->ops.now_ms(h4->ops.ctx);
+    if (h4->ibs.asleep) {
+        if (!pending && !h4->ibs.attempts) return false;
+        if (h4->ibs.attempts && now - h4->ibs.sent_ms < 100) return false;
+        const uint8_t wake = H4_IBS_WAKE_IND;
+        if (h4->ibs.attempts < 2 && !h4->ops.emit_to_uart(h4->ops.ctx, &wake, 1)) {
+            if (h4->ibs.attempts++) ++h4->ibs.retries;
+            h4->ibs.sent_ms = now;
+            ++h4->stats.ibs_wake_ind_tx;
+            return false;
+        }
+        // Revert to the previous transport behaviour after bounded retries.
+        h4->ibs.enabled = h4->ibs.asleep = false;
+        h4->ibs.attempts = 0;
+        ++h4->ibs.errors;
+        return true;
+    }
+    if (pending || h4->tx_pos || h4->host_cmd_inflight || h4->deferred_tx_len ||
+        h4->suppress_next_2005_cc || h4->coex_fsm || h4->coex_reconfig_pending)
+        return true;
+    if (!suspending && now - h4->ibs.last_ms < 2000) return true;
+    const uint8_t sleep = H4_IBS_SLEEP_IND;
+    if (h4->ops.emit_to_uart(h4->ops.ctx, &sleep, 1)) {
+        h4->ibs.enabled = false;
+        ++h4->ibs.errors;
+        return true;
+    }
+    ++h4->ibs.sleeps;
+    h4->ibs.asleep = true;
+    return false;
+}
+
 static void send_frame_to_uart(struct x1e_bt_h4 *h4, const uint8_t *frame, size_t len)
 {
     if (!h4 || !h4->ops.emit_to_uart || !frame || !len)
         return;
-    if (h4->peer_asleep) {
+    if (h4->ibs.enabled) {
+        h4->ibs.last_ms = h4->ops.now_ms(h4->ops.ctx);
+    } else if (h4->peer_asleep) {
         const uint8_t wake_ind = H4_IBS_WAKE_IND;
         (void)h4->ops.emit_to_uart(h4->ops.ctx, &wake_ind, 1u);
         h4->stats.ibs_wake_ind_tx++;
@@ -837,7 +876,12 @@ void x1e_bt_h4_feed_rx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)
                 } else if (b == H4_IBS_SLEEP_IND) {
                     h4->stats.ibs_sleep_ind_rx++;
                     h4->peer_asleep = true;
-                } else {
+                } else if (h4->ibs.attempts) {
+                    ++h4->ibs.acks;
+                    h4->ibs.attempts = 0;
+                    h4->ibs.asleep = false;
+                    h4->ibs.last_ms = h4->ops.now_ms(h4->ops.ctx);
+                } else if (!h4->ibs.enabled) {
                     h4->peer_asleep = false;
                 }
                 continue;

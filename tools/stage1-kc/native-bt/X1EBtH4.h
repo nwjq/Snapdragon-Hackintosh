@@ -77,6 +77,12 @@ struct x1e_bt_h4 {
     bool trace_enabled;
     bool trace_data;
     bool peer_asleep;
+    // The controller and the host each vote separately for their UART TX.
+    struct {
+        bool enabled, asleep;
+        unsigned attempts, sleeps, acks, retries, errors;
+        uint64_t sent_ms, last_ms;
+    } ibs;
     bool random_addr_set;
     bool suppress_next_2005_cc;
     uint8_t fallback_rand_addr[6];
@@ -123,6 +129,7 @@ void x1e_bt_h4_init(struct x1e_bt_h4 *h4, const struct x1e_bt_h4_ops *ops,
 void x1e_bt_h4_set_trace_data(struct x1e_bt_h4 *h4, bool enabled);
 void x1e_bt_h4_set_coex_enabled(struct x1e_bt_h4 *h4, bool enabled);
 void x1e_bt_h4_set_coex_2g(struct x1e_bt_h4 *h4, bool active);
+bool x1e_bt_h4_tx_ready(struct x1e_bt_h4 *h4, bool pending, bool suspending);
 void x1e_bt_h4_reset(struct x1e_bt_h4 *h4);
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len);
 void x1e_bt_h4_feed_rx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len);

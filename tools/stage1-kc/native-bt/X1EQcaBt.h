@@ -38,6 +38,7 @@ struct x1e_qca_bt_ops {
     void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     void (*rx_trace_reset)(void *ctx, bool en);
     void (*rx_trace_dump)(void *ctx, const char *tag);
+    bool allow_ibs;
 };
 
 struct x1e_qca_bt_info {
@@ -46,6 +47,7 @@ struct x1e_qca_bt_info {
     uint16_t rom_ver;
     uint16_t patch_ver;
     uint16_t board_id;
+    bool use_ibs;
     uint8_t hci_version;
     uint16_t hci_revision;
     uint8_t lmp_version;

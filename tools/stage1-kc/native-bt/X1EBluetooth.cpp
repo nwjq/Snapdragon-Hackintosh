@@ -17,6 +17,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -137,6 +139,8 @@ struct BtState {
     uint64_t irqWindowStartMs = 0;
     uint32_t irqWindowCount = 0;
     uint32_t workerPending = 0;
+    uint32_t standby = 0;
+    unsigned quiet = 0, busy = 0, lastWaitMs = 0;
     uint32_t lastOpenGen = 0;
 
     // Backpressure staging for host RX frames when /dev/cu.BLTH FIFO is temporarily full
@@ -309,6 +313,39 @@ void wakeWorker()
 {
     if (!__atomic_exchange_n(&gBt.workerPending, 1u, __ATOMIC_ACQ_REL))
         thread_wakeup(reinterpret_cast<event_t>(&gBt.workerPending));
+}
+
+// Ask the worker to finish the TX handshake now. Its regular 200 ms wait
+// can outlast the entire kernel sleep transition. Never write UART from PM.
+enum { kRunning, kPreparing, kQuiet };
+IOReturn btPowerMessage(void *, void *, UInt32 message, IOService *, void *arg, vm_size_t)
+{
+    switch (message) {
+    case kIOMessageCanSystemSleep:
+        break;
+    case kIOMessageSystemWillSleep: {
+        const uint64_t start = btNowMs(nullptr);
+        __atomic_store_n(&gBt.standby, kPreparing, __ATOMIC_RELEASE);
+        wakeWorker();
+        while (__atomic_load_n(&gBt.standby, __ATOMIC_ACQUIRE) == kPreparing &&
+               btNowMs(nullptr) - start < 40)
+            IOSleep(1);
+        gBt.lastWaitMs = static_cast<unsigned>(btNowMs(nullptr) - start);
+        if (__atomic_load_n(&gBt.standby, __ATOMIC_ACQUIRE) == kQuiet) ++gBt.quiet;
+        else ++gBt.busy;
+        break;
+    }
+    case kIOMessageSystemWillPowerOn:
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemHasPoweredOn:
+        __atomic_store_n(&gBt.standby, kRunning, __ATOMIC_RELEASE);
+        if (message != kIOMessageSystemWillPowerOn) return kIOReturnSuccess;
+        break;
+    default:
+        return kIOReturnSuccess;
+    }
+    if (arg) acknowledgeSleepWakeNotification(arg);
+    return kIOReturnSuccess;
 }
 
 void btTtyWakeCb(void *)
@@ -600,6 +637,10 @@ void runB2Loop()
         nullptr, h4EmitToUart, h4EmitToHost, btNowMs, btHciTrace, btH4LockRules, btH4UnlockRules
     };
     x1e_bt_h4_init(&gBt.h4, &h4ops, gBt.wantLeMask != 0, gBt.wantVscShim != 0, true);
+    gBt.h4.ibs.enabled = gBt.info.use_ibs;
+    gBt.h4.ibs.last_ms = btNowMs(nullptr);
+    if (gBt.h4.ibs.enabled)
+        (void)registerPrioritySleepWakeInterest(btPowerMessage, nullptr, nullptr);
     x1e_bt_h4_set_coex_enabled(&gBt.h4, gBt.wantCoex != 0);
     gBt.lastOpenGen = x1e_bt_tty_open_gen();
 
@@ -613,13 +654,11 @@ void runB2Loop()
     for (;;) {
         bool didWork = false;
 
+        bool coex2g = gBt.h4.coex_2g_active;
         if (X1EPlatformShared *shared = x1ePlatformShared()) {
             if (__atomic_load_n(&shared->wifiBtCoexNotifyFn, __ATOMIC_ACQUIRE) != btCoexNotifyCb)
                 __atomic_store_n(&shared->wifiBtCoexNotifyFn, btCoexNotifyCb, __ATOMIC_RELEASE);
-            const bool coex2g = (gBt.wantCoex != 0u) &&
-                                (__atomic_load_n(&shared->wifiBtCoex2gActive, __ATOMIC_ACQUIRE) != 0u);
-            if (coex2g != gBt.h4.coex_2g_active)
-                x1e_bt_h4_set_coex_2g(&gBt.h4, coex2g);
+            coex2g = gBt.wantCoex && __atomic_load_n(&shared->wifiBtCoex2gActive, __ATOMIC_ACQUIRE);
         }
 
         uint32_t openGen = x1e_bt_tty_open_gen();
@@ -647,8 +686,17 @@ void runB2Loop()
             x1e_bt_h4_feed_rx(&gBt.h4, rxChunk, got);
         }
 
+        const bool reconfigure = coex2g != gBt.h4.coex_2g_active;
+        const bool pending = reconfigure || x1e_bt_tty_tx_pending() > 0u;
+        uint32_t pm = __atomic_load_n(&gBt.standby, __ATOMIC_ACQUIRE);
+        const bool ready = x1e_bt_h4_tx_ready(&gBt.h4, pending, pm != kRunning);
+        if (pm == kPreparing && !pending && gBt.h4.ibs.asleep && !gBt.h4.ibs.attempts)
+            (void)__atomic_compare_exchange_n(&gBt.standby, &pm, kQuiet, false,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (ready && reconfigure)
+            x1e_bt_h4_set_coex_2g(&gBt.h4, coex2g);
         // Drain host TX FIFO -> H4 adapter -> GENI UART
-        for (;;) {
+        while (ready) {
             size_t n = x1e_bt_tty_tx_pop(txChunk, sizeof(txChunk));
             if (!n)
                 break;
@@ -658,6 +706,10 @@ void runB2Loop()
 
         flushPendingHostRx();
 
+        if (gBt.h4.ibs.attempts) {
+            IOSleep(1);
+            continue;
+        }
         if (didWork)
             continue;
 
@@ -775,10 +827,12 @@ void workerThread(void *, wait_result_t)
     x1ebt_log("BT_EN raised, GENI_IOS=%#x, starting QCA boot (baud=%u, scan=%u)\n",
               rd32(gBt.se6.va, X1E_GENI_IOS), gBt.targetBaud, gBt.runScan);
 
+    uint32_t panel = 0;
+    const bool acer = PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2;
     struct x1e_qca_bt_ops btops = {
         nullptr, btUartWrite, btUartRead, btUartSetBaud, btUartSetFlow,
         btUartFlushRx, btDelayMs, btNowMs, btGetFw, btAlloc, btFree, btlogC,
-        btRxTraceReset, btRxTraceDump
+        btRxTraceReset, btRxTraceDump, acer && gBt.mode == 4
     };
     e = x1e_qca_bt_boot(&btops, gBt.targetBaud, gBt.localBdaddr, gBt.runScan != 0, &gBt.info);
     gBt.lastError = e;
@@ -883,7 +937,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     struct x1e_bt_tty_stats ts{};
     x1e_bt_tty_get_stats(&ts);
 
-    char buf[1536];
+    char buf[1792];
     int n = snprintf(
         buf, sizeof(buf),
         "mode=%u status=%d err=%d loopback=%d baud=%u radio=%u\n"
@@ -931,6 +985,15 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.h4.stats.coex_scan_clamped, gBt.h4.stats.coex_reconfigs,
         gBt.h4.stats.last_scan_int_eff, gBt.h4.stats.last_scan_win_eff,
         gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw);
+    if (n > 0 && static_cast<size_t>(n) < sizeof(buf) && gBt.info.use_ibs) {
+        const auto &ibs = gBt.h4.ibs;
+        n += snprintf(buf + n, sizeof(buf) - n,
+                      "ibs: enabled=%u asleep=%u waiting=%u sleep=%u ack=%u retry=%u error=%u rx_sleep=%llu rx_wake=%llu "
+                      "quiet=%u busy=%u wait_ms=%u\n",
+                      ibs.enabled, ibs.asleep, ibs.attempts, ibs.sleeps, ibs.acks, ibs.retries,
+                      ibs.errors, gBt.h4.stats.ibs_sleep_ind_rx, gBt.h4.stats.ibs_wake_ind_rx,
+                      gBt.quiet, gBt.busy, gBt.lastWaitMs);
+    }
     if (n < 0)
         n = 0;
     if (static_cast<size_t>(n) > sizeof(buf))

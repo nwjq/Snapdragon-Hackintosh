@@ -284,7 +284,7 @@ static int qca_send_tlv_image(const struct x1e_qca_bt_ops *ops, struct x1e_qca_b
     return 0;
 }
 
-static int patch_nvm_tags(uint8_t *nvm, size_t size, uint8_t baud_code)
+static int patch_nvm_tags(uint8_t *nvm, size_t size, uint8_t baud_code, bool ibs)
 {
     if (size < 4u)
         return -EINVAL;
@@ -313,11 +313,11 @@ static int patch_nvm_tags(uint8_t *nvm, size_t size, uint8_t baud_code)
             return -EINVAL;
         uint8_t *val = tag + 12u;
         if (tag_id == 17u && tag_len >= 3u) {
-            // Disable software IBS (bit 7 = 0) and set operating baud code
-            val[0] &= (uint8_t)~0x80u;
+            if (ibs) val[0] |= 0x80u;
+            else val[0] &= (uint8_t)~0x80u;
             val[1] = baud_code;
-        } else if (tag_id == 27u && tag_len >= 1u) {
-            // Disable deep sleep (bit 0 = 0)
+        } else if (tag_id == 27u && tag_len >= 1u && !ibs) {
+            // Preserve the board's own sleep setting only with a cooperating host.
             val[0] &= (uint8_t)~0x01u;
         }
         idx += 12u + tag_len;
@@ -509,7 +509,8 @@ int x1e_qca_bt_boot(const struct x1e_qca_bt_ops *ops, uint32_t target_baud,
     if (!nvm_rw)
         return -ENOMEM;
     memcpy(nvm_rw, nvm_ro, nvm_size);
-    e = patch_nvm_tags(nvm_rw, nvm_size, baud_code);
+    info->use_ibs = ops->allow_ibs && !strcmp(info->nvm_name, "hmtnv20.b10f");
+    e = patch_nvm_tags(nvm_rw, nvm_size, baud_code, info->use_ibs);
     if (!e)
         e = qca_send_tlv_image(ops, info, nvm_rw, nvm_size, 0u, &info->nvm_segs);
     ops->free_mem(ops->ctx, nvm_rw, nvm_size);

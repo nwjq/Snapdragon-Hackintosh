@@ -24,6 +24,7 @@ struct mock_ctx {
     struct frame_log uart_tx;
     struct frame_log host_rx;
     uint64_t now_ms;
+    bool fail_write;
 };
 
 static int g_checks = 0;
@@ -39,6 +40,7 @@ static int g_checks = 0;
 static int mock_emit_uart(void *ctx, const uint8_t *data, size_t len)
 {
     struct mock_ctx *m = (struct mock_ctx *)ctx;
+    if (m->fail_write) return -1;
     CHECK(m->uart_tx.count < MAX_FRAMES);
     CHECK(len <= MAX_FRAME_LEN);
     memcpy(m->uart_tx.data[m->uart_tx.count], data, len);
@@ -264,6 +266,64 @@ static void test_case5_reset_and_bypass(void)
     CHECK(!h4.scan_active && !h4.have_legacy_scan_cmd && !h4.have_ext_scan_cmd);
 }
 
+static void test_uart_idle(void)
+{
+    struct x1e_bt_h4 h;
+    struct mock_ctx m;
+    const uint8_t sleep = 0xfe, wake = 0xfd, ack = 0xfc;
+    init_fixture(&h, &m);
+    CHECK(x1e_bt_h4_tx_ready(&h, false, true)); // unchanged without board opt-in
+    h.ibs.enabled = true;
+    m.now_ms = 1999;
+    CHECK(x1e_bt_h4_tx_ready(&h, false, false));
+    h.tx_pos = 1;
+    CHECK(x1e_bt_h4_tx_ready(&h, false, true));
+    h.tx_pos = 0;
+    h.host_cmd_inflight = true;
+    CHECK(x1e_bt_h4_tx_ready(&h, false, true));
+    h.host_cmd_inflight = false;
+    m.now_ms = 2000;
+    CHECK(!x1e_bt_h4_tx_ready(&h, false, false));
+    CHECK(h.ibs.sleeps == 1 && m.uart_tx.data[0][0] == sleep);
+    CHECK(!x1e_bt_h4_tx_ready(&h, false, false) && m.uart_tx.count == 1);
+    CHECK(!x1e_bt_h4_tx_ready(&h, true, false) && m.uart_tx.data[1][0] == wake);
+    x1e_bt_h4_feed_rx(&h, &wake, 1); // simultaneous wake in the opposite direction
+    CHECK(m.uart_tx.data[2][0] == ack && h.ibs.attempts == 1);
+    x1e_bt_h4_feed_rx(&h, &sleep, 1);
+    x1e_bt_h4_feed_rx(&h, &ack, 1);
+    CHECK(h.peer_asleep && !h.ibs.asleep && h.ibs.acks == 1 && !h.ibs.attempts);
+    CHECK(x1e_bt_h4_tx_ready(&h, true, false));
+    CHECK(!x1e_bt_h4_tx_ready(&h, false, true));
+    x1e_bt_h4_reset(&h);
+    CHECK(h.ibs.asleep && !x1e_bt_h4_tx_ready(&h, true, false));
+    m.now_ms += 99;
+    CHECK(!x1e_bt_h4_tx_ready(&h, true, false) && !h.ibs.retries);
+    ++m.now_ms;
+    CHECK(!x1e_bt_h4_tx_ready(&h, true, true) && h.ibs.retries == 1);
+    m.now_ms += 100;
+    CHECK(x1e_bt_h4_tx_ready(&h, true, true) && !h.ibs.enabled && h.ibs.errors == 1);
+
+    init_fixture(&h, &m);
+    h.ibs.enabled = true;
+    h.coex_reconfig_pending = true;
+    CHECK(x1e_bt_h4_tx_ready(&h, false, true) && !m.uart_tx.count);
+    h.coex_reconfig_pending = false;
+    h.deferred_tx_len = 1;
+    CHECK(x1e_bt_h4_tx_ready(&h, false, true) && !m.uart_tx.count);
+    h.deferred_tx_len = 0;
+    m.fail_write = true;
+    CHECK(x1e_bt_h4_tx_ready(&h, false, true));
+    CHECK(!h.ibs.enabled && !h.ibs.asleep && !h.ibs.sleeps && h.ibs.errors == 1);
+    m.fail_write = false;
+    h.ibs.enabled = true;
+    CHECK(!x1e_bt_h4_tx_ready(&h, false, true));
+    x1e_bt_h4_feed_rx(&h, &ack, 1); // stale ACK, no wake outstanding
+    CHECK(h.ibs.asleep && !h.ibs.acks);
+    m.fail_write = true;
+    CHECK(x1e_bt_h4_tx_ready(&h, true, false));
+    CHECK(!h.ibs.enabled && !h.ibs.asleep && !h.ibs.attempts && h.ibs.errors == 2);
+}
+
 int main(void)
 {
     test_case1_a0_passive_clamp_and_2005();
@@ -271,6 +331,7 @@ int main(void)
     test_case3_ext_scan_dual_phy();
     test_case4_online_reconfig_and_interleave();
     test_case5_reset_and_bypass();
+    test_uart_idle();
     printf("PASS: test_bt_h4_coex (%d checks)\n", g_checks);
     return 0;
 }
