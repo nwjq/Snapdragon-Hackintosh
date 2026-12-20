@@ -246,6 +246,7 @@ struct EngineState {
     bool     ctrlInited = false;
     bool     fwBooted  = false;
     bool     sysReady  = false;
+    bool     systemSuspended = false;
     uint32_t hdrId     = 1u;
     uint32_t pktId     = 1u;
     uint32_t nextSid   = 0x100u;
@@ -1848,6 +1849,7 @@ static int enableSwOnAndSysInitLocked()
 
 static int ensureReadyLocked()
 {
+    if (gVpu.systemSuspended) return -16;
     if (gVpu.sysReady) return 0;
     if (!bringUpClocksWithFallback()) {
         setFail(5, -5, "clocks/GDSCs bring-up failed");
@@ -2665,7 +2667,9 @@ static inline int handleSysctlCtrl(int32_t cmd)
     initLock();
     IOLockLock(gVpu.lock);
     int rc = 0;
-    if (cmd == 1) {
+    if (gVpu.systemSuspended) {
+        rc = -16;
+    } else if (cmd == 1) {
         rc = runReadOnlyProbeLocked();
     } else if (cmd == 10) {
         rc = voteRpmhVideoRails(true) ? 0 : -5;
