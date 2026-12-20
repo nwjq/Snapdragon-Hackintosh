@@ -238,6 +238,8 @@ struct BattSnapshot {
     bool charging;
     bool full;
     int amperageMa;
+    int averageDischargeMa;
+    uint32_t estimatedEmptySec;
     uint32_t rxCount;
     uint32_t infoRxCount;
     uint32_t statusRxCount;
@@ -256,6 +258,10 @@ struct BattSnapshot {
 
     bool shippingEnabled() const {
         return shippingLimit && limitAckCount && appliedStop < 100u;
+    }
+
+    int averageMa() const {
+        return !external && !charging && averageDischargeMa ? averageDischargeMa : amperageMa;
     }
 };
 
@@ -320,7 +326,7 @@ static inline OSDictionary *createBatteryData(const BattSnapshot &s)
         dictionarySetNumber(data, "AppleRawMaxCapacity", maximum) &&
         dictionarySetNumber(data, "DesignCapacity", design) &&
         dictionarySetNumber(data, "Voltage", s.voltageMv) &&
-        dictionarySetNumber(data, "AverageCurrent", static_cast<int32_t>(s.amperageMa)) &&
+        dictionarySetNumber(data, "AverageCurrent", static_cast<int32_t>(s.averageMa())) &&
         dictionarySetNumber(data, "CycleCount", s.cycleCount) &&
         dictionarySetNumber(data, "NominalChargeCapacity", maximum) &&
         dictionarySetNumber(data, "PermanentFailureStatus", 0);
@@ -383,7 +389,7 @@ public:
         setCurrentCapacity(s.percent);
         setMaxCapacity(100);
         setVoltage(s.voltageMv > 0 ? (int)s.voltageMv : 8000);
-        setAmperage(s.amperageMa);
+        setAmperage(s.averageMa());
         if (s.infoValid) setCycleCount((int)s.cycleCount);
         setFlag("FullyCharged", s.full);
         setFlag("AppleRawExternalConnected", s.external);
@@ -406,11 +412,15 @@ public:
         if (s.tempDeciK > 2000u && s.tempDeciK < 4000u) {
             setNum("Temperature", (int64_t)s.tempDeciK * 10);
         }
-        const uint32_t remaining = s.charging ? s.timeToFullSec : s.timeToEmptySec;
-        const bool remainingValid = s.charging ? s.timeToFullValid : s.timeToEmptyValid;
+        const bool estimate = !s.external && !s.charging && s.estimatedEmptySec &&
+                              (!s.timeToEmptyValid || !s.timeToEmptySec);
+        const uint32_t empty = estimate ? s.estimatedEmptySec : s.timeToEmptySec;
+        const bool emptyValid = s.timeToEmptyValid || estimate;
+        const uint32_t remaining = s.charging ? s.timeToFullSec : empty;
+        const bool remainingValid = s.charging ? s.timeToFullValid : emptyValid;
         const int remainingMinutes = remainingValid ? static_cast<int>((remaining + 59u) / 60u) : 65535;
         setTimeRemaining(remainingMinutes);
-        setNum("AvgTimeToEmpty", s.timeToEmptyValid ? (s.timeToEmptySec + 59u) / 60u : 65535u);
+        setNum("AvgTimeToEmpty", emptyValid ? (empty + 59u) / 60u : 65535u);
         setNum("AvgTimeToFull", s.timeToFullValid ? (s.timeToFullSec + 59u) / 60u : 65535u);
         setNum("DesignCycleCount9C", 1000);
         setNum("PermanentFailureStatus", 0);

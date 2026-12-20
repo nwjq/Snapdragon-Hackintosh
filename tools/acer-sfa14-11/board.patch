@@ -166,6 +166,20 @@
      if (!gX1EEdpAuxLock)
          gX1EEdpAuxLock = IOLockAlloc();
      if (gX1EEdpAuxLock)
+@@ -2780,4 +2780,5 @@
+ static bool gX1EPmicUp = false;
+ static uint32_t gX1EBattPollTicks = 0u;
++static acer_battery::Discharge gAcerDischarge;
+ static x1e_batt::BattSnapshot gX1EBattSnap = {
+     .timeToEmptySec = x1e_batt::kUnknownTime,
+@@ -2832,4 +2832,7 @@
+         gX1EBattSnap.appliedResume = 95u;
+     }
++    gAcerDischarge = {};
++    gX1EBattSnap.estimatedEmptySec = 0;
++    gX1EBattSnap.averageDischargeMa = 0;
+     gX1EBattSnap.infoValid = false;
+     gX1EBattSnap.statusValid = false;
 @@ -3003,6 +3014,6 @@
                      ps.events++;
                      const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
@@ -183,24 +197,40 @@
 -        bool ext   = (st.charging_source != 0u) || ((st.power_state & 1u) != 0);
          uint32_t denom = gX1EBattSnap.fullCap > 0u ? gX1EBattSnap.fullCap : gX1EBattSnap.designCap;
          int pct = 50;
-@@ -3115,4 +3122,7 @@
+@@ -3115,19 +3122,28 @@
              if (pct < 0) pct = 0;
          }
 +        const auto flow = acer_battery::flow(st.battery_state, st.power_state,
 +                                             st.charging_source, st.rate, pct,
 +                                             gX1EBattSnap.appliedStop);
-         int ma = 0;
-         if (st.rate != 0xFFFFFFFFu && st.rate < 0x80000000u) {
-@@ -3122,12 +3132,12 @@
-                 ma = (int)st.rate;
-             }
+-        int ma = 0;
+-        if (st.rate != 0xFFFFFFFFu && st.rate < 0x80000000u) {
+-            if (gX1EBattSnap.powerUnit == 0u && st.battery_voltage >= 3000u) {
+-                ma = (int)(((uint64_t)st.rate * 1000ULL) / st.battery_voltage);
+-            } else {
+-                ma = (int)st.rate;
+-            }
 -            if (disch && ma > 0) ma = -ma;
-+            if (flow.discharging && ma > 0) ma = -ma;
-         }
+-        }
++        const uint32_t rate = acer_battery::magnitude(st.rate, flow.discharging);
++        const int ma = acer_battery::currentMa(rate, gX1EBattSnap.powerUnit,
++                                               st.battery_voltage, flow.discharging);
          gX1EBattSnap.percent = pct;
 -        gX1EBattSnap.external = ext;
 -        gX1EBattSnap.charging = chg;
 -        gX1EBattSnap.full = ext && !chg && !disch && (pct >= 98);
++        if (gX1EBattSnap.external != flow.external) {
++            gX1EBattSnap.timeToEmptyValid = false;
++            gX1EBattSnap.timeToFullValid = false;
++        }
++        uint64_t nowNs = 0;
++        absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
++        const bool draining = flow.discharging && !flow.external && gX1EBattSnap.infoValid &&
++                              st.capacity <= denom && ma < 0;
++        gX1EBattSnap.estimatedEmptySec = gAcerDischarge.sample(
++            st.capacity, draining ? rate : 0u, nowNs / NSEC_PER_SEC);
++        gX1EBattSnap.averageDischargeMa = acer_battery::currentMa(
++            gAcerDischarge.mean, gX1EBattSnap.powerUnit, st.battery_voltage, true);
 +        gX1EBattSnap.external = flow.external;
 +        gX1EBattSnap.charging = flow.charging;
 +        gX1EBattSnap.full = flow.external && !flow.charging && !flow.discharging && (pct >= 98);
@@ -209,6 +239,25 @@
 +        gX1EBattSnap.limitHeld = flow.held;
          gX1EBattNeedStatus = false;
          x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
+@@ -3251,4 +3251,8 @@
+     gX1EDisplay->setProperty("X1EBattery", buf);
+
++    snprintf(buf, sizeof(buf), "rate=0x%x estimateSec=%u meanMa=%d",
++        gX1EBattSnap.rate,
++        gX1EBattSnap.estimatedEmptySec, gX1EBattSnap.averageDischargeMa);
++    gX1EDisplay->setProperty("AcerBatteryFlow", buf);
+     char gbuf[384];
+     snprintf(gbuf, sizeof(gbuf),
+@@ -3348,4 +3348,9 @@
+         gX1EBattPollTicks++;
+         const uint64_t now = mach_absolute_time();
+         if (__atomic_exchange_n(&gX1EBattWakeReapply, 0, __ATOMIC_ACQ_REL) != 0) {
++            gAcerDischarge = {};
++            gX1EBattSnap.estimatedEmptySec = 0;
++            gX1EBattSnap.averageDischargeMa = 0;
++            gX1EBattSnap.timeToEmptyValid = false;
++            gX1EBattSnap.timeToFullValid = false;
+             gX1EBattNeedInfo = true;
 @@ -3397,7 +3410,13 @@
 +static void acerUpdateCooling(bool external);
 +
