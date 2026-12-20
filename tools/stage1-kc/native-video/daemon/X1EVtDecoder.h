@@ -1219,6 +1219,19 @@ private:
             }
 
             std::unique_lock<std::mutex> lk(mu);
+            // Some 4K AV1 streams return every input buffer without ever
+            // starting the output port. At the async credit limit the guest
+            // cannot send more samples. Fail this session, not the whole VPU.
+            // Only check after an empty poll, never while delivering a frame.
+            if (!stopping && cfg.hfiCodec == 4u && !totalEmitted && totalSubmitted &&
+                (vpuDrainedForFin || totalSubmitted >= kAsyncReplyCap ||
+                 (!frames.empty() && !(frames.front().dfl & 1u))) &&
+                std::chrono::steady_clock::now() - firstSubmission >= std::chrono::seconds(2)) {
+                logSessionErr("AV1 no first output cid=%u %ux%u queued=%zu",
+                              clientId, cfg.width, cfg.height, frames.size());
+                faulted = true;
+                break;
+            }
             if (!stopping && !faulted) {
                 cv.wait_for(lk, std::chrono::milliseconds((!frames.empty() || haveSubmitted) ? 1 : 5));
             }
