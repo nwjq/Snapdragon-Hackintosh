@@ -1723,11 +1723,10 @@ static int drainHfiMsgToMailboxesLocked()
 
 /* 针对 targetSid 取出一条原始消息（先读该 sid 邮箱，空时拉取并路由硬件队列）。
  * 返回：>0 表示消息长度，0 表示超时无消息，<0 表示错误。 */
-static int mboxPopRawLocked(uint32_t targetSid, uint8_t *outRaw, uint32_t cap, uint32_t timeoutMs)
+static int mboxPopRawUntilLocked(uint32_t targetSid, uint8_t *outRaw, uint32_t cap, uint64_t deadline)
 {
     if (!outRaw || cap < X1E_HFI_MAX_PKT_BYTES) return -22;
     mboxRegisterLocked(targetSid);
-    const uint64_t deadline = nowUs() + static_cast<uint64_t>(timeoutMs) * 1000ULL;
     for (;;) {
         auto *mb = mboxFindOrAllocLocked(targetSid, false);
         if (mb && mb->count > 0u) {
@@ -1743,9 +1742,15 @@ static int mboxPopRawLocked(uint32_t targetSid, uint8_t *outRaw, uint32_t cap, u
         if (dr < 0) return dr;
         if (dr > 0) continue;
 
-        if (timeoutMs == 0u || nowUs() >= deadline) return 0;
+        if (!deadline || nowUs() >= deadline) return 0;
         IODelay(25);
     }
+}
+
+static int mboxPopRawLocked(uint32_t targetSid, uint8_t *outRaw, uint32_t cap, uint32_t timeoutMs)
+{
+    const uint64_t deadline = timeoutMs ? nowUs() + uint64_t(timeoutMs) * 1000ULL : 0;
+    return mboxPopRawUntilLocked(targetSid, outRaw, cap, deadline);
 }
 
 static int pollMsgQueueLocked(X1EHfiParsedMsg &out, uint32_t targetSid, uint32_t timeoutMs)

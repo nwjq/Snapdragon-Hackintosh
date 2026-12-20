@@ -776,19 +776,17 @@ static int decCompleteFirstPscLocked(DecSession &s)
     return 0;
 }
 
-static int decPumpOnceLocked(DecSession &s, uint32_t timeoutMs)
+static int decPumpUntilLocked(DecSession &s, uint64_t deadlineUs)
 {
     uint8_t *raw = gVpu.msgScratch;
     if (!raw) return -12;
     (void)drainHfiMsgToMailboxesLocked();
-    uint32_t waitMs = timeoutMs;
     int got = 0;
     for (;;) {
-        const int r = mboxPopRawLocked(s.sid, raw, X1E_HFI_MAX_PKT_BYTES, waitMs);
+        const int r = mboxPopRawUntilLocked(s.sid, raw, X1E_HFI_MAX_PKT_BYTES, got ? 0 : deadlineUs);
         if (r < 0) { decSetFault(s, r, "mbox err"); return r; }
         if (r == 0) break;
         ++got;
-        waitMs = 0u;
         decProcessMsgLocked(s, raw, static_cast<uint32_t>(r));
         if (s.gotPsc && !s.outputStarted && s.stage != DecStage::Faulted) {
             const int rc = decCompleteFirstPscLocked(s);
@@ -842,6 +840,11 @@ static int decPumpOnceLocked(DecSession &s, uint32_t timeoutMs)
         if (s.stage == DecStage::Faulted) return s.errCode;
     }
     return got;
+}
+
+static int decPumpOnceLocked(DecSession &s, uint32_t timeoutMs)
+{
+    return decPumpUntilLocked(s, timeoutMs ? nowUs() + uint64_t(timeoutMs) * 1000ULL : 0);
 }
 
 static void decCloseLocked(uint32_t slot)
@@ -1058,9 +1061,11 @@ static int decPollEventLocked(uint32_t slot, DecFrameEvent &out, uint32_t timeou
     if (slot >= kMaxDecSessions || !gDecSess[slot] || !gDecSess[slot]->active) return -22;
     DecSession &s = *gDecSess[slot];
     if (s.outCount == 0u) {
-        const uint64_t dl = nowUs() + static_cast<uint64_t>(timeoutMs) * 1000ULL;
+        // Share the caller's deadline across input returns and other messages.
+        // Waiting for an empty mailbox spins with the VPU lock held.
+        const uint64_t dl = timeoutMs ? nowUs() + uint64_t(timeoutMs) * 1000ULL : 0;
         do {
-            const int r = decPumpOnceLocked(s, timeoutMs ? 20u : 0u);
+            const int r = decPumpUntilLocked(s, dl);
             if (r < 0) return r;
             if (s.outCount > 0u || s.stage == DecStage::Faulted) break;
         } while (timeoutMs > 0u && nowUs() < dl);
