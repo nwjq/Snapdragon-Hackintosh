@@ -55,9 +55,12 @@ read_knob cdsp_coherent >/dev/null || fail "missing CDSP coherency support"
 # WindowServer can appear long before the first VPU initialization completes.
 case $(read_knob cdsp_pas) in
     0)
-        # Let login and the first hardware video sessions settle. Readiness
-        # alone was insufficient on 26C60. Never boot on a timeout.
-        sleep 60
+        # The Acer 26C62 launcher initializes VPU synchronously, with the
+        # shared MXC vote held through CDSP startup. Keep the settling delay
+        # on other builds (readiness alone was insufficient on 26C60).
+        if [ "${X1E_ACER_BUILD:-}" != 26C62 ] || ! video_ready; then
+            sleep 60
+        fi
         wait_for video_ready 90
         sleep 3
         video_ready || fail 'VPU readiness changed'

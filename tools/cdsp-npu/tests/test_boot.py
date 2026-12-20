@@ -10,7 +10,7 @@ SCRIPT = (Path(__file__).resolve().parents[1] / 'boot.sh').read_text()
 MOCK = r'''
 clock=0
 sleep() { clock=$((clock + $1)); }
-pgrep() { [ "$clock" -ge 2 ]; }
+pgrep() { [ "$clock" -ge "${window:-2}" ]; }
 sysctl() {
     case "$1 $2" in
         '-w '*)
@@ -55,6 +55,16 @@ class BootTest(unittest.TestCase):
             'write debug.x1e_cdsp_irq=1 at 63', 'write debug.x1e_cdsp_coherent=1 at 63'])
         self.assertEqual(self.invoke(ready=77, success=True)[1],
                          'write debug.x1e_cdsp_pas=2 at 80')
+
+    def test_acer_video_already_initialized(self):
+        ready = dict(X1E_ACER_BUILD='26C62', ready=0, window=0)
+        self.assertEqual(self.invoke(success=True, **ready)[1],
+                         'write debug.x1e_cdsp_pas=2 at 3')
+        self.assertFalse(self.invoke(stop=2, **ready))
+        self.assertFalse(self.invoke(change=2, **ready))
+        for case in (dict(X1E_ACER_BUILD='26C60'), dict(window=2), dict(ready=4)):
+            self.assertEqual(self.invoke(success=True, **{**ready, **case})[1],
+                             'write debug.x1e_cdsp_pas=2 at 63')
 
     def test_no_pas_replay(self):
         for pas in ('', 1, 7, 10, -1):

@@ -40,14 +40,14 @@ for ((i=0;i<90;i++)); do
   sleep 1
 done
 pgrep -x WindowServer >/dev/null || fail "未进入图形会话"
-# VPU 和 CDSP 共用 SMMU。先完成视频初始化，再复用上游等待与启动顺序。
+# VPU 和 CDSP 共用 SMMU。先同步完成视频初始化，再由启动脚本复查状态。
 case $(sysctl -n debug.x1e_vpu_status) in
   'st=0 '*|'st=1 '*)
     sysctl -w debug.x1e_vpu_ctrl=1
     sysctl -n debug.x1e_vpu_status | grep -q 'mdt=0.*pas9=0/0x1'
     sysctl -w debug.x1e_vpu_ctrl=2 ;;
 esac
-"$dir/x1e-cdsp-npu-boot.sh"
+X1E_ACER_BUILD=$(sw_vers -buildVersion) "$dir/x1e-cdsp-npu-boot.sh"
 /usr/local/bin/x1e-npud &
 pid=$!
 unload() {
