@@ -59,7 +59,15 @@ int main()
     assert(!s.change(d, true) && d.flushes == 2);
     d.write(vig(1) + format, 0x236ff);
     d.values[ctlFlush / 4] = 1;
-    assert(!s.change(d, true) && d.flushes == 2);
+    assert(s.change(d, true) && d.flushes == 3 && d.waits == 4);
+    assert(s.change(d, false));
+
+    Display pending;
+    pending.missFirst = true;
+    pending.values[ctlFlush / 4] = 8;
+    assert(!s.change(pending, true) && pending.waits == 24);
+    assert(!s.active && pending.flushes == 0 && pending.read(ctlFlush) == 8);
+    assert(pending.read(vig(0) + color) == 42 && pending.read(vig(0) + format) == 0x237ff);
 
     Display delayed;
     delayed.missFirst = true;

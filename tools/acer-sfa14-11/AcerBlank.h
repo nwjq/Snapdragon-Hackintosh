@@ -62,6 +62,9 @@ struct State {
     {
         if (blank == active) return true;
         if (blank) {
+            // The last desktop flip may be waiting for the next vertical
+            // blank. Let it drain, without consuming somebody else's flush.
+            for (unsigned i = 0; i < 24 && io.read(ctlFlush); ++i) io.pause();
             if (io.read(ctlFlush)) return false;
             for (unsigned i = 0; i < 2; ++i) {
                 const auto fmt = io.read(vig(i) + format);
