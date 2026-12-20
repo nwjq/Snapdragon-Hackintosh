@@ -790,6 +790,8 @@ swiftc -parse-as-library tools/acer-sfa14-11/check-dictation.swift -o /tmp/check
 
 **接屏时核对。** 在启用 `acer-panel` 和 `x1e-batt` 的启动项上读取 `sysctl debug.x1e_typec_status debug.x1e_dp0_port debug.x1e_dp0_changes`。HDMI 看 `hdmiHPD`，−1 表示未取得稳定读数。USB-C 需要启用 `debug.x1e_typec_pan`，观察 p0。端口值低八位 1、2 表示 USB-C 两个方向，5 表示 HDMI。选中端口不代表外屏出画。仍需实测链路训练、画面、拔出恢复和扩展桌面。
 
+**12 月 20 日 13:20，G12 接口核对。** 第 20 项临时读取 UCSI 1.2 主机接口能力与备用模式，两个逻辑端口都返回 `77e7/8087/ff01`，其中 FF01 表示 DisplayPort。仅接电时只有 p0 有通知，HDMI 检测脚为 0，外屏请求为 0。[同配置规格](https://detail.zol.com.cn/2018/2017564/param.shtml)、[机身左右侧实拍](https://post.smzdm.com/p/ard7579g/)和本机型设备树仅对应左侧一个全功能 USB-C。保留 DP0 和 HDMI 两条路径，移除临时查询。验收时 HDMI 可保留供电，改接 USB-C 屏幕时同时观察电源切换。
+
 ### F04 刷新率切换 · F03 内屏高刷
 
 **F04 通过，F03 实测 120 Hz，多窗口拖动每秒更新 115–119 次，部分速度仍有掉帧。** 第十一、十二项用 `acer-120hz=1` 开放 60、120 Hz。BOE0AF2 的首个 EDID 详细时序与 Linux DRM 读数一致，2560×1600，像素时钟 538.56 MHz，水平总长 2720，垂直总长 1650。固件的 60 Hz 时序保持同一时钟，垂直总长 3300。切换时一起更新 DPU 和 eDP，实测偏差超过 0.5 Hz 或出现欠载时尝试恢复。没有开放需要重配时钟的 90 Hz。
