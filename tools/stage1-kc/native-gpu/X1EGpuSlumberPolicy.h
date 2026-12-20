@@ -11,7 +11,7 @@
 namespace x1e_slumber {
 
 struct X1EGpuSlumberConfig {
-    uint32_t mode;            // 0 = disabled, 1 = auto runtime slumber
+    uint32_t mode;            // 0 = disabled, 1 = auto, 3 = display off only
     uint32_t idleThresholdMs; // minimum GPU idle duration before runtime slumber
 };
 
@@ -42,6 +42,24 @@ static constexpr uint32_t kMinIdleThresholdMs     = 100u;
 static constexpr uint32_t kMaxIdleThresholdMs     = 10000u;
 static constexpr uint32_t kMaxConsecutiveFailures = 3u;
 static constexpr uint32_t kDdrBwFloorBlockIdx     = 6u;
+static constexpr uint32_t kDisplayOffOnly         = 3u;
+
+// The CPU governor reports the busiest core every 50 ms. While the panel is
+// off, require sustained CPU demand before powering GX up for its DDR vote.
+// Input, GPU commands, video and DSP requests do not pass through this filter.
+struct CpuFloor {
+    uint64_t sinceNs;
+    bool request(bool filter, bool busy, uint64_t nowNs)
+    {
+        if (!filter || !busy) {
+            sinceNs = 0;
+            return busy;
+        }
+        if (!sinceNs || nowNs < sinceNs)
+            sinceNs = nowNs;
+        return nowNs - sinceNs >= 200000000ULL;
+    }
+};
 
 static inline uint32_t sanitizeIdleThresholdMs(uint32_t ms)
 {
@@ -64,6 +82,7 @@ static inline X1EGpuSlumberAction evaluateSlumberAction(const X1EGpuSlumberConfi
 
     const bool runtimeAllowed = in.slumberEnabled &&
                                 (rawCfg.mode != 0u) &&
+                                (rawCfg.mode != kDisplayOffOnly || in.displayOff) &&
                                 (in.oppLock < 0) &&
                                 (in.consecutiveFailures < kMaxConsecutiveFailures);
     if (!runtimeAllowed) {
@@ -85,7 +104,7 @@ static inline X1EGpuSlumberAction evaluateSlumberAction(const X1EGpuSlumberConfi
     if (in.ringBusy || urgentWork)
         return X1EGpuSlumberAction::kNone;
 
-    if (in.displayOff || in.idleDurationMs >= thresholdMs)
+    if ((in.displayOff && rawCfg.mode != kDisplayOffOnly) || in.idleDurationMs >= thresholdMs)
         return X1EGpuSlumberAction::kEnter;
 
     return X1EGpuSlumberAction::kNone;

@@ -1828,7 +1828,7 @@ static int x1eGpuSlumberSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr)
         return error;
-    if (value < 0 || value > 2)
+    if (value < 0 || value > 3)
         return EINVAL;
     if (value == 2) {
         x1eGpuTryEnterSlumber(true);
@@ -1846,7 +1846,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuSlumberSysctl, "I",
-                  "X1E G-2a: GMU Slumber power collapse (0=off/wake, 1=auto, 2=force-enter now)");
+                  "GMU Slumber (0=off/wake, 1=auto, 2=force-enter now, 3=display off only)");
 
 static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {

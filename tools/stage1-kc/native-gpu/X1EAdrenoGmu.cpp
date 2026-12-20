@@ -1233,7 +1233,7 @@ static void wakeupDcvsThread()
 static void gpuDcvsThread(void *, wait_result_t)
 {
     const uint32_t initAllowedMax = computeMaxAllowedOpp();
-    uint32_t minOpp = (__atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE) > 0) ? 1u : 2u; // G-2a: default 390 MHz (2) when Slumber disabled
+    uint32_t minOpp = (__atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE) == 1) ? 1u : 2u;
     uint32_t maxOpp = initAllowedMax;
     uint32_t wakeOpp = 6u; // 800 MHz wake boost target
     uint32_t targetPct = 50u; // Balanced target: ramp quickly under load, let idle/light desktop downclock
@@ -1295,6 +1295,7 @@ static void gpuDcvsThread(void *, wait_result_t)
     uint64_t winTotalNs = 0;
     uint32_t consecutiveFails = 0;
     uint32_t slumberFails = 0;
+    x1e_slumber::CpuFloor cpuFloor{};
 
     x1e_dcvs::X1EDcvsState dcvsState = {};
     dcvsState.curOpp = cur;
@@ -1306,6 +1307,7 @@ static void gpuDcvsThread(void *, wait_result_t)
         const bool isSleeping = __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE);
         const bool isSlumbering = x1eGpuIsSlumbering();
         if (isSleeping) {
+            cpuFloor = {};
             if (isSlumbering)
                 continue;
             // Ensure slumber during system sleep transitions if not already collapsed
@@ -1361,6 +1363,10 @@ static void gpuDcvsThread(void *, wait_result_t)
         // S1 + M3 + 5.36: 550ms HID/cursor pre-lift + sustained UI animation streak + CPU/DPU DDR bandwidth floor.
         X1EPlatformShared *shared = x1ePlatformShared();
         const int32_t ddrFloor = __atomic_load_n(&gX1EDdrBwFloor, __ATOMIC_RELAXED);
+        const int32_t slumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
+        const bool displayOff = shared && __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE);
+        const bool cpuBw = cpuFloor.request(displayOff && slumberMode == x1e_slumber::kDisplayOffOnly,
+            ddrFloor && shared && __atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 45u, nowNs);
         uint32_t minBwIdx = 0u;
         bool inputActive = false;
         if (shared && __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u) {
@@ -1391,8 +1397,8 @@ static void gpuDcvsThread(void *, wait_result_t)
         if ((inputActive || animActive) && ddrFloor != 0)
             minBwIdx = 8u;
         if (ddrFloor != 0 &&
-            ((shared && (__atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 45u ||
-                         __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
+            (cpuBw ||
+             (shared && (__atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
                          __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u)) ||
              cur >= 9u)) {
             if (minBwIdx < 8u)
@@ -1402,18 +1408,17 @@ static void gpuDcvsThread(void *, wait_result_t)
         const bool ringBusy = x1eGpuRingBusy();
         const uint64_t lastIdleBaseNs = (lastSubmitNs > dcvsState.idleSinceNs) ? lastSubmitNs : dcvsState.idleSinceNs;
         const uint64_t idleDurationMs = (nowNs >= lastIdleBaseNs) ? ((nowNs - lastIdleBaseNs) / 1000000ULL) : 0ULL;
-        const int32_t slumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
         const int32_t slumberMs = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_RELAXED);
 
         x1e_slumber::X1EGpuSlumberConfig sCfg = {
-            (slumberMode > 0) ? 1u : 0u,
+            static_cast<uint32_t>(slumberMode),
             (slumberMs > 0) ? static_cast<uint32_t>(slumberMs) : x1e_slumber::kDefaultIdleThresholdMs
         };
         x1e_slumber::X1EGpuSlumberInput sIn = {
             slumberMode > 0,
             isSlumbering,
             false,
-            (shared && __atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE) != 0u),
+            displayOff,
             ringBusy,
             actDelta > 0ULL,
             inputActive,
@@ -1755,7 +1760,8 @@ void x1eGmuStartDcvs()
     PE_parse_boot_argn("x1e-gpu-dcvs", &wantDcvs, sizeof(wantDcvs));
     uint32_t slumberArg = 0u;
     PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg));
-    __atomic_store_n(&gX1EGpuSlumberMode, slumberArg ? 1 : 0, __ATOMIC_RELEASE);
+    const int32_t mode = slumberArg == x1e_slumber::kDisplayOffOnly ? 3 : (slumberArg ? 1 : 0);
+    __atomic_store_n(&gX1EGpuSlumberMode, mode, __ATOMIC_RELEASE);
     uint32_t slumberMsArg = x1e_slumber::kDefaultIdleThresholdMs;
     if (PE_parse_boot_argn("x1e-gpu-slumber-ms", &slumberMsArg, sizeof(slumberMsArg))) {
         __atomic_store_n(&gX1EGpuSlumberMs,

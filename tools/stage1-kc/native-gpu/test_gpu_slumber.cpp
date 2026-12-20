@@ -124,6 +124,39 @@ int main()
         assert(evaluateSlumberAction(cfg, in) == X1EGpuSlumberAction::kNone);
     }
 
+    // Display-off mode leaves the desktop alone and waits for a quiet GPU.
+    {
+        const X1EGpuSlumberConfig dim{ kDisplayOffOnly, 500u };
+        auto in = makeIdleInput();
+        in.idleDurationMs = 5000;
+        assert(evaluateSlumberAction(dim, in) == X1EGpuSlumberAction::kNone);
+        in.displayOff = true;
+        in.idleDurationMs = 499;
+        assert(evaluateSlumberAction(dim, in) == X1EGpuSlumberAction::kNone);
+        in.idleDurationMs++;
+        assert(evaluateSlumberAction(dim, in) == X1EGpuSlumberAction::kEnter);
+        in.currentlySlumbering = true;
+        assert(evaluateSlumberAction(dim, in) == X1EGpuSlumberAction::kNone);
+        in.ddrBwFloorIdx = 8;
+        assert(evaluateSlumberAction(dim, in) == X1EGpuSlumberAction::kWake);
+        in.ddrBwFloorIdx = 0;
+        in.computeActive = true;
+        assert(evaluateSlumberAction(dim, in) == X1EGpuSlumberAction::kWake);
+        in.computeActive = false;
+        in.displayOff = false;
+        assert(evaluateSlumberAction(dim, in) == X1EGpuSlumberAction::kWake);
+    }
+    {
+        CpuFloor f{};
+        assert(f.request(false, true, 1));
+        assert(!f.request(true, true, 2));
+        assert(!f.request(true, false, 50000002));
+        assert(!f.request(true, true, 100000002));
+        assert(!f.request(true, true, 300000001));
+        assert(f.request(true, true, 300000002));
+        assert(!f.request(true, true, 1));
+        assert(f.request(false, true, 2));
+    }
     std::printf("test_gpu_slumber: ALL PASSED\n");
     return 0;
 }
