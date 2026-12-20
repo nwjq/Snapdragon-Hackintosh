@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Compiled with nw_mainline.c. Only the Ath12kWifi worker may call this.
+// The Acer keeps PCIe and RAM powered in s2idle. Tell the radio to stop
+// queuing traffic for a host which will not service the rings during sleep.
+#include "ath12k-src/mac.h"
+
+static int acer_host_awake(struct ath12k *ar)
+{
+    struct completion *reply = &ar->ab->wow.wakeup_completed;
+    reinit_completion(reply);
+    int rc = ath12k_wmi_wow_host_wakeup_ind(ar);
+    if (rc) return rc;
+    return wait_for_completion_timeout(reply, 250) ? 0 : -ETIMEDOUT;
+}
+
+static int acer_radio_sleep(struct ath12k *ar)
+{
+    struct ath12k_base *ab = ar->ab;
+    clear_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags);
+    reinit_completion(&ab->htc_suspend);
+    int rc = ath12k_wmi_wow_enable(ar);
+    if (rc) return rc;
+    if (!wait_for_completion_timeout(&ab->htc_suspend, 200)) {
+        // A late acknowledgement must not leave the running host paused.
+        acer_host_awake(ar);
+        return -ETIMEDOUT;
+    }
+    return test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags) ? 0 : -EAGAIN;
+}
+
+static bool acer_radio_ready(struct ath12k *ar)
+{
+    return ar->ah->state == ATH12K_HW_STATE_ON &&
+           !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags) &&
+           !test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags);
+}
+
+static int acer_station_pm(struct ath12k *ar, int enter)
+{
+    struct ath12k_base *ab = ar->ab;
+    if (!ab->hw_params->supports_suspend ||
+        !test_bit(WMI_TLV_SERVICE_WOW, ab->wmi_ab.svc_map))
+        return -EOPNOTSUPP;
+    if (!acer_radio_ready(ar)) return -ENETDOWN;
+
+    struct ath12k_link_vif *vif;
+    int rc;
+    if (enter) {
+        struct ath12k_link_vif *station = NULL;
+        list_for_each_entry(vif, &ar->arvifs, list) {
+            if (!vif->is_up) continue;
+            if (vif->ahvif->vdev_type != WMI_VDEV_TYPE_STA || station) return -EBUSY;
+            station = vif;
+        }
+        if (!station || ar->scan.state != ATH12K_SCAN_IDLE ||
+            atomic_read(&ar->dp.num_tx_pending) || atomic_read(&ar->num_pending_mgmt_tx))
+            return -EBUSY;
+        rc = ath12k_mac_vif_set_keepalive(station, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+                                         WMI_STA_KEEPALIVE_INTERVAL_DEFAULT);
+        if (rc) return rc;
+        rc = acer_radio_sleep(ar);
+        if (!rc) return 0;
+    } else {
+        rc = acer_host_awake(ar);
+    }
+    // Waiting pumps transport work, including disconnects. Walk the live
+    // list again instead of keeping a link pointer across the wait.
+    if (!acer_radio_ready(ar)) return -ENETDOWN;
+    list_for_each_entry(vif, &ar->arvifs, list) {
+        if (!vif->is_up || vif->ahvif->vdev_type != WMI_VDEV_TYPE_STA) continue;
+        int off = ath12k_mac_vif_set_keepalive(vif, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+                                              WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
+        if (!rc) rc = off;
+    }
+    return rc;
+}
+
+int nw_acer_wifi_standby(int enter)
+{
+    struct net_device *dev = nw_cfg80211_primary();
+    if (!dev || !dev->ieee80211_ptr) return -ENODEV;
+    struct wiphy *phy = dev->ieee80211_ptr->wiphy;
+    struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(phy);
+    if (!hw || !hw->priv) return -ENODEV;
+    if (enter) {
+        lx_shared_spin_lock(&boundary_lock);
+        bool busy = stopping || !radio.enabled || radio.pending || teardown_active ||
+                    status.state != NW_STA_UP || scan_waiting || join_waiting ||
+                    ui.operation || tx_count || p2p_roc.state != NW_ROC_IDLE;
+        lx_shared_spin_unlock(&boundary_lock);
+        if (busy || READ_ONCE(wiphy_to_rdev(phy)->scan_req)) return -EBUSY;
+    }
+    wiphy_lock(phy);
+    struct ath12k *ar = ath12k_ah_to_ar(hw->priv, 0);
+    int rc = ar ? acer_station_pm(ar, enter) : -ENODEV;
+    wiphy_unlock(phy);
+    return rc;
+}

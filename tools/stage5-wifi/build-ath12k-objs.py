@@ -28,6 +28,7 @@ AWDL_UNIT = "src/nw_awdl_bridge.c"
 MAINLINE_UNIT = "src/nw_mainline.c"
 WMI_UNIT = "ath12k:wmi.c"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
+STANDBY = Path(__file__).with_name("acer-standby.c")
 
 resource = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).strip()
 FLAGS = [
@@ -132,7 +133,8 @@ def wake_scan_source(source):
     }
   }
 """
-    return text.replace(include, include + '\n#include "ath12k-src/core.h"').replace(anchor, gate + anchor)
+    text = text.replace(include, include + '\n#include "ath12k-src/core.h"').replace(anchor, gate + anchor)
+    return text + '\n' + STANDBY.read_text()
 
 
 def compile_one(j):
@@ -221,6 +223,8 @@ def unit_signature(source, extra):
     digest.update(json.dumps([CLANG, *extra, *FLAGS]).encode())
     digest.update(subprocess.check_output([CLANG, "--version"]))
     patches = (AWDL_SESSION,) if source == SRC / AWDL_UNIT else ()
+    if source == SRC / MAINLINE_UNIT:
+        patches = (STANDBY,)
     for path in (source, *patches, Path(__file__)):
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()

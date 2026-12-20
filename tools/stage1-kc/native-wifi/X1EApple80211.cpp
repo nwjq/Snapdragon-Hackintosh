@@ -1244,6 +1244,24 @@ extern "C" int x1e_a80211_kernel(unsigned long cmd, void *req, void *buffer, uin
     return e;
 }
 
+// Called on the Wi-Fi worker. A host-wake acknowledgement is evidence
+// that the radio survived even a long sleep. It does not create a link.
+extern "C" void x1e_a80211_standby_result(bool entering, int rc, unsigned elapsed)
+{
+    log("a80211: standby %s rc=%d ms=%u\n", entering ? "enter" : "exit", rc, elapsed);
+    if (entering || rc || !gPower || gLinkSuppressed || nw_wifi_teardown_pending())
+        return;
+    nw_wifi_status st{};
+    nw_wifi_status_get(&st);
+    if (st.state != NW_STA_UP || memcmp(gLastAp, st.bssid, sizeof(gLastAp)))
+        return;
+    const uint64_t now = system_sleep_ms();
+    const uint64_t then = __atomic_load_n(&gLinkSleepMs, __ATOMIC_ACQUIRE);
+    if (now < then + 1000) return;
+    __atomic_store_n(&gLinkSleepMs, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWakeWindow, continuous_ms() + kWakeWindowMs, __ATOMIC_RELEASE);
+}
+
 // Whether the worker may (still) join join.txt's network on its own.
 extern "C" bool x1e_a80211_board_join_allowed(void)
 {

@@ -27,6 +27,8 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/debug.h>
@@ -39,6 +41,7 @@
 extern "C" {
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
+int nw_acer_wifi_standby(int enter);
 }
 #include <sys/errno.h>
 #include <sys/kern_control.h>
@@ -61,6 +64,7 @@ void x1e_a80211_link_lost(int reason);
 unsigned x1e_a80211_poll(bool received);
 void x1e_a80211_link_update(const struct nw_wifi_status *status);
 void x1e_a80211_driver_available(void);
+void x1e_a80211_standby_result(bool entering, int rc, unsigned elapsed);
 
 // W9: GICv3 SPI attach (ArmCpu kext) + thread scheduling & preemption hooks for real-IRQ worker loop.
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -1390,6 +1394,69 @@ void bsdServicesStart()
          bundle ? "in the addon" : "NOT in the addon");
 }
 
+// Only the Wi-Fi worker may pump the transport while waiting for the radio.
+// The power thread can cancel a pending request without taking any of its locks.
+enum { kRunning, kRequest, kEntering, kParked, kResuming };
+unsigned gStandby;
+unsigned standbyState() { return __atomic_load_n(&gStandby, __ATOMIC_ACQUIRE); }
+bool standbyTransition(unsigned from, unsigned to)
+{
+    return __atomic_compare_exchange_n(&gStandby, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+void resumeRadio()
+{
+    if (standbyTransition(kRequest, kRunning)) return;
+    if (standbyTransition(kEntering, kResuming) || standbyTransition(kParked, kResuming))
+        wifiWake();
+}
+IOReturn wifiPowerMessage(void *, void *, UInt32 message, IOService *, void *arg, vm_size_t)
+{
+    const uint64_t start = pNowMs();
+    switch (message) {
+    case kIOMessageCanSystemSleep:
+        break;
+    case kIOMessageSystemWillSleep:
+        if (standbyTransition(kRunning, kRequest)) {
+            wifiWake();
+            while ((standbyState() == kRequest || standbyState() == kEntering) && pNowMs() - start < 350)
+                IOSleep(2);
+            if (standbyState() != kParked) resumeRadio();
+        }
+        break;
+    case kIOMessageSystemWillPowerOn:
+        resumeRadio();
+        while (standbyState() == kResuming && pNowMs() - start < 350)
+            IOSleep(2);
+        break;
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemHasPoweredOn:
+        resumeRadio();
+        return kIOReturnSuccess;
+    default:
+        return kIOReturnSuccess;
+    }
+    if (arg) acknowledgeSleepWakeNotification(arg);
+    return kIOReturnSuccess;
+}
+void workerStandby()
+{
+    if (!standbyTransition(kRequest, kEntering)) return;
+    uint64_t start = pNowMs();
+    const uint32_t active = kX1EAwdlCoexActivePeer | kX1EAwdlCoexDataActive;
+    int rc = (x1e_wifi_awdl_coex_flags() & active) ? EBUSY : nw_acer_wifi_standby(1);
+    x1e_a80211_standby_result(true, rc, static_cast<unsigned>(pNowMs() - start));
+    if (!rc) {
+        // Count only host time. Also release if a sleep request is abandoned.
+        standbyTransition(kEntering, kParked);
+        while (standbyState() == kParked && pNowMs() - start < 12000)
+            waitWake(100);
+        start = pNowMs();
+        rc = nw_acer_wifi_standby(0);
+        x1e_a80211_standby_result(false, rc, static_cast<unsigned>(pNowMs() - start));
+    }
+    __atomic_store_n(&gStandby, kRunning, __ATOMIC_RELEASE);
+}
+
 // ---------------------------------------------------------------- worker
 void worker(void *, wait_result_t)
 {
@@ -1430,6 +1497,9 @@ void worker(void *, wait_result_t)
         static const uint8_t kInitAwdlSeed[6] = {0x02u, 0x58u, 0x31u, 0x45u, 0x00u, 0x01u};
         x1e_wifi_awdl_start(kInitAwdlSeed);
     }
+    uint32_t panel = 0;
+    if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2)
+        (void)registerPrioritySleepWakeInterest(wifiPowerMessage, nullptr, nullptr);
     joinLoad();
     uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0;
     unsigned scans = 0, joinRounds = 0;
@@ -1442,6 +1512,7 @@ void worker(void *, wait_result_t)
     uint64_t lastPermille = 0, lastCpuMs = 0, lastStepMs = 0, lastMaxStepUs = 0, lastRounds = 0, lastYields = 0, lastIrqsDelta = 0;
     uint32_t lastFramesDelta = 0;
     for (;;) {
+        if (standbyState() == kRequest) workerStandby();
         const uint64_t stepBegan = nowNs();
         const uint32_t priorRx = gRxCount;
         const int busy = nw_wifi_step();
