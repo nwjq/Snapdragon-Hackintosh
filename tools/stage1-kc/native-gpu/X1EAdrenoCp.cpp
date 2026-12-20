@@ -438,8 +438,9 @@ static CpState gCp;
 
 static inline uint64_t readCntvctEl0()
 {
-    uint64_t v = 0;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    // Darwin arm64 treats a semicolon as the start of a comment.
+    uint64_t v;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v) :: "memory");
     return v;
 }
 
