@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """F03. Combine overlapping X1EFrameTrace v2 snapshots of one drag."""
+import argparse
 from collections import Counter
+import math
 from pathlib import Path
 import runpy
 import statistics
@@ -11,7 +13,9 @@ parse = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                             'perf-suite/ui_smoothness_6layer.py'))['parse_ftrace_plist']
 
 
-def measure(paths):
+def measure(paths, trim=0):
+    if not math.isfinite(trim) or trim < 0:
+        raise ValueError("裁剪秒数须为非负有限值")
     frames = {}
     hz = None
     for path in paths:
@@ -37,13 +41,23 @@ def measure(paths):
     if failed or any(not r['present_us'] for r in rows):
         raise ValueError(f'超时或复制失败 {failed} 帧，存在未完成或失败的帧')
     times = [r['submit_ns'] + 1000 * r['present_us'] for r in rows]
-    dt = sorted((b-a)/1e6 for a, b in zip(times, times[1:]))
-    if dt[0] <= 0:
+    if any(a >= b for a, b in zip(times, times[1:])):
         raise ValueError('画面更新时间未递增')
+    # Validate the complete trace before excluding button-down / button-up.
+    # Use elapsed time so that a slower run does not discard more seconds.
+    if trim:
+        low, high = times[0] + trim * 1e9, times[-1] - trim * 1e9
+        rows = [r for r, t in zip(rows, times) if low <= t <= high]
+        times = [t for t in times if low <= t <= high]
+        if len(rows) < 2:
+            raise ValueError('裁剪后不足两帧')
+    dt = sorted((b-a)/1e6 for a, b in zip(times, times[1:]))
     steps = Counter((b['hw_frame']-a['hw_frame']) & 0xffffffff
                     for a, b in zip(rows, rows[1:]))
     if not any(r['hw_frame'] for r in rows):
         raise ValueError('没有面板帧计数')
+    if trim:
+        print(f"首尾各裁 {trim:g} 秒，保留 {(times[-1]-times[0])/1e9:.3f} 秒，", end="")
     print(f"{hz} Hz，直接翻帧 {sum(r['flipped'] for r in rows)}/{len(rows)}，"
           f"每秒更新 {1000/statistics.mean(dt):.2f} 次，"
           f"间隔中位数 {statistics.median(dt):.3f} ms，P95 {dt[int(.95*len(dt))]:.3f} ms，"
@@ -51,7 +65,12 @@ def measure(paths):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('paths', type=Path, nargs='+')
+    parser.add_argument('--trim', type=float, default=0,
+                        help='从首尾各去除指定秒数，默认保留完整的拖动区间')
+    args = parser.parse_args()
     try:
-        measure(sys.argv[1:])
+        measure(args.paths, args.trim)
     except (ValueError, OSError) as err:
         sys.exit(str(err))
