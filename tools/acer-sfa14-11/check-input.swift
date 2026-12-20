@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Run in the console user's session. Only counters and pointer distance leave the process.
+// Run in the console user's session. Report aggregate events and control levels, never key codes.
 import Foundation
 import CoreGraphics
 import IOKit
+import AudioToolbox
 
 typealias Counters = [String: Int]
 let fields = ["X1EHidBus", "X1EHidIrq", "X1EKeyboard", "X1ETrackpad"]
@@ -60,6 +61,39 @@ func events() -> Counters {
     return types.mapValues { Int(CGEventSource.counterForEventType(.combinedSessionState, eventType: $0)) }
 }
 
+// B15. Read what the system applied, independent of which keyboard sent a command.
+func audioWord(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+               _ scope: AudioObjectPropertyScope) -> UInt32? {
+    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
+                                             mElement: kAudioObjectPropertyElementMain)
+    var word: UInt32 = 0
+    var size = UInt32(MemoryLayout.size(ofValue: word))
+    guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &word) == noErr,
+          size == MemoryLayout.size(ofValue: word) else { return nil }
+    return word
+}
+
+func controls() -> Counters {
+    var values: Counters = [:]
+    var brightness: Int32 = 0
+    var size = MemoryLayout.size(ofValue: brightness)
+    if sysctlbyname("debug.x1e_brightness", &brightness, &size, nil, 0) == 0 {
+        values["brightness"] = Int(brightness)
+    }
+    guard let device = audioWord(AudioObjectID(kAudioObjectSystemObject),
+                                 kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal),
+          device != kAudioObjectUnknown else { return values }
+    let scope = kAudioDevicePropertyScopeOutput
+    if let bits = audioWord(device, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope) {
+        let volume = Float(bitPattern: bits)
+        if (0...1).contains(volume) { values["volume"] = Int((100 * volume).rounded()) }
+    }
+    if let mute = audioWord(device, kAudioDevicePropertyMute, scope) {
+        values["muted"] = mute == 0 ? 0 : 1
+    }
+    return values
+}
+
 func delta(_ current: Counters, since start: Counters) -> Counters {
     var result: Counters = [:]
     for (key, value) in current {
@@ -94,8 +128,21 @@ let origin = CGEvent(source: nil)?.location
 let clock = ProcessInfo.processInfo
 let began = clock.systemUptime
 var peak = 0.0
+var levels = controls()
+var changes: Counters = [:]
+var nextRead = began
 for second in 0...seconds {
     while true {
+        if clock.systemUptime >= nextRead {
+            let current = controls()
+            for (key, value) in current {
+                if let old = levels[key], old != value {
+                    changes[key + (value > old ? ".up" : ".down"), default: 0] += 1
+                }
+            }
+            levels = current
+            nextRead = clock.systemUptime + 0.1
+        }
         if let from = origin, let to = CGEvent(source: nil)?.location {
             peak = max(peak, hypot(to.x - from.x, to.y - from.y))
         } else {
@@ -107,6 +154,8 @@ for second in 0...seconds {
     }
     let current = buses().merging(events()) { first, _ in first }
     var values = delta(current, since: baseline)
+    values.merge(levels) { _, new in new }
+    values.merge(changes) { _, new in new }
     values["seconds"] = second
     values["maxDistancePt"] = pointerValid ? Int(peak.rounded()) : -1
     try log(values)
