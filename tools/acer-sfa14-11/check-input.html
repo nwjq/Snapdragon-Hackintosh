@@ -1,0 +1,147 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>宏碁内置键鼠实测</title>
+<style>
+:root { color-scheme: light dark; --paper:#f5f6f8; --card:white; --muted:#515d71;
+  --line:#d7dce5; --key:#1b4d9e; --soft:#eaf2ff; --ok:#126644 }
+@media (prefers-color-scheme:dark) {
+  :root { --paper:#141619; --card:#202328; --muted:#bec7d5; --line:#464b54;
+    --key:#98c1ff; --soft:#263a56; --ok:#88e1b5 }
+}
+* { box-sizing:border-box }
+body { background:var(--paper); margin:0 auto; max-width:900px; font:16px/1.5 system-ui; padding:28px }
+header, .row { display:flex; align-items:center; gap:16px; justify-content:space-between; flex-wrap:wrap }
+h1,h2,p { margin:0 }
+h1 { font-size:26px }
+h2 { font-size:18px }
+p { color:var(--muted); margin:6px 0 12px }
+small,output { color:var(--key); font-size:14px; font-weight:600; font-variant-numeric:tabular-nums }
+section { background:var(--card); border:1px solid var(--line); border-radius:16px; margin:14px 0; padding:20px 24px }
+input,button { font:inherit; border-radius:9px; padding:10px 16px; border:1px solid var(--line) }
+button { color:var(--key); background:var(--soft); cursor:pointer; font-weight:600 }
+:focus-visible { outline:3px solid var(--key); outline-offset:2px }
+input,code { font:20px/1.5 ui-monospace,monospace; letter-spacing:.03em }
+input { width:100%; margin:9px 0 6px }
+.done,output.done { color:var(--ok) }
+#target,#drop { flex:1 1 240px; text-align:center; padding:18px 10px }
+#drop { border:2px dashed var(--line); border-radius:12px }
+#drop.over { border-color:var(--key); background:var(--soft) }
+#ruler { display:grid; grid-template-columns:auto 1fr; align-items:center; gap:12px; color:var(--muted); padding:15px 0 }
+#ruler i { display:block; height:1px; background:var(--line) }
+#ruler b { font:16px ui-monospace,monospace; color:var(--key) }
+footer { padding:18px 4px 60px }
+</style>
+<header>
+  <div><small>SFA14-11　/　现场验收</small><h1>内置键盘与触控板</h1></div>
+  <button id="reset">重测本页</button>
+</header>
+<p>请只用内置键盘和触控板。结果保留在本页，点「重测本页」清空。</p>
+<section>
+  <div class="row"><h2>连续打字与防误触</h2><small>B02 · B09</small></div>
+  <p>切到英文，双手自然搭在掌托上。点进输入框，照下方样例连续打字，留意光标是否乱跳。</p>
+  <label for="type"><code id="sample">acer 12345 acer 67890</code></label>
+  <input id="type" autocomplete="off" autocapitalize="off" spellcheck="false" autocorrect="off">
+  <output id="typing">等待输入</output>
+</section>
+<section>
+  <div class="row"><h2>定位、轻点与拖放</h2><small>B05</small></div>
+  <p>在左侧目标上单指轻点，再双指点按。把桌面的 Acer-input.txt 拖到虚线框。</p>
+  <div class="row">
+    <button id="target">轻点　·　右键</button>
+    <div id="drop">拖入测试文件</div>
+  </div>
+</section>
+<section>
+  <div class="row"><h2>滚动与缩放</h2><small>B06 · B07</small></div>
+  <p>在页面上双指滑到刻度 08 再返回，观察方向和惯性。双指张开放大到 120% 以上，再捏合还原。</p>
+  <div class="row"><output id="scroll">等待双指滚动</output><output id="zoom">等待捏合</output></div>
+  <div id="ruler" aria-hidden="true"></div>
+  <p>双指反向滚动回到上方，留意松手后是否平滑停止。</p>
+</section>
+<footer>
+  <h2>再试两个系统动作</h2>
+  <p>B07　在「照片」中打开图片，双指放大并还原。</p>
+  <p>B08　多指上滑进入调度中心再返回，左右滑动切换桌面。需要两个桌面。</p>
+  <p>页面只显示浏览器收到的动作。来源由内置设备计数核对，方向、跟手程度、漏键和误触由操作者判断。</p>
+</footer>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const sample = el('sample').textContent, box = el('type');
+function show(node, text, passed) {
+  node.textContent = text;
+  node.classList.toggle('done', passed);
+}
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+el('reset').onclick = () => { box.value = ''; window.scrollTo(0,0); location.reload(); };
+let edits = 0, repeats = 0, mixed = false, origin = null, distance = 0;
+box.addEventListener('keydown', e => { if (e.repeat) ++repeats; });
+box.addEventListener('beforeinput', e => {
+  if (e.inputType?.startsWith('delete')) ++edits;
+  else if (e.inputType !== 'insertText' || e.data?.length !== 1) mixed = true;
+});
+function renderInput() {
+  const ok = box.value === sample;
+  const info = mixed ? '含粘贴或输入法，请重测' : ok ? '与样例一致' :
+    sample.startsWith(box.value) ? box.value.length + ' / ' + sample.length : '与样例不符';
+  show(el('typing'), info + '　删除 ' + edits + '　连发 ' + repeats +
+       '　指针最大偏移 ' + (origin ? Math.round(distance) + ' 点' : '未测'), ok && !mixed && !repeats && !edits);
+}
+box.oninput = renderInput;
+box.onmousedown = e => { if (!box.value) origin = [e.clientX,e.clientY]; };
+document.addEventListener('mousemove', e => {
+  if (document.activeElement !== box || !origin || !box.value || box.value === sample) return;
+  distance = Math.max(distance, Math.hypot(e.clientX - origin[0], e.clientY - origin[1]));
+  renderInput();
+});
+let left = false, right = false;
+const target = el('target'), drop = el('drop');
+function taps() {
+  show(target, (left ? '✓ 轻点' : '轻点') + '　·　' + (right ? '✓ 右键' : '右键'), left && right);
+}
+target.onclick = e => { if (e.detail > 0) left = true; taps(); };
+target.oncontextmenu = e => { e.preventDefault(); right = true; taps(); };
+document.ondragover = e => e.preventDefault();
+document.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); };
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => {
+  e.preventDefault();
+  const files = e.dataTransfer.files;
+  const ok = files.length === 1 && files[0].name === 'Acer-input.txt';
+  show(drop, ok ? '✓ 已拖入测试文件' : '请拖入 Acer-input.txt', ok);
+};
+for (let i = 0; i <= 12; ++i) {
+  const mark = document.createElement('b');
+  mark.textContent = String(i).padStart(2,'0');
+  mark.style.marginBlock = '36px';
+  el('ruler').append(mark, document.createElement('i'));
+}
+const eighth = el('ruler').querySelectorAll('b')[8];
+let up = false, down = false, far = false;
+window.addEventListener('wheel', e => {
+  if (e.ctrlKey) return;
+  up ||= e.deltaY < 0;
+  down ||= e.deltaY > 0;
+}, {passive:true});
+window.addEventListener('scroll', () => {
+  far ||= down && eighth.getBoundingClientRect().bottom <= innerHeight;
+  const ok = far && up && scrollY < 24;
+  show(el('scroll'), ok ? '✓ 已往返滚动' : far ? '请双指滑回页首' : '继续滑到刻度 08', ok);
+}, {passive:true});
+let maxScale = 1;
+const view = window.visualViewport;
+function zoom() {
+  const scale = view.scale;
+  maxScale = Math.max(scale,maxScale);
+  const ok = maxScale >= 1.2 && Math.abs(scale - 1) < 0.02;
+  show(el('zoom'), (ok ? '✓ 已还原　' : '') + '当前 ' + Math.round(scale*100) +
+    '%　最大 ' + Math.round(maxScale*100) + '%', ok);
+}
+if (view) { view.addEventListener('resize', zoom); zoom(); }
+else el('zoom').textContent = '本浏览器未提供缩放比例，请目测';
+</script>
+</html>
