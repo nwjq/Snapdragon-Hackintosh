@@ -256,11 +256,13 @@ sudo tools/deploy-esp.sh
 | **Wi-Fi** | 在 Yoga 的終端機執行 `sysctl -b debug.x1e_wifi_install > /tmp/i.sh && sudo sh /tmp/i.sh`，然後在選單列選擇網路 |
 | **音訊 / 感測器韌體** | 把 `/lib/firmware/qcom/x1e80100/LENOVO/83ED/` 複製到 macOS 的 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/` |
 | **音訊 HAL / 影片硬體加速** | 在 Mac 上分別執行 `tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh` 與 `tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh` |
+| **共享 Metal 著色器 / PCM 快取** | 選用：在 macOS 上執行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 預熱 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒程序唯讀復用），並用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 快取 |
 
 ## 9. 還原與疑難排解
 
 - **「照片」啟動退出（[社群實測 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。若紀錄出現 `unsupported extended range format`，可將內建螢幕色彩描述檔從 Color LCD 暫時切為 sRGB IEC61966-2.1，再開啟「照片」，遇到回復提示選擇不重新開啟視窗。此舉會影響其他 App 的廣色域顯示，選回原描述檔即可復原。可用 `tools/stage4-native-metal/probes/layer_formats.m` 比較 P3 與 80、552、554 三種格式的設定結果。
 - **其他機型（[移植討論 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下執行 `python3 tools/board-info.py` 讀取板型、CPU 拓撲、NVMe 控制器和內建螢幕模式。目前 ADT 固定為 83ED 的 12 核三叢集和 DRAM 配置，X1P-42-100 待移植。
+- **Metal 著色器 / Clang PCM 快取排錯**：沙盒瀏覽器會將編譯後的 MSL/IR3 著色器持久化至 `<應用程式快取>/com.apple.metal/x1e-nmv2-v1/`，並唯讀復用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查快取問題，可設定 `NATIVE_METAL_DISABLE_RO_PCM=1` 關閉唯讀共享 PCM，或設定 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 停用磁碟著色器快取。
 
 - **macOS 卡住或黑畫面**：長按電源鍵關機，再開機就會依原本的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次開機的核心日誌**：macOS 的驅動程式會把日誌寫到 iSC 分割區尾端的 512 KiB 環狀緩衝區。回到 Linux 後執行：
