@@ -52,6 +52,7 @@ namespace {
 static std::atomic<bool> gRunning{true};
 static bool gVerbose = false;
 static bool gDecDisabled = false;
+static constexpr int kDecSystemError = -2;
 
 static void logMsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logMsg(const char *fmt, ...) {
@@ -635,6 +636,7 @@ public:
             nullptr, nullptr, nullptr, nullptr);
         if (kr == KERN_SUCCESS) return 1;
         if (kr == kIOReturnBusy) return 0;
+        if (kr == kIOReturnDeviceError) return kDecSystemError;
         return -1;
     }
 
@@ -646,6 +648,7 @@ public:
             conn, X1E_VTPV_HOST_SEL_VPU_DEC_POLL,
             in, 2, nullptr, 0,
             nullptr, nullptr, &resp, &outSz);
+        if (kr == kIOReturnDeviceError) return kDecSystemError;
         if (kr != KERN_SUCCESS || outSz < sizeof(resp)) return -1;
         if (resp.status == -35) return 0; /* EAGAIN */
         return (resp.status == 0) ? 1 : -1;

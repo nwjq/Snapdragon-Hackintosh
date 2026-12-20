@@ -1224,20 +1224,30 @@ static inline int apiDecOpen(const DecOpenCfg &cfg, uint32_t &outSlot)
     return rc;
 }
 
-static inline int apiDecSubmitAu(uint32_t slot, const uint8_t *au, uint32_t len, uint64_t token)
+/* 与本次提交/轮询一起取样，避免解锁后另一会话重开清掉故障。 */
+static inline bool decSystemErrorLocked(int rc)
+{
+    const uint32_t code = gVpu.sysErrCode;
+    return rc == -5 && code >= X1E_HFI_SYSTEM_ERR_BEGIN && code <= X1E_HFI_SYSTEM_ERR_END;
+}
+
+static inline int apiDecSubmitAu(uint32_t slot, const uint8_t *au, uint32_t len, uint64_t token,
+                                 bool &systemError)
 {
     initLock();
     IOLockLock(gVpu.lock);
     int rc = decSubmitAuLocked(slot, au, len, token);
+    systemError = decSystemErrorLocked(rc);
     IOLockUnlock(gVpu.lock);
     return rc;
 }
 
-static inline int apiDecPoll(uint32_t slot, DecFrameEvent &out, uint32_t timeoutMs)
+static inline int apiDecPoll(uint32_t slot, DecFrameEvent &out, uint32_t timeoutMs, bool &systemError)
 {
     initLock();
     IOLockLock(gVpu.lock);
     int rc = decPollEventLocked(slot, out, timeoutMs);
+    systemError = decSystemErrorLocked(rc);
     IOLockUnlock(gVpu.lock);
     return rc;
 }

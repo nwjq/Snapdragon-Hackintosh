@@ -22,6 +22,7 @@
 #define X1E_VTPV_HOST_SEL_VPU_ENCODE    6u  /* structIn: X1EVtVpuEncodeReq; structOut: X1EVtVpuEncodeResp */
 #define X1E_VTPV_HOST_SEL_VPU_CLOSE     7u  /* in[1]: slotId */
 #define X1E_VTPV_HOST_SEL_VPU_DEC_OPEN   8u  /* structIn: X1EVtVpuDecOpenReq; out[1]: slotId */
+/* DEC_SUBMIT and DEC_POLL report HFI SYSTEM_ERR via kIOReturnDeviceError. */
 #define X1E_VTPV_HOST_SEL_VPU_DEC_SUBMIT 9u  /* structIn: X1EVtVpuDecSubmitReq (AU in surfBuf[au_offset..+au_bytes]) */
 #define X1E_VTPV_HOST_SEL_VPU_DEC_POLL   10u /* in[2]: slotId, timeoutMs; structOut: X1EVtVpuDecPollResp */
 #define X1E_VTPV_HOST_SEL_VPU_DEC_EMIT   11u /* structIn: X1EVtVpuDecEmitReq */

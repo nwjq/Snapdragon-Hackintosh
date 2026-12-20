@@ -1501,8 +1501,11 @@ public:
                 IOReturn erc = kIOReturnNotOpen;
                 if (!__atomic_load_n(&fClosed, __ATOMIC_ACQUIRE) && fSurfBuf) {
                     const uint8_t *base = static_cast<const uint8_t *>(fSurfBuf->getBytesNoCopy());
-                    const int vrc = x1e_vpu33::apiDecSubmitAu(req.slot_id, base + req.au_offset, req.au_bytes, req.token);
-                    erc = (vrc == 0) ? kIOReturnSuccess : (vrc == -11 ? kIOReturnBusy : kIOReturnError);
+                    bool systemError = false;
+                    const int vrc = x1e_vpu33::apiDecSubmitAu(req.slot_id, base + req.au_offset,
+                                                              req.au_bytes, req.token, systemError);
+                    if (systemError) erc = kIOReturnDeviceError;
+                    else erc = (vrc == 0) ? kIOReturnSuccess : (vrc == -11 ? kIOReturnBusy : kIOReturnError);
                 }
                 IOLockUnlock(fSurfLock);
                 return erc;
@@ -1518,7 +1521,9 @@ public:
                 const uint32_t timeoutMs = uint32_t(a->scalarInput[1]);
                 IOLockUnlock(fLock);
                 x1e_vpu33::DecFrameEvent ev{};
-                const int pr = x1e_vpu33::apiDecPoll(slot, ev, timeoutMs);
+                bool systemError = false;
+                const int pr = x1e_vpu33::apiDecPoll(slot, ev, timeoutMs, systemError);
+                if (systemError) return kIOReturnDeviceError;
                 X1EVtVpuDecPollResp resp{};
                 if (pr > 0) {
                     resp.token      = ev.token;

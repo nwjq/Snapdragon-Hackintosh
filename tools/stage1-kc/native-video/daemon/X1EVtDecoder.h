@@ -1015,8 +1015,36 @@ private:
         (void)waitForGuestReply(cc("Demt"), reqId, 1500u, ackErr, dummySid, nullptr);
     }
 
-    void workerLoop() {
+    void workerLoop(X1EVtVpuDecOpenReq openReq) {
         bool vpuDrainedForFin = false;
+        bool retried = false;
+        auto retryStartup = [&](int rc) {
+            if (rc != kDecSystemError || retried) return false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (stopping || faulted || totalEmitted != 0) return false;
+            }
+            /* 只有工作线程持有槽位。让内核在普通 open 时判断能否复位。 */
+            retried = true;
+            bridge.decClose(vpuSlot);
+            vpuSlot = UINT32_MAX;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (stopping) return false;
+            }
+            if (!bridge.decOpen(openReq, vpuSlot)) {
+                logSessionErr("startup reopen failed cid=%u", clientId);
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            if (stopping) return false;
+            /* 队首仍含参数集，保留原 token、异步回包和待办 dfin。 */
+            for (auto &f : frames) f.submitted = false;
+            totalSubmitted = 0;
+            vpuDrainedForFin = false;
+            logSessionErr("startup reopened cid=%u replay=%zu", clientId, frames.size());
+            return true;
+        };
         while (true) {
             uint32_t submitSlot = UINT32_MAX;
             std::vector<uint8_t> submitAu;
@@ -1062,6 +1090,7 @@ private:
                     ++totalSubmitted;
                     vpuDrainedForFin = false;
                 } else if (subRc < 0) {
+                    if (retryStartup(subRc)) continue;
                     std::lock_guard<std::mutex> lk(mu);
                     faulted = true;
                     break;
@@ -1155,6 +1184,7 @@ private:
                 }
                 continue;
             } else if (pr < 0) {
+                if (retryStartup(pr)) continue;
                 std::lock_guard<std::mutex> lk(mu);
                 faulted = true;
                 break;
@@ -1279,7 +1309,7 @@ public:
                 vpuSlot = slot;
                 started = true;
                 workerRunning = true;
-                workerThread = std::thread(&DecoderSession::workerLoop, this);
+                workerThread = std::thread(&DecoderSession::workerLoop, this, req);
             }
 
             NSDictionary *pba = @{
