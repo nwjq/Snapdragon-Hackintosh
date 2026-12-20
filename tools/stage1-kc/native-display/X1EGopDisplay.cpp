@@ -2181,7 +2181,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
 
             uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
-            budget.sample(totalBusyPct, (inputBoost || animBoost) ? 8u : 16u, budgetTempMc);
+            budget.sample(totalBusyPct, elapsedNs, budgetTempMc);
             uint32_t busiestCluster = 0u;
             if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
             if (sumU[2] > sumU[busiestCluster]) busiestCluster = 2u;

@@ -37,18 +37,22 @@ struct Animation {
 // Keep short bursts responsive, then trade frequency for efficiency when
 // multiple cores stay busy. This never overrides a lower TSENS safety cap.
 struct CpuBudget {
-    uint32_t busyMs = 0;
+    static constexpr uint64_t ms = 1000000ULL;
+    uint64_t busyNs = 0;
     bool warm = false;
     bool hot = false;
     bool parallel = false;
     bool cooling = false;
 
-    void sample(uint32_t sum, uint32_t ms, int32_t mc)
+    void sample(uint32_t sum, uint64_t elapsedNs, int32_t mc)
     {
         // Sum over 12 cores (100 = one fully occupied core). Saturation
         // gives isolated short dips in demand time to settle.
-        if (sum >= 220) busyMs = busyMs + ms > 2200 ? 2200 : busyMs + ms;
-        else if (sum < 180) busyMs = busyMs > ms ? busyMs - ms : 0;
+        // Input can wake the governor before its next 8/16 ms timer.
+        // Charge only the interval represented by this utilization sample.
+        constexpr uint64_t full = 2200 * ms;
+        if (sum >= 220) busyNs += elapsedNs < full - busyNs ? elapsedNs : full - busyNs;
+        else if (sum < 180) busyNs = busyNs > elapsedNs ? busyNs - elapsedNs : 0;
         parallel = sum >= 650 || (parallel && sum >= 500);
         if (mc <= 0) return;
         warm = mc >= 62500 || (warm && mc >= 56000);
@@ -58,7 +62,8 @@ struct CpuBudget {
     uint32_t limit(uint32_t mode, bool primary, bool input) const
     {
         if (mode == legacy) return 12;
-        const bool sustained = busyMs >= 300;
+        const bool sustained = busyNs >= 300 * ms;
+        const bool prolonged = busyNs >= 1700 * ms;
         if (mode == saver) {
             if (primary && input) return 8;
             return hot || (warm && sustained) ? 6 : sustained ? 7 : 8;
@@ -69,11 +74,11 @@ struct CpuBudget {
         if (parallel) {
             if (cooling) return 7;
             if (primary && input) return hot ? 9 : 10;
-            return hot || busyMs >= 1700 ? 8 : 9;
+            return hot || prolonged ? 8 : 9;
         }
         if (primary && input) return hot ? 10 : 12;
         if (sustained && hot) return 7;
-        if (busyMs >= 1700) return warm ? 8 : 11;
+        if (prolonged) return warm ? 8 : 11;
         if (sustained && warm) return 11;
         return hot ? 9 : warm && !primary ? 10 : 12;
     }

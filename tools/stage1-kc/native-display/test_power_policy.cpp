@@ -59,38 +59,54 @@ int main()
     for (int i = 0; i < 16; ++i)
         gpu.limit(normal, false, false, 1, 10000000, 2000000, 11);
     assert(tick(31) == 11);
+    constexpr uint64_t ms = CpuBudget::ms;
     CpuBudget budget;
-    budget.sample(1200, 16, 54000);
+    // Input wakes at 4 ms and regular timer intervals must reach the same
+    // limits at the same elapsed time, including fractional milliseconds.
+    for (uint64_t dt : {4 * ms, 8 * ms, 16 * ms, uint64_t(4250000)}) {
+        budget = {};
+        for (uint64_t t = 0; t < 1700 * ms; t += dt) {
+            assert(budget.limit(normal, true, false) == (t < 300 * ms ? 12u : 11u));
+            budget.sample(350, dt, 66000);
+        }
+        assert(budget.limit(normal, true, false) == 8);
+        budget.sample(350, UINT64_MAX, 66000);
+        assert(budget.busyNs == 2200 * ms);
+        budget.sample(0, UINT64_MAX, 66000);
+        assert(!budget.busyNs);
+    }
+    budget = {};
+    budget.sample(1200, 16 * ms, 54000);
     assert(budget.limit(normal, true, false) == 9);
     assert(budget.limit(normal, true, true) == 10);
     assert(budget.limit(saver, true, false) == 8);
-    budget.sample(850, 16, 73000);
+    budget.sample(850, 16 * ms, 73000);
     assert(budget.limit(normal, false, false) == 8);
-    budget.sample(800, 16, 78000);
+    budget.sample(800, 16 * ms, 78000);
     assert(budget.limit(normal, true, true) == 7);
-    budget.sample(580, 16, 72000);
+    budget.sample(580, 16 * ms, 72000);
     assert(budget.limit(normal, false, false) == 7);
-    budget.sample(550, 16, 69000);
+    budget.sample(550, 16 * ms, 69000);
     assert(budget.limit(normal, false, false) == 8);
     budget = {};
-    for (int i = 0; i < 18; ++i) budget.sample(350, 16, 60000);
+    for (int i = 0; i < 18; ++i) budget.sample(350, 16 * ms, 60000);
     assert(budget.limit(normal, true, false) == 12);
-    budget.sample(350, 16, 60000);
+    budget.sample(350, 16 * ms, 60000);
     assert(budget.limit(normal, true, false) == 12);
     assert(budget.limit(normal, true, true) == 12);
-    budget.sample(350, 8, 66000);
+    budget.sample(350, 8 * ms, 66000);
     assert(budget.limit(normal, false, false) == 11);
-    for (int i = 0; i < 90; ++i) budget.sample(350, 16, 66000);
+    for (int i = 0; i < 90; ++i) budget.sample(350, 16 * ms, 66000);
     assert(budget.limit(normal, false, false) == 8);
-    budget.sample(350, 8, 78000);
+    budget.sample(350, 8 * ms, 78000);
     assert(budget.limit(normal, false, true) == 7);
     assert(budget.limit(normal, true, true) == 10);
     assert(budget.limit(saver, false, false) == 6);
     assert(budget.limit(legacy, false, false) == 12);
-    budget.sample(0, 8, 67000);
+    budget.sample(0, 8 * ms, 67000);
     assert(budget.hot);
-    for (int i = 0; i < 140; ++i) budget.sample(50, 16, 55000);
-    assert(!budget.warm && !budget.hot && !budget.busyMs);
+    for (int i = 0; i < 140; ++i) budget.sample(50, 16 * ms, 55000);
+    assert(!budget.warm && !budget.hot && !budget.busyNs);
     assert(budget.limit(normal, true, false) == 12);
     for (unsigned m = normal; m <= saver; ++m) {
         for (unsigned i = 0; i <= 12; ++i) {
