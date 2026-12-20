@@ -2834,12 +2834,13 @@ static void x1eBattRecordSetLocked(uint32_t value, IOReturn result, const char *
     gX1ESmartBattery->setProperty("X1EBattSetLog", buffer);
 }
 
-static IOReturn x1eBattSetDesiredLimitLocked(uint32_t stop, uint32_t resume)
+static IOReturn x1eBattSetDesiredLimitLocked(uint32_t stop, uint32_t resume, bool shipping = false)
 {
     if (stop < 55u || stop > 100u || resume < 50u || resume > 95u || resume >= stop)
         return kIOReturnBadArgument;
     gX1EBattSnap.desiredStop = stop;
     gX1EBattSnap.desiredResume = resume;
+    gX1EBattSnap.shippingLimit = shipping && stop < 100u;
     gX1EBattSnap.limitPending = true;
     gX1EBattNeedLimit = true;
     gX1EBattNextLimit = 0;
@@ -2866,7 +2867,7 @@ IOReturn AppleSmartBattery::setProperties(OSObject *properties)
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     if (!gX1EBattLock) return kIOReturnNoMemory;
     IOLockLock(gX1EBattLock);
-    const IOReturn result = x1eBattSetDesiredLimitLocked(stop, resume);
+    const IOReturn result = x1eBattSetDesiredLimitLocked(stop, resume, true);
     x1eBattRecordSetLocked(value, result, process);
     IOLockUnlock(gX1EBattLock);
     IOLog("X1EBattery: setProperties caller=%s ShipChargeLimitData=%u -> %u/%u rc=0x%x\n",
@@ -2916,17 +2917,11 @@ static void x1eBattPublishServicesLocked()
 {
     if (!gX1EBattSnap.infoValid || !gX1EBattSnap.statusValid || !gX1EDisplay)
         return;
+    const bool first = !gX1ESmartBattery;
     if (!gX1ESmartBattery) {
         gX1ESmartBattery = OSTypeAlloc(AppleSmartBattery);
-        if (gX1ESmartBattery) {
-            if (gX1ESmartBattery->init() && gX1ESmartBattery->attach(gX1EDisplay)) {
-                gX1ESmartBattery->registerService();
-                IOLog("X1EBattery: published AppleSmartBattery (IOPMPowerSource)\n");
-            } else {
-                gX1ESmartBattery->release();
-                gX1ESmartBattery = nullptr;
-            }
-        }
+        if (gX1ESmartBattery && (!gX1ESmartBattery->init() || !gX1ESmartBattery->attach(gX1EDisplay)))
+            OSSafeReleaseNULL(gX1ESmartBattery);
     }
     if (!gX1ESmartBattery) return;
 
@@ -2961,6 +2956,11 @@ static void x1eBattPublishServicesLocked()
         }
         if (gX1ESmartBatteryBank)
             gX1ESmartBatteryBank->publishSnapshot(gX1EBattSnap);
+    }
+    if (first) {
+        // Publish only once the first snapshot and pack hierarchy are ready.
+        gX1ESmartBattery->registerService();
+        IOLog("X1EBattery: published AppleSmartBattery (IOPMPowerSource)\n");
     }
 }
 
@@ -3578,21 +3578,21 @@ static void x1eSmcReadState(uint8_t *chlsSoc, uint8_t *chlsFlags, bool *shipEnab
     const bool enabled = gX1EBattSnap.limitAckCount > 0u && gX1EBattSnap.appliedStop < 100u;
     if (chlsSoc) *chlsSoc = enabled ? static_cast<uint8_t>(gX1EBattSnap.appliedStop) : 0u;
     if (chlsFlags) *chlsFlags = enabled ? gX1EChlsFlags : 0u;
-    if (shipEnabled) *shipEnabled = enabled;
-    if (shipHeld) *shipHeld = gX1EBattSnap.limitHeld;
+    if (shipEnabled) *shipEnabled = gX1EBattSnap.shippingEnabled();
+    if (shipHeld) *shipHeld = gX1EBattSnap.shippingEnabled() && gX1EBattSnap.limitHeld;
     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
 }
 
 static IOReturn x1eSmcApplyLimit(uint32_t stop, uint32_t resume, uint32_t loggedValue,
-                                 bool updateFlags, uint8_t chlsFlags,
+                                 bool shipping, uint8_t chlsFlags,
                                  const char *caller, const char *keyName)
 {
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     if (!gX1EBattLock) return kIOReturnNoMemory;
     IOLockLock(gX1EBattLock);
-    if (updateFlags)
+    if (!shipping)
         gX1EChlsFlags = (stop < 100u) ? chlsFlags : 0u;
-    const IOReturn rc = x1eBattSetDesiredLimitLocked(stop, resume);
+    const IOReturn rc = x1eBattSetDesiredLimitLocked(stop, resume, shipping);
     x1eBattRecordSetLocked(loggedValue, rc, caller);
     if (rc == kIOReturnSuccess && gX1EBattRunning)
         x1eBattPollStepLocked();
@@ -3618,7 +3618,7 @@ static IOReturn x1eSmcWriteChls(uint8_t soc, uint8_t flags, const char *caller)
         stop = soc;
         resume = stop > 55u ? stop - 5u : 50u;
     }
-    return x1eSmcApplyLimit(stop, resume, soc, true, flags, caller, "CHLS");
+    return x1eSmcApplyLimit(stop, resume, soc, false, flags, caller, "CHLS");
 }
 
 static IOReturn x1eSmcWriteBscl(uint8_t val, const char *caller)
@@ -3627,15 +3627,11 @@ static IOReturn x1eSmcWriteBscl(uint8_t val, const char *caller)
     if (val == 0u) stop = 100u;
     else if (val >= 50u && val <= 99u) stop = val;
     const uint32_t resume = stop > 55u ? stop - 5u : 50u;
-    return x1eSmcApplyLimit(stop, resume, val, false, 0u, caller, "BSCL");
+    return x1eSmcApplyLimit(stop, resume, val, true, 0u, caller, "BSCL");
 }
 
-static int x1eSmcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+static int x1eSmcSetEnabled(int value)
 {
-    (void)arg1; (void)arg2;
-    int value = __atomic_load_n(&gX1ESmcEnabled, __ATOMIC_ACQUIRE);
-    int error = sysctl_handle_int(oidp, &value, 0, req);
-    if (error || !req->newptr) return error;
     if (value != 0 && value != 1) return EINVAL;
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     if (!gX1EBattLock) return ENOMEM;
@@ -3643,7 +3639,6 @@ static int x1eSmcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
     AppleSMC *toRegister = nullptr;
     AppleSMC *toTerminate = nullptr;
     IOLockLock(gX1EBattLock);
-    __atomic_store_n(&gX1ESmcEnabled, value, __ATOMIC_RELEASE);
     if (value == 1 && !gX1EAppleSmc) {
         AppleSMC *smc = OSTypeAlloc(AppleSMC);
         if (smc) {
@@ -3672,6 +3667,8 @@ static int x1eSmcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
         toTerminate = gX1EAppleSmc;
         gX1EAppleSmc = nullptr;
     }
+    const bool enabled = gX1EAppleSmc != nullptr;
+    __atomic_store_n(&gX1ESmcEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
     IOLockUnlock(gX1EBattLock);
 
     if (toRegister) {
@@ -3684,7 +3681,14 @@ static int x1eSmcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
         toTerminate->release();
         IOLog("X1EAppleSmc: unpublished AppleSMC stand-in\n");
     }
-    return 0;
+    return value && !enabled ? ENODEV : 0;
+}
+
+static int x1eSmcSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&gX1ESmcEnabled, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    return error || !req->newptr ? error : x1eSmcSetEnabled(value);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_smc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eSmcSysctl, "I",
@@ -4599,6 +4603,34 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     }
 }
 
+// PowerUIAgent checks battery support once, at launch. On SFA14-11 that
+// happens before the 20 s debug sysctl timer. Start only the battery path
+// early and leave the other boards and ADSP firmware handoff on their timer.
+static void x1eStartBootBattery(bool early)
+{
+    uint32_t smc = 0, batt = 0, qrtr = 0, servloc = 1;
+    PE_parse_boot_argn("x1e-smc", &smc, sizeof(smc));
+    if (early && smc != 1u) return;
+    PE_parse_boot_argn("x1e-batt", &batt, sizeof(batt));
+    PE_parse_boot_argn("x1e-qrtr-probe", &qrtr, sizeof(qrtr));
+    PE_parse_boot_argn("x1e-qrtr-servloc", &servloc, sizeof(servloc));
+    if (!batt && !qrtr) return;
+
+    if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
+    if (!gX1EBattLock) return;
+    IOLockLock(gX1EBattLock);
+    int rc = 0;
+    if (!gX1EBattRunning) {
+        __atomic_store_n(&gX1EQrtrServloc, servloc ? 1 : 0, __ATOMIC_RELEASE);
+        gX1EQrtrEnabled = qrtr != 0;
+        rc = x1eBattStartLocked();
+        IOLog("X1EBattery: boot-init rc=%d (early=%u qrtr=%u servloc=%u)\n", rc, early, qrtr, servloc);
+    }
+    IOLockUnlock(gX1EBattLock);
+    if (!rc && smc == 1u && !__atomic_load_n(&gX1ESmcEnabled, __ATOMIC_ACQUIRE))
+        (void)x1eSmcSetEnabled(1);
+}
+
 static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
 {
     if (gX1ECursorSysctlsRegistered)
@@ -4707,26 +4739,10 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     if (gX1ELidPollCall)
         x1eLidPollTick(nullptr, nullptr);
     {
-        uint32_t battMode = 0;
-        uint32_t qrtrProbe = 0;
-        uint32_t qrtrServloc = 1;
-        uint32_t adspPas = 0;
-        PE_parse_boot_argn("x1e-batt", &battMode, sizeof(battMode));
-        PE_parse_boot_argn("x1e-qrtr-probe", &qrtrProbe, sizeof(qrtrProbe));
-        PE_parse_boot_argn("x1e-qrtr-servloc", &qrtrServloc, sizeof(qrtrServloc));
-        PE_parse_boot_argn("x1e-adsp-pas", &adspPas, sizeof(adspPas));
-        __atomic_store_n(&gX1EQrtrServloc, qrtrServloc ? 1 : 0, __ATOMIC_RELEASE);
         x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
-        if (qrtrProbe >= 1u) {
-            gX1EQrtrEnabled = true;
-        }
-        if (battMode >= 1u || qrtrProbe >= 1u) {
-            if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
-            if (gX1EBattLock) IOLockLock(gX1EBattLock);
-            int brc = x1eBattStartLocked();
-            if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
-            IOLog("X1EBattery: boot-init rc=%d (qrtrProbe=%u servloc=%u)\n", brc, qrtrProbe, qrtrServloc);
-        }
+        x1eStartBootBattery(false);
+        uint32_t adspPas = 0;
+        PE_parse_boot_argn("x1e-adsp-pas", &adspPas, sizeof(adspPas));
         if (adspPas == 1u || adspPas == 2u) {
             int prc = x1e_adsp_pas::triggerMode(static_cast<int>(adspPas));
             IOLog("[x1e-adsp-pas] boot-init mode=%u rc=%d\n", adspPas, prc);
@@ -5035,6 +5051,7 @@ bool XnuDisplay::start(IOService *provider)
               gX1EPresentLatch ? "on (main swaps complete once their DPU flip latched)" : "off",
               gX1ERelbufInfo ? "on" : "off");
         gX1EDisplay = this;
+        x1eStartBootBattery(true);
         if (!gX1ECursorSysctlCall)
             gX1ECursorSysctlCall = thread_call_allocate(x1eRegisterCursorSysctls, nullptr);
         if (gX1ECursorSysctlCall && !gX1ECursorSysctlsRegistered) {

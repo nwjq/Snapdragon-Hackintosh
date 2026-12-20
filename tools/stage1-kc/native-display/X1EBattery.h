@@ -252,6 +252,11 @@ struct BattSnapshot {
     uint32_t limitAckCount;
     bool limitPending;
     bool limitHeld;
+    bool shippingLimit;
+
+    bool shippingEnabled() const {
+        return shippingLimit && limitAckCount && appliedStop < 100u;
+    }
 };
 
 static inline uint32_t nominalMv(const BattSnapshot &s)
@@ -464,11 +469,13 @@ public:
         }
         OSDictionary *limitData = OSDictionary::withCapacity(6);
         if (limitData) {
-            const bool enabled = s.limitAckCount > 0u && s.appliedStop < 100u;
+            // A personal charge limit (CHLS) must never start powerd's
+            // separate 80% ShippingChargeLimit policy.
+            const bool enabled = s.shippingEnabled();
             x1e_batt::dictionarySetBool(limitData, "ShipChargeLimitSupported", true);
             x1e_batt::dictionarySetBool(limitData, "ShipChargeLimitEnabled", enabled);
-            x1e_batt::dictionarySetBool(limitData, "ShipChargeLimitCompliant", s.limitHeld);
-            x1e_batt::dictionarySetBool(limitData, "ShipChargeLimitComplianceStatePending", s.limitPending);
+            x1e_batt::dictionarySetBool(limitData, "ShipChargeLimitCompliant", enabled && s.limitHeld);
+            x1e_batt::dictionarySetBool(limitData, "ShipChargeLimitComplianceStatePending", s.shippingLimit && s.limitPending);
             x1e_batt::dictionarySetNumber(limitData, "ShipChargeLimitStatus", enabled ? 2 : 1);
             x1e_batt::dictionarySetNumber(limitData, "ShipChargeLimitUiSoc", enabled ? s.appliedStop : 0u);
             setDictionary("ShipChargeLimitData", limitData);

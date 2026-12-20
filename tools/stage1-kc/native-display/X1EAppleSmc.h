@@ -388,16 +388,15 @@ inline IOReturn AppleSMC::newUserClient(task_t owningTask, void *securityID, UIn
         return kIOReturnBadArgument;
     *handler = nullptr;
     if (type != 1u) {
-        char caller[24] = {};
-        proc_selfname(caller, sizeof(caller));
+        // thermalmonitord retries type 0 once per second. Do not allocate a
+        // new property and append to the kernel log for every such retry.
         if (fLock) {
             IOLockLock(fLock);
-            fRefusedClientCount++;
-            setProperty("X1EAppleSmcRefusedClients", static_cast<unsigned long long>(fRefusedClientCount), 32u);
+            const uint32_t n = ++fRefusedClientCount;
+            if ((n & (n - 1u)) == 0)
+                setProperty("X1EAppleSmcRefusedClientsSample", static_cast<unsigned long long>(n), 32u);
             IOLockUnlock(fLock);
         }
-        IOLog("X1EAppleSmc: refused non-type1 client type=%u caller=%s\n",
-              static_cast<unsigned int>(type), caller[0] ? caller : "unknown");
         return kIOReturnUnsupported;
     }
 
