@@ -80,6 +80,39 @@ int main()
     auto fan = x1e_yoga_ec::readFanRpm(base, tick);
     assert(fan.rc == 0 && fan.rpm == 2400 && regs[GENI_TX_FIFO / 4] == 0x122);
     assert(regs[GENI_M_CMD0 / 4] == ((2u << 27) | (0x76u << 9)));
+    regs[GENI_RX_FIFO / 4] = 0x16;
+    auto profile = x1e_yoga_ec::readFan(base, tick, x1e_yoga_ec::FanQuery::profile);
+    assert(!profile.rc && profile.reply[0] == 0x16 && !profile.rpm);
+    assert(regs[GENI_TX_FIFO / 4] == 0x24 && regs[GENI_I2C_TX_TRANS_LEN / 4] == 1);
+    assert(regs[GENI_I2C_RX_TRANS_LEN / 4] == 1);
+    assert(acer_ec::readProfile(base, tick) == 6);
+    regs[GENI_RX_FIFO / 4] = 0x06;
+    assert(acer_ec::readProfile(base, tick) == 6);
+    for (auto bad : {0x00u, 0x0fu, 0x10u, 0x18u, 0x22u, 0xffu}) {
+        regs[GENI_RX_FIFO / 4] = bad;
+        assert(acer_ec::readProfile(base, tick) < 0);
+    }
+    assert(acer_ec::requestProfile(base, tick, 0) < 0);
+    assert(acer_ec::requestProfile(base, tick, 8) < 0);
+    assert(acer_ec::requestProfile(base, tick, 2) == 0);
+    assert(regs[GENI_TX_FIFO / 4] == 0x1224 && regs[GENI_I2C_TX_TRANS_LEN / 4] == 2);
+    assert(!(regs[GENI_M_CMD0 / 4] & GENI_I2C_STOP_STRETCH));
+    acer_ec::Cooling c;
+    assert(c.profile(0, true) == 6 && c.profile(0, false) == 7);
+    assert(c.profile(1, true) == 2 && c.profile(1, false) == 3);
+    assert(c.profile(2, true) == 1 && c.profile(2, false) == 1);
+    regs[GENI_RX_FIFO / 4] = 0x16;
+    c.update(2, base, tick);
+    assert(c.needed(2) && c.actual == 6 && regs[GENI_TX_FIFO / 4] == 0x1224);
+    regs[GENI_RX_FIFO / 4] = 2;
+    c.update(2, base, tick);
+    assert(!c.needed(2) && c.actual == 2 && regs[GENI_TX_FIFO / 4] == 0x24);
+    assert(c.needed(1));
+    regs[GENI_RX_FIFO / 4] = 0xff;
+    for (int i = 0; i < 10; ++i) c.update(1, base, tick);
+    assert(!c.needed(1) && c.attempts == 4 && c.actual < 0);
+    assert(regs[GENI_TX_FIFO / 4] == 0x24 && c.needed(2));
     regs[GENI_RX_FIFO_STATUS / 4] = 0;
+    assert(x1e_yoga_ec::readFan(base, tick, x1e_yoga_ec::FanQuery::profile).rc == -6);
     assert(x1e_yoga_ec::readFanRpm(base, tick).rc == -6);
 }

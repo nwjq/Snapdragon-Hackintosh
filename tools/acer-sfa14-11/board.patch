@@ -180,13 +180,26 @@
 +        gX1EBattSnap.limitHeld = flow.held;
          gX1EBattNeedStatus = false;
          x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
-@@ -3400,4 +3410,6 @@
+@@ -3397,7 +3410,13 @@
++static void acerUpdateCooling(bool external);
++
+ static void x1eBattTimerCb(thread_call_param_t, thread_call_param_t)
+ {
+     if (!gX1EBattRunning) return;
      if (gX1EBattLock) IOLockLock(gX1EBattLock);
      x1eBattPollStepLocked();
 +    if (gAcerHpd)
 +        gX1EDpConnectors.sample(x1e_typec_dp::mmioRd32(gAcerHpd, 4u));
++    const bool external = gX1EBattSnap.external;
++    const bool valid = gX1EBattSnap.statusValid;
      bool qrtrFast = false;
      if (gX1EQrtrEnabled && !gX1EQrtrState.eolSeen && gX1EQrtrFastTicks < 100u) {
+@@ -3410,4 +3498,5 @@
+         fast |= gX1ETypecPan->ucsi.active();
+     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
++    if (valid) acerUpdateCooling(external);
+
+     if (gX1EBattCall && gX1EBattRunning) {
 @@ -3414,2 +3426,5 @@
 +#include "AcerAdspStandby.h"
 +static acer_dsp::PowerLimits gAcerPowerLimits;
@@ -221,12 +234,41 @@
 +    const uint32_t bus = link->portIndex == 0 ? displayUsbBus(0) : 0;
      const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
          !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
-@@ -4511,4 +4525,35 @@
+@@ -4511,4 +4525,65 @@
  }
 
 +#include "AcerEc.h"
 +#include "AcerVideoSleep.h"
 +#include "AcerDspSleep.h"
++static acer_ec::Cooling gAcerCooling;
++static int gAcerProfile = 0;
++static void acerUpdateCooling(bool external)
++{
++    auto *shared = x1ePlatformShared();
++    if (!shared || !gX1EEcLock || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return;
++    IOLockLock(gX1EEcLock);
++    unsigned mode = __atomic_load_n(&shared->powerMode, __ATOMIC_ACQUIRE);
++    const unsigned id = acer_ec::Cooling::profile(mode, external);
++    if (!__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) && gAcerCooling.needed(id)) {
++        IOMemoryMap *mm = x1eEcMap();
++        auto *base = mm ? reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress()) : nullptr;
++        gAcerCooling.update(id, base, x1eAuxDelayUs);
++        if (mm) mm->release();
++        __atomic_store_n(&gAcerProfile, gAcerCooling.actual, __ATOMIC_RELEASE);
++        char status[72];
++        snprintf(status, sizeof(status), "target=%u actual=%d polls=%u", id,
++                 gAcerCooling.actual, gAcerCooling.attempts);
++        gX1EDisplay->setProperty("AcerCooling", status);
++    }
++    IOLockUnlock(gX1EEcLock);
++}
++static int acerReadCooling(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int value = __atomic_load_n(&gAcerProfile, __ATOMIC_ACQUIRE);
++    return sysctl_handle_int(oidp, &value, 0, req);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_acer_profile, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++                  nullptr, 0, acerReadCooling, "I", "Acer EC cooling profile (last confirmed)");
 +
 +static void acerAudioStandby(bool enter)
 +{
@@ -242,6 +284,7 @@
 +    if (!gX1EEcLock || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return;
 +    if (enter && !x1e_sleep_enabled()) return;
 +    IOLockLock(gX1EEcLock);
++    if (enter) gAcerCooling = {};
 +    if (state.pending != enter) {
 +        IOMemoryMap *mm = x1eEcMap();
 +        auto *base = mm ? reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress()) : nullptr;
@@ -293,12 +336,13 @@
 +        acerEcStandby(false); // retry if the bus was unavailable at WillPowerOn
          const int lidOpen = x1eReadLidOpenRaw();
          __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
-@@ -4601,7 +4615,7 @@
+@@ -4601,7 +4615,8 @@
      sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
      sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
      sysctl_register_oid(&sysctl__debug_x1e_input_boost);
 -    sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
 +    sysctl_register_oid(&sysctl__debug_x1e_acer_refresh);
++    sysctl_register_oid(&sysctl__debug_x1e_acer_profile);
      sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
      sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
      sysctl_register_oid(&sysctl__debug_x1e_surface_fence);
@@ -443,12 +487,13 @@
      if (!IOMobileFramebufferLegacy::start(provider)) {
          IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
          stopCopies();
-@@ -5070,7 +5107,7 @@
+@@ -5070,7 +5107,8 @@
              sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
              sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
              sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
 -            sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
 +            sysctl_unregister_oid(&sysctl__debug_x1e_acer_refresh);
++            sysctl_unregister_oid(&sysctl__debug_x1e_acer_profile);
              sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
              sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
              if (gX1ELidSysctlRegistered) {
