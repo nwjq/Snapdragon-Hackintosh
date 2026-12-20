@@ -83,6 +83,7 @@ static uint64_t      gScanRecentPa[32];
 static uint32_t      gScanRecentIdx = 0;
 static IOSimpleLock *gScanLock = nullptr;
 static x1e_gpu::SurfaceFenceTable gSurfFence{};
+static uint64_t gScanQueries, gScanWaits;
 static x1e_gpu::ScanoutUbwcTable gScanoutUbwc{};
 static IOLock *gScanoutUbwcLock = nullptr;
 
@@ -463,7 +464,7 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
         if (functionName->isEqualTo("X1EGpuWaitFence")) {
             uint64_t fence = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param1));
             uint64_t timeoutNs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2));
-            x1eGmuNotifySwap();
+            __atomic_fetch_add(&gScanWaits, 1ULL, __ATOMIC_RELAXED);
             return x1eGpuWaitFence(fence, timeoutNs);
         }
         if (functionName->isEqualTo("X1EGpuScanMark")) {   // F0-1: param1 = first physical page, param2 = 1 flip / 2 latched
@@ -473,6 +474,10 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
         }
         if (functionName->isEqualTo("X1EGpuSurfaceFence")) {   // 4.51: param1 = firstPa, param2 = X1ESurfaceFenceReply*
             if (!param2) return kIOReturnBadArgument;
+            // The display queries once per scanout, then waits on up to two
+            // rings and a later submission. Fence waits aren't new frames.
+            __atomic_fetch_add(&gScanQueries, 1ULL, __ATOMIC_RELAXED);
+            x1eGmuNotifySwap();
             auto *reply = static_cast<x1e_gpu::X1ESurfaceFenceReply *>(param2);
             if (gScanLock) {
                 IOSimpleLockLock(gScanLock);
@@ -1861,7 +1866,7 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
     uint64_t busyNs = 0;
     const bool measured = x1eGmuReadBusyNs(&busyNs);
     snprintf(buf, sizeof(buf),
-             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u busy_ns=%llu measured=%d",
+             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u busy_ns=%llu measured=%d scan=%llu waits=%llu",
              __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE),
              ss.slumbering ? 1 : 0,
              ss.gxPowered ? 1 : 0,
@@ -1874,7 +1879,9 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
              static_cast<unsigned long long>(ss.totalSleepMs),
              static_cast<unsigned long long>(ss.lastWakeUs),
              static_cast<unsigned long long>(ss.maxWakeUs),
-             x1eGmuGetCurMHz(), static_cast<unsigned long long>(busyNs), measured ? 1 : 0);
+             x1eGmuGetCurMHz(), static_cast<unsigned long long>(busyNs), measured ? 1 : 0,
+             __atomic_load_n(&gScanQueries, __ATOMIC_RELAXED),
+             __atomic_load_n(&gScanWaits, __ATOMIC_RELAXED));
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
