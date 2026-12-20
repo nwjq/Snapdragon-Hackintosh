@@ -53,6 +53,9 @@ int x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size)
         IOFree(fw, sizeof(*fw));
         return error;
     }
+    // FastRPC may keep the handle open across calls. Retain only the
+    // usecount between reads so forced unmount can drain the vnode.
+    vnode_put(fw->vnode);
     *handle = fw;
     return 0;
 }
@@ -63,22 +66,28 @@ int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t length)
     if (!fw || !fw->vnode || (!to && length))
         return EINVAL;
     vfs_context_t ctx = vfs_context_kernel();
+    int error = vnode_getwithref(fw->vnode);
+    if (error)
+        return error;
     uint8_t *out = (uint8_t *)to;
     while (length) {
         const int want = length > (1u << 28) ? (1 << 28) : (int)length;
         int resid = want;
-        const int error = vn_rdwr(UIO_READ, fw->vnode, (caddr_t)out, want, (off_t)offset,
-                                  UIO_SYSSPACE, IO_NOAUTH,
-                                  vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+        error = vn_rdwr(UIO_READ, fw->vnode, (caddr_t)out, want, (off_t)offset,
+                        UIO_SYSSPACE, IO_NOAUTH,
+                        vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
         if (error)
-            return error;
-        if (resid == want)
-            return EIO;
+            break;
+        if (resid == want) {
+            error = EIO;
+            break;
+        }
         out += (size_t)(want - resid);
         offset += (uint64_t)(want - resid);
         length -= (size_t)(want - resid);
     }
-    return 0;
+    vnode_put(fw->vnode);
+    return error;
 }
 
 void x1e_adsp_fw_close(void *handle)
@@ -86,7 +95,11 @@ void x1e_adsp_fw_close(void *handle)
     struct x1e_adsp_fw *fw = (struct x1e_adsp_fw *)handle;
     if (!fw)
         return;
-    if (fw->vnode)
-        vnode_close(fw->vnode, FREAD, vfs_context_kernel());
+    if (fw->vnode) {
+        if (vnode_getwithref(fw->vnode) == 0)
+            vnode_close(fw->vnode, FREAD, vfs_context_kernel());
+        else
+            vnode_rele(fw->vnode);  // Already being reclaimed.
+    }
     IOFree(fw, sizeof(*fw));
 }
