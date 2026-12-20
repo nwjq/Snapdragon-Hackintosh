@@ -130,6 +130,7 @@ typedef struct X1EVtVpuDecSubmitReq {
 
 #define X1E_VPU_DEC_POLL_DROPPED (1u << 0)
 #define X1E_VPU_DEC_POLL_LAST    (1u << 1)
+#define X1E_VPU_DEC_PIC_NOSHOW   0x40u /* pic_type, matches X1E_HFI_PIC_NOSHOW */
 
 typedef struct X1EVtVpuDecPollResp {
     uint64_t token;

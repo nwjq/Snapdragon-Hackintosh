@@ -747,11 +747,12 @@ static inline bool validateVp9Au(const uint8_t *p, uint32_t n, const DecStreamCo
     return validateVp9Prefix(p, n, cfg.hfiProfile);
 }
 
-static inline bool validateAv1Tu(const uint8_t *p, uint32_t n, const DecStreamConfig &cfg, bool &outHasSeq) {
+static inline bool validateAv1Tu(const uint8_t *p, uint32_t n, const DecStreamConfig &cfg,
+                                 bool &outHasSeq, uint32_t &frameCount) {
     outHasSeq = false;
+    frameCount = 0;
     if (!p || n < 2u || n > kMaxDecAuBytes) return false;
     uint32_t at = 0u;
-    bool sawFrame = false, sawUnit = false;
     while (at < n) {
         if (n - at < 2u) return false;
         const uint32_t b0 = p[at];
@@ -783,15 +784,17 @@ static inline bool validateAv1Tu(const uint8_t *p, uint32_t n, const DecStreamCo
             if (!size || ((body[0] >> 5) & 7u) != cfg.hfiProfile) return false;
             outHasSeq = true;
         }
-        if ((type == 3u || type == 6u) && size > 0u) sawFrame = true;
-        if (type == 1u || type == 2u || type == 3u || type == 6u) sawUnit = true;
+        // OBU_FRAME_HEADER or OBU_FRAME starts a new picture. Tile
+        // groups and redundant headers are part of the same picture.
+        if ((type == 3u || type == 6u) && size > 0u) ++frameCount;
         at += hdr + uint32_t(size);
     }
-    return sawFrame && sawUnit;
+    return frameCount != 0;
 }
 
 static inline bool normalizeAuToAnnexB(const uint8_t *src, uint32_t len, const DecStreamConfig &cfg,
-                                       bool forcePrependParams, std::vector<uint8_t> &out) {
+                                       bool forcePrependParams, std::vector<uint8_t> &out,
+                                       uint32_t &av1Frames) {
     if (cfg.hfiCodec == 3u) {
         if (!validateVp9Au(src, len, cfg)) return false;
         out.assign(src, src + len);
@@ -799,7 +802,7 @@ static inline bool normalizeAuToAnnexB(const uint8_t *src, uint32_t len, const D
     }
     if (cfg.hfiCodec == 4u) {
         bool hasSeq = false;
-        if (!validateAv1Tu(src, len, cfg, hasSeq)) return false;
+        if (!validateAv1Tu(src, len, cfg, hasSeq, av1Frames)) return false;
         out.clear();
         if (!hasSeq && forcePrependParams && !cfg.configObus.empty()) {
             if (cfg.configObus.size() + len > kMaxDecAuBytes) return false;
@@ -913,6 +916,8 @@ private:
         uint64_t token = 0;
         uint32_t dfl = 0;
         uint64_t dfrmReq = 0;
+        uint32_t av1Frames = 0;
+        uint32_t hiddenSeen = 0;
         bool     replied = false;
         bool     submitted = false;
         bool     emitted = false;
@@ -1039,7 +1044,10 @@ private:
             std::lock_guard<std::mutex> lk(mu);
             if (stopping) return false;
             /* 队首仍含参数集，保留原 token、异步回包和待办 dfin。 */
-            for (auto &f : frames) f.submitted = false;
+            for (auto &f : frames) {
+                f.submitted = false;
+                f.hiddenSeen = 0;
+            }
             totalSubmitted = 0;
             vpuDrainedForFin = false;
             logSessionErr("startup reopened cid=%u replay=%zu", clientId, frames.size());
@@ -1108,11 +1116,22 @@ private:
             if (pr > 0) {
                 uint32_t dfl = 1u;
                 bool matched = false;
+                bool intermediate = false;
                 uint64_t syncReq = 0;
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    for (const auto &f : frames) {
+                    for (auto &f : frames) {
                         if (f.token == ev.token) {
+                            // VPU33 reports a NOSHOW event for each hidden AV1
+                            // reference, then a visible frame with the SAME
+                            // token. Only the last event completes the sample.
+                            if (f.hiddenSeen + 1u < f.av1Frames && ev.status == 0 &&
+                                ev.raw_idx == UINT32_MAX && (ev.pic_type & X1E_VPU_DEC_PIC_NOSHOW) &&
+                                ev.flags == X1E_VPU_DEC_POLL_DROPPED) {
+                                ++f.hiddenSeen;
+                                intermediate = true;
+                                break;
+                            }
                             dfl = f.dfl;
                             matched = true;
                             if (!(f.dfl & 1u) && !f.replied) syncReq = f.dfrmReq;
@@ -1120,6 +1139,7 @@ private:
                         }
                     }
                 }
+                if (intermediate) continue;
                 const bool dropped = (ev.flags & X1E_VPU_DEC_POLL_DROPPED) != 0u || ev.raw_idx == 0xFFFFFFFFu;
                 const bool doNotOutput = (dfl & 2u) != 0u;
                 if (!matched || ev.status != 0 || dropped || doNotOutput) {
@@ -1411,7 +1431,7 @@ public:
             item.dfl = dfl;
             item.dfrmReq = h.request;
             const bool needPrefix = !firstAuSubmitted;
-            if (!normalizeAuToAnnexB(sdat.body, sdat.size, cfg, needPrefix, item.annexB)) {
+            if (!normalizeAuToAnnexB(sdat.body, sdat.size, cfg, needPrefix, item.annexB, item.av1Frames)) {
                 logSessionErr("dfrm reject normalize len=%u nalLen=%u", sdat.size, cfg.nalLenSize);
                 sendStatusReply(h.type, h.request, -12902, true, 0u);
                 return;
