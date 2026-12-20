@@ -25,6 +25,8 @@
 
 **F03、F06、F07 性能对照。** 查看上游到 [f3b09b6](https://github.com/sqlsec/Snapdragon-Hackintosh/commit/f3b09b6)，没有更新的主线修复。[上游 Geekbench 7.1 历史最高值](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/f3b09b6/docs/zh-CN/benchmarks.md)为 CPU 单核 2219、多核 16025、纯 GPU Metal 20999、OpenCL 15984。Metal 加 NPU 的 22418 单列。上游接电 90 Hz，采用多个构建的最好成绩。宏碁支持 60 和 120 Hz，另记供电、调度档位、温度和实际刷新率。
 
+**00:58–01:01，E03 同一条 B 站视频。** 重新启动，VPU 状态正常。站内偏好为 AV1 时，整片再次变绿，WebKit 图形进程约占一核，采样命中 AppleH264SW 的帧号缺口处理。改为「更多播放设置 → 播放策略 → HEVC」并刷新。统计面板显示 hvc1.1.6.L150.90、1920×1080、25 帧，掉帧 0/892 → 0/1642，实拍未见绿屏。VTDecoderXPCService 命中 VCPHEVC，骁龙 VPU 计数全程为 902。目前保留站内 HEVC 偏好。这只是该视频的临时处理，其他视频可能没有 HEVC 版本。
+
 **00:42–00:56，E03、F09 解码对照。** 同一幅动态色条，1920×1080，25 帧/秒，静音。Safari 通过本机 HTTP 播放，原生程序用 AVPlayer 逐帧读取像素与时间戳。以下为浏览器上报的播放质量与原生取帧结果，二者分别统计。
 
 | 格式 | Safari | 宏碁原生播放器路径 |
