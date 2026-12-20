@@ -153,6 +153,12 @@ unsigned gScanCursor, gScanning, gResultsShown;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
 uint64_t gLinkSleepMs;
+uint64_t gLastRxSleepMs;
+uint64_t gWakeWindow, gWaitForRejoin;   // deadlines on the continuous clock
+uint8_t gLastAp[6];   // written and compared on the Wi-Fi worker
+constexpr int kClass3FrameFromUnassociatedSta = 7;
+constexpr unsigned kWakeWindowMs = 600;
+constexpr unsigned kRejoinWaitMs = 220;
 thread_call_t gCachedScan;
 uint32_t gLogged[256 / 32];
 unsigned gRequests;
@@ -263,6 +269,8 @@ void post_link(bool up)
 }
 void post_link_down(bool involuntary, int reason)
 {
+    __atomic_store_n(&gWakeWindow, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWaitForRejoin, 0, __ATOMIC_RELEASE);
     post_link(false);
     link_event ev{};
     ev.down = 1;
@@ -271,6 +279,20 @@ void post_link_down(bool involuntary, int reason)
     post_event(kEvLinkChanged, &ev, sizeof ev);
     post_event(kEvSsidChanged, nullptr, 0);
     post_event(kEvBssidChanged, nullptr, 0);
+}
+void publish_link_loss(int reason)
+{
+    gAssocResult = kAssocFailed;
+    gBoardJoin = false;
+    gAuthUpper = 0;
+    gUsedPassphrase = false;
+    post_link_down(true, reason);
+}
+void endWakeRejoin()
+{
+    __atomic_store_n(&gWakeWindow, 0, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&gWaitForRejoin, 0, __ATOMIC_ACQ_REL))
+        publish_link_loss(kClass3FrameFromUnassociatedSta);
 }
 void post_association_result()
 {
@@ -858,6 +880,7 @@ int associate(apple80211req &rq)
     if (!gPower)
         return ENETDOWN;
     gUserActed = true;   // from here the menu owns the radio
+    endWakeRejoin();
     nw_wifi_status current;
     nw_wifi_status_get(&current);
     if (current.state >= NW_STA_AUTH) {
@@ -931,16 +954,22 @@ int apple80211(bool set, apple80211req &rq)
             // airportd repeats the on request at wake. Reapplying power
             // clears the current association and any pending scan in nw_wifi_power.
             if (on && gPower && st.state == NW_STA_UP && !nw_wifi_teardown_pending()) {
-                // After a long sleep the firmware can be restarting while
-                // the station still says UP. Only retain short sleeps.
-                constexpr uint64_t maxRetainedSleepMs = 30000;
+                // A stale station can still say UP during firmware recovery.
+                // Beyond the short path require an RX batch completed since wake.
                 const uint64_t now = system_sleep_ms();
                 const uint64_t previous = __atomic_load_n(&gLinkSleepMs, __ATOMIC_ACQUIRE);
-                if (now >= previous && now - previous < maxRetainedSleepMs) {
+                const uint64_t received = __atomic_load_n(&gLastRxSleepMs, __ATOMIC_ACQUIRE);
+                // The two clock reads in system_sleep_ms() are not atomic.
+                const bool freshRx = received + 3 >= now && received <= now + 3;
+                const uint64_t elapsed = now - previous;
+                if (now >= previous && (elapsed < 30000 || (elapsed < 60000 && freshRx))) {
                     __atomic_store_n(&gLinkSleepMs, now, __ATOMIC_RELEASE);
+                    if (elapsed >= 1000)
+                        __atomic_store_n(&gWakeWindow, continuous_ms() + kWakeWindowMs, __ATOMIC_RELEASE);
                     return 0;
                 }
             }
+            if (on) endWakeRejoin();
             log("a80211: power set %u\n", on);
             if (!on) {
                 // 4.33 log: airportd itself switches the radio off and on 2 ms after its ignored leave (128.310 s); that
@@ -1247,9 +1276,16 @@ extern "C" void x1e_a80211_connect_done(int result)
         log("a80211: authorization without an active link ignored\n");
         return;
     }
+    const auto deadline = __atomic_exchange_n(&gWaitForRejoin, 0, __ATOMIC_ACQ_REL);
+    if (deadline && (result != NW_RES_OK || continuous_ms() >= deadline ||
+                     memcmp(gLastAp, snapshot.bssid, sizeof(gLastAp))))
+        publish_link_loss(kClass3FrameFromUnassociatedSta);
+    if (result == NW_RES_OK)
+        memcpy(gLastAp, snapshot.bssid, sizeof(gLastAp));
     gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
-    post_link(result == NW_RES_OK);
+    if (!deadline || result == NW_RES_OK)
+        post_link(result == NW_RES_OK);  // A failed rejoin was already published.
     if (pending)
         post_association_result();
     if (result == NW_RES_OK) {
@@ -1261,11 +1297,30 @@ extern "C" void x1e_a80211_connect_done(int result)
 
 extern "C" void x1e_a80211_link_lost(int reason)
 {
-    gAssocResult = kAssocFailed;
-    gBoardJoin = false;
-    gAuthUpper = 0;
-    gUsedPassphrase = false;
-    post_link_down(true, reason);
+    // Some APs drop the sleeping station. The supplicant rejoins the same
+    // AP immediately. Debounce the BSD notification only. The radio stops
+    // delivering frames as soon as its station leaves NW_STA_UP.
+    const uint64_t window = __atomic_exchange_n(&gWakeWindow, 0, __ATOMIC_ACQ_REL);
+    const uint8_t empty[6]{};
+    if (reason == kClass3FrameFromUnassociatedSta && window && continuous_ms() < window &&
+        gPower && !gLinkSuppressed && memcmp(gLastAp, empty, sizeof(gLastAp)) &&
+        !__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && !nw_wifi_teardown_pending()) {
+        __atomic_store_n(&gWaitForRejoin, continuous_ms() + kRejoinWaitMs, __ATOMIC_RELEASE);
+        return;
+    }
+    publish_link_loss(reason);
+}
+
+extern "C" unsigned x1e_a80211_poll(bool received)
+{
+    if (received)
+        __atomic_store_n(&gLastRxSleepMs, system_sleep_ms(), __ATOMIC_RELEASE);
+    const uint64_t deadline = __atomic_load_n(&gWaitForRejoin, __ATOMIC_ACQUIRE);
+    if (!deadline) return 1000;
+    const uint64_t now = continuous_ms();
+    if (deadline > now) return static_cast<unsigned>(deadline - now);
+    endWakeRejoin();
+    return 1000;
 }
 
 extern "C" void x1e_a80211_link_update(const nw_wifi_status *status)

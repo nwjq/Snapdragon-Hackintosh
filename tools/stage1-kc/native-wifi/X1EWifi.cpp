@@ -58,6 +58,7 @@ void x1e_a80211_board_join_started(bool keyed);
 void x1e_a80211_scan_done(void);
 void x1e_a80211_connect_done(int result);
 void x1e_a80211_link_lost(int reason);
+unsigned x1e_a80211_poll(bool received);
 void x1e_a80211_link_update(const struct nw_wifi_status *status);
 void x1e_a80211_driver_available(void);
 
@@ -1442,7 +1443,9 @@ void worker(void *, wait_result_t)
     uint32_t lastFramesDelta = 0;
     for (;;) {
         const uint64_t stepBegan = nowNs();
+        const uint32_t priorRx = gRxCount;
         const int busy = nw_wifi_step();
+        const unsigned linkWait = x1e_a80211_poll(priorRx != gRxCount);
         const uint64_t stepNs = nowNs() - stepBegan;
         activeNs += stepNs;
         rounds++;
@@ -1580,7 +1583,7 @@ void worker(void *, wait_result_t)
             nextReport = now + 10000;
         }
         const unsigned maxWait = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE) ? 1000u : 20u;
-        const unsigned w = nw_wifi_wait_ms(maxWait);
+        const unsigned w = nw_wifi_wait_ms(linkWait < maxWait ? linkWait : maxWait);
         if (w)
             waitWake(w);
         sliceStarted = nowNs();
