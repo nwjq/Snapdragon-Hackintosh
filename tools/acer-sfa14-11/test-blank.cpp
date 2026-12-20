@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AcerBlank.h"
 #include <cassert>
+#include <initializer_list>
 
 using namespace acer_blank;
 
@@ -39,6 +40,32 @@ struct Pipe {
     void pause() { if (++ms % 17 == 0 && te && !stalled) ++count; }
 };
 
+static void checkScaledBlank()
+{
+    for (unsigned width : {2288u, 2704u, 3024u, 3600u}) {
+        Display d;
+        State s;
+        const unsigned src = (width * 5 / 8 << 16) | (width / 2);
+        const unsigned dst = (1600u << 16) | 1280u;
+        for (unsigned i = 0; i < 2; ++i) {
+            d.write(vig(i) + 0xc, dst);
+            d.write(vig(i) + 0x10, i * 1280);
+            for (auto off : State::geometry)
+                d.write(vig(i) + off, off == 8 ? i * (width / 2) : off == 0xa04 ? 0xa0034401u : src);
+        }
+        assert(s.change(d, true));
+        for (unsigned i = 0; i < 2; ++i) {
+            assert(d.read(vig(i) + 0x10) == i * 1280);
+            for (auto off : State::geometry)
+                assert(d.read(vig(i) + off) == (off == 8 ? 0 : off == 0xa04 ? 0x4400u : dst));
+        }
+        assert(s.change(d, false));
+        for (unsigned i = 0; i < 2; ++i)
+            for (auto off : State::geometry)
+                assert(d.read(vig(i) + off) == (off == 8 ? i * (width / 2) : off == 0xa04 ? 0xa0034401u : src));
+    }
+}
+
 static void checkTiming()
 {
     Timing t;
@@ -71,6 +98,7 @@ static void checkTiming()
 int main()
 {
     checkTiming();
+    checkScaledBlank();
     WakeRefresh refresh;
     assert(!refresh.hold(10, false));
     assert(refresh.hold(470, true) && !refresh.due(571));

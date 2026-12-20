@@ -114,7 +114,28 @@ struct Timing {
 struct State {
     bool active = false;
     uint32_t saved[2] = {};
+    // The solid generator has no desktop pixels. A smaller source with
+    // QSEED still upscaling can starve INTF_5 when the backlight goes off.
+    static constexpr uint32_t geometry[] = {0, 8, 0x108, 0x118, 0x128, 0xa04};
+    static constexpr unsigned count = sizeof(geometry) / sizeof(geometry[0]);
+    uint32_t desktop[2][count] = {};
     unsigned entries = 0, exits = 0, failures = 0;
+
+    // Start each pipe's fill at (0,0), covering its mixer at 1:1.
+    template<class IO> void solidGeometry(IO &io, unsigned i, bool blank)
+    {
+        const auto pipe = vig(i);
+        const auto size = io.read(pipe + 0xc);
+        for (unsigned j = 0; j < count; ++j) {
+            const auto offset = geometry[j];
+            auto &old = desktop[i][j];
+            if (blank) old = io.read(pipe + offset);
+            uint32_t fill = size;
+            if (offset == 8) fill = 0;
+            if (offset == 0xa04) fill = 0x4000u | (old & 0x400u);
+            io.write(pipe + offset, blank ? fill : old);
+        }
+    }
 
     template<class IO> bool flush(IO &io)
     {
@@ -142,6 +163,7 @@ struct State {
                 saved[i] = io.read(vig(i) + color);
             }
             for (unsigned i = 0; i < 2; ++i) {
+                solidGeometry(io, i, true);
                 io.write(vig(i) + color, 0xff000000);
                 io.write(vig(i) + format, io.read(vig(i) + format) | solid);
             }
@@ -154,6 +176,7 @@ struct State {
         }
         // Undo only our bit. A later flip may have selected a new format.
         for (unsigned i = 0; i < 2; ++i) {
+            solidGeometry(io, i, false);
             io.write(vig(i) + format, io.read(vig(i) + format) & ~solid);
             io.write(vig(i) + color, saved[i]);
         }
