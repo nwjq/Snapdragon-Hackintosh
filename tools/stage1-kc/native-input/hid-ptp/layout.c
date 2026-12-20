@@ -274,7 +274,7 @@ int hid_ptp_layout(const uint8_t *d, uint32_t len, struct hid_ptp_layout *out)
                                                   : usage == U_BUTTON_SW ? &l->button_switch
                                                   : usage == U_COUNT_MAX ? &l->contact_max
                                                   : usage == U_PAD_TYPE ? &l->pad_type
-                                                  : usage == U_BLOB && i == 0 ? &l->blob : NULL;
+                                                  : usage == U_BLOB && touchpad_depth && i == 0 ? &l->blob : NULL;
                         if (f && id) {
                             wanted = 1;
                             set_feature(f, id, off, &g);
