@@ -42,3 +42,4 @@
 0042-x1e-enable-config-volfs.patch
 0044-x1e-mockfs-small-typenum.patch
 0045-x1e-honor-halt-on-shutdown-timeout.patch
+0046-x1e-acer-cpu-retention.patch

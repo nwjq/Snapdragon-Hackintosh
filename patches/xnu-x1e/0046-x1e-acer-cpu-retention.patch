@@ -1,0 +1,121 @@
+Subject: [PATCH] x1e: request local CPU retention during Acer S2Idle
+
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -397,6 +397,49 @@
+ 	return id;
+ }
+
++/*
++ * SFA14-11 _LPI NCC.C4: PSCI CPU_SUSPEND, local retention state 4.
++ * The state does not lose context or stop the architected timer. Only
++ * request it during the frozen interval. Keep the normal WFI path for
++ * parking, key release, other boards and firmware refusal.
++ */
++static uint32_t x1e_retention_mask;
++static _Atomic uint32_t x1e_retained;
++static _Atomic uint32_t x1e_retention_failed;
++static _Atomic int x1e_retention_rc;
++static uint64_t x1e_retention_ticks;
++
++static void
++x1e_wait_idle(int cpu, bool primary)
++{
++	const uint32_t bit = 1u << cpu;
++	if (!(x1e_retention_mask & bit) || (os_atomic_load(&x1e_retention_failed, relaxed) & bit)) {
++		__builtin_arm_wfi();
++		return;
++	}
++
++	uint64_t before = primary ? x1e_cntvct() : 0;
++	register uint64_t fn __asm__("x0") = 0xc4000001ULL;
++	register uint64_t state __asm__("x1") = 4;
++	register uint64_t entry __asm__("x2") = 0;
++	register uint64_t ctx __asm__("x3") = 0;
++	__asm__ volatile("smc #0" : "+r"(fn), "+r"(state), "+r"(entry), "+r"(ctx) :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	if ((int32_t)fn != 0) {
++		os_atomic_store(&x1e_retention_rc, (int32_t)fn, relaxed);
++		os_atomic_or(&x1e_retention_failed, bit, relaxed);
++		__builtin_arm_wfi();
++		return;
++	}
++	if (primary) {
++		x1e_retention_ticks += x1e_cntvct() - before;
++	}
++	if (!(os_atomic_load(&x1e_retained, relaxed) & bit)) {
++		os_atomic_or(&x1e_retained, bit, relaxed);
++	}
++}
++
+ static void
+ x1e_park_here(int cpu)
+ {
+@@ -419,7 +462,11 @@
+ 			os_atomic_or(&x1e_frozen_ack, 1u << cpu, release);
+ 		}
+ 		__builtin_arm_dsb(DSB_SY);
+-		__builtin_arm_wfi();
++		if (frozen) {
++			x1e_wait_idle(cpu, false);
++		} else {
++			__builtin_arm_wfi();
++		}
+ 		if (x1e_park_release) {
+ 			break;
+ 		}
+@@ -612,7 +659,7 @@
+
+ 		x1e_timer_in(poll_ticks);
+ 		__builtin_arm_dsb(DSB_SY);
+-		__builtin_arm_wfi();
++		x1e_wait_idle(cpu_number(), true);
+
+ 		uint32_t id = x1e_take_pending_int(ipi);
+ 		if (id == X1E_INTID_VTIMER) {
+@@ -637,6 +684,10 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	const int boot = cpu_number();
+ 	const uint32_t n = ++x1e_sleep_count;
++	os_atomic_store(&x1e_retained, 0u, relaxed);
++	os_atomic_store(&x1e_retention_failed, 0u, relaxed);
++	os_atomic_store(&x1e_retention_rc, 0, relaxed);
++	x1e_retention_ticks = 0;
+
+ 	int lid_base = x1e_read_tlmm_io(x1e_gpio92);
+ 	int kbd_base = x1e_read_tlmm_io(x1e_gpio67);
+@@ -842,14 +893,18 @@
+ 		return 0u;
+ 	}
+ 	int n = snprintf(buf, len,
+-	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d",
++	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d"
++	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu",
+ 	    x1e_sleep_enabled() ? 1 : 0,
+ 	    x1e_sleep_count, x1e_sleep_aborts,
+ 	    x1e_s2idle_reason_name(x1e_sleep_last_reason_val), x1e_sleep_last_reason_val,
+ 	    x1e_sleep_last_ms, x1e_sleep_total_ms, x1e_sleep_last_irq,
+ 	    os_atomic_load(&x1e_sleep_max_s, relaxed),
+ 	    x1e_read_tlmm_io(x1e_gpio92), x1e_read_pwrkey(),
+-	    x1e_read_tlmm_io(x1e_gpio67), x1e_read_tlmm_io(x1e_gpio3));
++	    x1e_read_tlmm_io(x1e_gpio67), x1e_read_tlmm_io(x1e_gpio3),
++	    x1e_sleep_last_polls, os_atomic_load(&x1e_retained, relaxed),
++	    os_atomic_load(&x1e_retention_failed, relaxed), os_atomic_load(&x1e_retention_rc, relaxed),
++	    (x1e_retention_ticks * 1000ULL) / __builtin_arm_rsr64("CNTFRQ_EL0"));
+ 	if (n < 0) {
+ 		return 0u;
+ 	}
+@@ -868,6 +923,11 @@
+ 		x1e_sleep_poll_ms = 10u;
+ 	} else if (x1e_sleep_poll_ms > 500u) {
+ 		x1e_sleep_poll_ms = 500u;
++	}
++	uint32_t panel = 0;
++	if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2) {
++		x1e_retention_mask = 0xfff;
++		PE_parse_boot_argn("acer-ret", &x1e_retention_mask, sizeof(x1e_retention_mask));
+ 	}
+ 	uint32_t max_s = 0u;
+ 	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
