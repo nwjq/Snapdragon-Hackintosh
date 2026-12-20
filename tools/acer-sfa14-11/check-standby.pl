@@ -43,9 +43,10 @@ sub sample {
     }
     my $gpu = qx{/usr/sbin/sysctl -n debug.x1e_gpu_slumber_stats 2>/dev/null};
     $record{gpu} = counters($gpu) if $gpu =~ /\bentries=/;
-    for my $key (qw(AcerEcSleep AcerEdpSleep AcerTimingGate AcerWakeLight)) {
+    for my $key (qw(AcerEcSleep AcerEdpSleep AcerTimingGate AcerWakeLight AcerVideoSleep)) {
         $record{$key} = counters($1) if $power =~ /"\Q$key\E" = "([^"]*)"/;
     }
+    $record{AcerVideoSleep}{skip} = $1 if $power =~ /"AcerVideoSleep" = "[^"]*\bskip=(\w+)/;
     return \%record;
 }
 
@@ -87,14 +88,21 @@ if (defined $b->{cpu} && defined $b->{cpu}{polls}) {
     }
     print "\n";
 }
-for my $item (qw(gpu AcerEcSleep AcerEdpSleep AcerTimingGate)) {
-    next unless ref $a->{$item} eq 'HASH' && ref $b->{$item} eq 'HASH';
+for my $item (qw(gpu AcerEcSleep AcerEdpSleep AcerTimingGate AcerVideoSleep)) {
+    next unless ref $b->{$item} eq 'HASH';
+    # The first power notification creates some registry properties.
+    my $first = $item eq 'AcerVideoSleep' && !defined $a->{$item} && !$a->{count};
+    next unless $first || ref $a->{$item} eq 'HASH';
     my @delta;
-    for my $key (qw(entries exits wakes fail errors stops starts faults)) {
-        next unless defined $a->{$item}{$key} && defined $b->{$item}{$key};
-        push @delta, "$key=" . ($b->{$item}{$key} - $a->{$item}{$key});
+    for my $key (qw(entries exits wakes fail errors stops starts faults busy)) {
+        my $before = $first ? 0 : $a->{$item}{$key};
+        next unless defined $before && defined $b->{$item}{$key};
+        push @delta, "$key=" . ($b->{$item}{$key} - $before);
     }
-    print "$item delta @delta\n" if @delta;
+    next unless @delta;
+    print "$item delta @delta";
+    print " skip=$b->{$item}{skip}" if defined $b->{$item}{skip};
+    print "\n";
 }
 printf "power=%s->%s percent=%u->%u mWh=%u->%u awake_s=%.1f\n",
     $a->{source}, $b->{source}, $a->{percent}, $b->{percent}, $a->{mWh}, $b->{mWh}, $awake;
