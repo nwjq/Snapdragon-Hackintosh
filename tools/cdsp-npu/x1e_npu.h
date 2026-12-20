@@ -101,6 +101,7 @@ int  x1e_npu_get_timeout_stats(x1e_npu_session_t *sess, uint64_t *listener_to, u
 #define X1E_NPU_SKEL_METHOD_PREPACK_HMX_F16 9u
 #define X1E_NPU_SKEL_METHOD_EXEC_GRAPH      10u
 #define X1E_NPU_SKEL_METHOD_PROF_CTRL       11u
+#define X1E_NPU_SKEL_METHOD_IDLE            12u
 
 /* GEMM_FP16 / CONV2D flags */
 #define X1E_NPU_GEMM_FLAG_TRANSB            (1u << 0)

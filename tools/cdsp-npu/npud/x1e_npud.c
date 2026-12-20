@@ -2,7 +2,7 @@
 /*
  * x1e_npud.c: Persistent macOS Hexagon HMX/CDSP NPU daemon.
  *
- * Holds ONE long-lived UserPD session (+ 8 MB VTCM + 1401 MHz HMX lock) on a
+ * Holds ONE long-lived UserPD session (VTCM and HMX on demand) on a
  * single dedicated DSP dispatch thread so CDSP UserPD sees exactly ONE host TID
  * forever while arbitrarily many macOS processes share NPU compute & zero-copy
  * shared memory concurrently without exhausting the 16-slot UserPD limit.
@@ -11,6 +11,10 @@
 #include "x1e_npud_proto.h"
 #include "../../stage1-kc/native-cdsp/X1ECdspAbi.h"
 
+#include <mach/mach_time.h>
+#include <dispatch/dispatch.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -116,6 +120,8 @@ static volatile sig_atomic_t g_stop = 0;
 
 static uint32_t g_idle_unvote_sec = 10u;
 static int g_perf_voted = 0;
+static int g_idle_supported, g_skel_active; /* DSP worker only */
+static atomic_uint g_skel_idles, g_skel_idle_errors;
 static uint64_t g_last_dsp_active_sec = 0u;
 static atomic_uint g_perf_voted_stat = 0u;
 static atomic_uint_fast64_t g_perf_unvotes = 0;
@@ -170,6 +176,63 @@ static void resolve_peer_name(int cfd, char *out, size_t cap) {
 #endif
 }
 
+// Only the worker may touch the DSP session. Finish the current job, then
+// leave new work in the queue until wake. Never hold up system sleep for
+// a long inference or a DSP timeout.
+static io_connect_t g_power_root;
+static IONotificationPortRef g_power_port;
+static io_object_t g_power_notifier;
+static pthread_cond_t g_power_cv = PTHREAD_COND_INITIALIZER;
+static enum { RUNNING, PARK_REQUESTED, PARKED } g_power_state; /* g_job_mu */
+static atomic_uint g_sleep_requests, g_sleep_timeouts;
+
+static void power_changed(void *ctx, io_service_t service, natural_t message, void *arg) {
+    (void)ctx;
+    (void)service;
+    switch (message) {
+    case kIOMessageCanSystemSleep:
+        IOAllowPowerChange(g_power_root, (long)arg);
+        break;
+    case kIOMessageSystemWillSleep: {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        if ((until.tv_nsec += 100000000L) >= 1000000000L) {
+            until.tv_nsec -= 1000000000L;
+            ++until.tv_sec;
+        }
+        pthread_mutex_lock(&g_job_mu);
+        g_power_state = PARK_REQUESTED;
+        atomic_fetch_add(&g_sleep_requests, 1u);
+        pthread_cond_signal(&g_job_cv);
+        while (g_power_state == PARK_REQUESTED &&
+               pthread_cond_timedwait(&g_power_cv, &g_job_mu, &until) == 0) {}
+        if (g_power_state == PARK_REQUESTED) atomic_fetch_add(&g_sleep_timeouts, 1u);
+        pthread_mutex_unlock(&g_job_mu);
+        IOAllowPowerChange(g_power_root, (long)arg);
+        break;
+    }
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemWillPowerOn:
+    case kIOMessageSystemHasPoweredOn:
+        pthread_mutex_lock(&g_job_mu);
+        g_power_state = RUNNING;
+        pthread_cond_signal(&g_job_cv);
+        pthread_mutex_unlock(&g_job_mu);
+        break;
+    }
+}
+
+static void watch_system_power(void) {
+    g_power_root = IORegisterForSystemPower(NULL, &g_power_port, power_changed, &g_power_notifier);
+    if (!g_power_root) {
+        fprintf(stderr, "[x1e-npud] System sleep notifications unavailable, using idle timer\n");
+        return;
+    }
+    dispatch_queue_t queue = dispatch_queue_create("x1e.npud.power", DISPATCH_QUEUE_SERIAL);
+    IONotificationPortSetDispatchQueue(g_power_port, queue);
+    dispatch_release(queue);
+}
+
 static void write_npud_stats_file(void) {
     uint64_t lst_to = 0u, usr_to = 0u;
     if (g_sess) (void)x1e_npu_get_timeout_stats(g_sess, &lst_to, &usr_to);
@@ -189,7 +252,8 @@ static void write_npud_stats_file(void) {
         fprintf(fp,
                 "pid=%d listener_to=%llu model_to=%llu session_to=%llu job_to=%llu model_err=%llu "
                 "total_invokes=%llu exec_graphs=%llu active_clients=%u active_bufs=%u "
-                "perf_voted=%u perf_unvotes=%llu perf_revotes=%llu last_revote_us=%llu max_revote_us=%llu\n",
+                "perf_voted=%u perf_unvotes=%llu perf_revotes=%llu last_revote_us=%llu max_revote_us=%llu "
+                "skel_idles=%u skel_idle_errors=%u pm=%u sleeps=%u late=%u\n",
                 getpid(), (unsigned long long)lst_to, (unsigned long long)model_to,
                 (unsigned long long)usr_to, (unsigned long long)total_to,
                 (unsigned long long)total_err, (unsigned long long)total_inv,
@@ -198,7 +262,9 @@ static void write_npud_stats_file(void) {
                 (unsigned long long)atomic_load(&g_perf_unvotes),
                 (unsigned long long)atomic_load(&g_perf_revotes),
                 (unsigned long long)atomic_load(&g_last_revote_us),
-                (unsigned long long)atomic_load(&g_max_revote_us));
+                (unsigned long long)atomic_load(&g_max_revote_us),
+                atomic_load(&g_skel_idles), atomic_load(&g_skel_idle_errors),
+                !!g_power_root, atomic_load(&g_sleep_requests), atomic_load(&g_sleep_timeouts));
         fclose(fp);
         chmod("/var/run/x1e-npud.stats.tmp", 0644);
         rename("/var/run/x1e-npud.stats.tmp", "/var/run/x1e-npud.stats");
@@ -331,6 +397,16 @@ static int submit_dsp_job(dsp_job_t *j) {
     return submit_dsp_job_sync(j, NULL, NULL);
 }
 
+// On X1E an immediate RPC during resource release can leave the TX FIFO
+// stalled even after extra doorbells. Only a job racing idle waits here.
+static uint64_t g_resume_after;
+static void wait_for_idle_transition(void) {
+    while (g_resume_after && mach_absolute_time() < g_resume_after) {
+        if (mach_wait_until(g_resume_after) != KERN_ABORTED) break;
+    }
+    g_resume_after = 0;
+}
+
 static void ensure_perf_voted_on_worker(void) {
     if (g_perf_voted || !g_sess) return;
     uint64_t t0 = mono_us();
@@ -345,27 +421,63 @@ static void ensure_perf_voted_on_worker(void) {
     }
 }
 
+// Run only on the dispatch thread. Keep the session, module, user mappings
+// and client handles valid. The next graph reacquires its scratch memory.
+static int idle_on_worker(void) {
+    if (!g_skel_active && !g_perf_voted) return 0;
+    int rc = 0;
+    if (g_skel_active) {
+        rc = x1e_npu_invoke(g_sess, g_builtin_mod,
+                            X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_IDLE, 0u, 0u),
+                            NULL, 500u);
+        if (rc == 0) atomic_fetch_add(&g_skel_idles, 1u);
+        else atomic_fetch_add(&g_skel_idle_errors, 1u);
+        g_skel_active = 0; /* Never loop on an unresponsive module. */
+    }
+    if (g_perf_voted) {
+        int vote = x1e_npu_perf_vote(g_sess, 0, 0);
+        if (!vote) {
+            g_perf_voted = 0;
+            atomic_store(&g_perf_voted_stat, 0u);
+            atomic_fetch_add(&g_perf_unvotes, 1);
+        } else if (!rc) rc = vote;
+    }
+    if (g_idle_supported) {
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        g_resume_after = mach_absolute_time() + 4ull * NSEC_PER_MSEC * tb.denom / tb.numer;
+    }
+    return rc;
+}
+
 static void *dsp_worker_main(void *arg) {
     (void)arg;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     for (;;) {
         pthread_mutex_lock(&g_job_mu);
-        while (!g_job_head) {
-            if (g_idle_unvote_sec > 0u && g_perf_voted && g_sess) {
+        while (!g_job_head || (g_power_state != RUNNING && !g_stop)) {
+            if (g_power_state == PARK_REQUESTED && !g_stop) {
+                pthread_mutex_unlock(&g_job_mu);
+                if (g_sess) idle_on_worker();
+                pthread_mutex_lock(&g_job_mu);
+                if (g_power_state == PARK_REQUESTED) g_power_state = PARKED;
+                pthread_cond_signal(&g_power_cv);
+                continue;
+            }
+            // macOS can spend several seconds waiting on other drivers
+            // after our acknowledgement. Only wake/cancel may restart RPC.
+            if (g_power_state == RUNNING && g_idle_unvote_sec > 0u &&
+                (g_perf_voted || g_skel_active) && g_sess) {
                 struct timespec ts;
                 clock_gettime(CLOCK_REALTIME, &ts);
                 ts.tv_sec += 1;
                 int trc = pthread_cond_timedwait(&g_job_cv, &g_job_mu, &ts);
-                if (trc == ETIMEDOUT && !g_job_head && g_perf_voted && g_sess) {
+                if (trc == ETIMEDOUT && !g_job_head) {
                     uint64_t now_s = mono_sec();
                     if (now_s >= g_last_dsp_active_sec &&
                         (now_s - g_last_dsp_active_sec) >= (uint64_t)g_idle_unvote_sec) {
                         pthread_mutex_unlock(&g_job_mu);
-                        if (x1e_npu_perf_vote(g_sess, 0, 0) == 0) {
-                            g_perf_voted = 0;
-                            atomic_store(&g_perf_voted_stat, 0u);
-                            atomic_fetch_add(&g_perf_unvotes, 1);
-                        }
+                        idle_on_worker();
                         pthread_mutex_lock(&g_job_mu);
                     }
                 }
@@ -378,6 +490,11 @@ static void *dsp_worker_main(void *arg) {
         if (!g_job_head) g_job_tail = NULL;
         pthread_mutex_unlock(&g_job_mu);
 
+        // All RPCs, including module open/close, share the same transport.
+        const int idle = (j->op == DSP_JOB_INVOKE || j->op == DSP_JOB_BATCH_EXEC) &&
+                         j->handle == g_builtin_mod &&
+                         ((j->sc >> 24) & 0x1fu) == X1E_NPU_SKEL_METHOD_IDLE;
+        if (!idle) wait_for_idle_transition();
         int rc = 0;
         switch (j->op) {
         case DSP_JOB_INIT: {
@@ -400,7 +517,7 @@ static void *dsp_worker_main(void *arg) {
                 rc = -2;
                 break;
             }
-            uint32_t sinfo[8] = {0};
+            uint32_t sinfo[10] = {0};
             x1e_npu_arg_t a[1] = { { sinfo, sizeof(sinfo), 0u, 0u } };
             int rc_si = x1e_npu_invoke(g_sess, g_builtin_mod,
                                        X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_SYS_INFO, 0u, 1u),
@@ -412,6 +529,8 @@ static void *dsp_worker_main(void *arg) {
             g_hmx_lock_rc = (int32_t)sinfo[6];
             g_hmx_ready = (rc_si == 0 && (sinfo[5] & 2u)) ? 1u : 0u;
             g_hmx_mhz = sinfo[7];
+            g_idle_supported = rc_si == 0 && sinfo[8] >= 0x00010018u && sinfo[8] < 0x00020000u;
+            g_skel_active = g_idle_supported;
             rc = 0;
             break;
         }
@@ -440,11 +559,21 @@ static void *dsp_worker_main(void *arg) {
             rc = x1e_npu_module_close(g_sess, j->handle);
             break;
         case DSP_JOB_INVOKE:
+            if (idle) {
+                if (j->sc != X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_IDLE, 0u, 0u)) rc = -EINVAL;
+                else rc = g_idle_supported ? idle_on_worker() : -ENOTSUP;
+                break;
+            }
             ensure_perf_voted_on_worker();
+            if (j->handle == g_builtin_mod) g_skel_active = g_idle_supported;
             rc = x1e_npu_invoke(g_sess, j->handle, j->sc, j->args, j->timeout_ms);
             g_last_dsp_active_sec = mono_sec();
             break;
         case DSP_JOB_BATCH_EXEC: {
+            if (idle) {
+                rc = -EINVAL;
+                break;
+            }
             ensure_perf_voted_on_worker();
             uint32_t total = ((j->sc >> 16) & 0xFFu) + ((j->sc >> 8) & 0xFFu) +
                              ((j->sc >> 4) & 0xFu) + (j->sc & 0xFu);
@@ -480,6 +609,7 @@ static void *dsp_worker_main(void *arg) {
                 rc = -EAGAIN;
                 break;
             }
+            if (j->handle == g_builtin_mod) g_skel_active = g_idle_supported;
             j->dsp_ret = x1e_npu_invoke(g_sess, j->handle, j->sc, total ? kargs : NULL, j->timeout_ms);
             for (uint32_t m = j->batch_n_surfs; m > 0u; --m) {
                 if (imp[m - 1u].buf_id != 0u) x1e_npu_free(g_sess, &imp[m - 1u]);
@@ -1254,6 +1384,7 @@ int main(void) {
         unlink(X1E_NPUD_SOCK_PATH);
         return 4;
     }
+    watch_system_power();
     write_npud_stats_file();
 
     fprintf(stderr, "[x1e-npud] READY pid=%d arch=0x%x hvx=%u vtcm=%uKB hmx_flags=0x%x hmx_lock=%d mhz=%u mod=0x%x\n",
@@ -1298,6 +1429,12 @@ int main(void) {
 
     unlink(X1E_NPUD_SOCK_PATH);
     close(lsock);
+    g_stop = 1;
+    if (g_power_root) {
+        IODeregisterForSystemPower(&g_power_notifier);
+        IONotificationPortDestroy(g_power_port);
+        IOServiceClose(g_power_root);
+    }
     dsp_job_t sd_job;
     memset(&sd_job, 0, sizeof(sd_job));
     sd_job.op = DSP_JOB_SHUTDOWN;

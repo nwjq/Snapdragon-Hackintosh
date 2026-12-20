@@ -15,8 +15,8 @@
 #define VLEN_BYTES 128u
 #define MAX_THREADS 4u
 #define STACK_BYTES 16384u
-#define X1E_NPU_SKEL_ABI_VER  0x00010017u /* bump on every skel op/precision change */
-#define X1E_NPU_SKEL_TAG_HASH 0x7631306Au /* "v10j" */
+#define X1E_NPU_SKEL_ABI_VER  0x00010018u /* bump on every skel op/precision change */
+#define X1E_NPU_SKEL_TAG_HASH 0x7631306Bu /* "v10k" */
 #define ENABLE_WORKER_THREADS 1
 #define ENABLE_HAP_POWER 1
 #define ENABLE_HVX_RESERVE 1
@@ -173,6 +173,7 @@ typedef struct {
     atomic_uint epoch;
     atomic_uint done_cnt;
     uint32_t    main_hvx_held;
+    uint32_t    idle;
 } pool_t;
 
 static pool_t g_pool;
@@ -210,16 +211,17 @@ static void hap_power_init(void) {
     g_pool.hap_hmx_rc = HAP_power_set(&g_hap_pwr_ctx, &req);
 }
 
-static void hap_power_shutdown(void) {
+static int hap_power_shutdown(void) {
     x1e_hap_power_req_t req;
     __builtin_memset(&req, 0, sizeof(req));
     req.type = X1E_HAP_PWR_SET_HMX;
     req.hmx.power_up = 0u;
-    (void)HAP_power_set(&g_hap_pwr_ctx, &req);
+    int rc = HAP_power_set(&g_hap_pwr_ctx, &req);
     __builtin_memset(&req, 0, sizeof(req));
     req.type = X1E_HAP_PWR_SET_HVX;
     req.hvx.power_up = 0u;
-    (void)HAP_power_set(&g_hap_pwr_ctx, &req);
+    int hvx_rc = HAP_power_set(&g_hap_pwr_ctx, &req);
+    return rc ? rc : hvx_rc;
 }
 #endif
 
@@ -309,14 +311,13 @@ static void vtcm_init(void) {
     g_pool.hmx_mhz = x1e_measure_dsp_mhz();
 }
 
-static void vtcm_shutdown(void) {
+static int vtcm_shutdown(void) {
     if (g_pool.vtcm_rctx) {
         if (g_pool.ac_rc == 0 && compute_resource_release_cached) {
-            (void)compute_resource_release_cached(g_pool.vtcm_rctx);
+            if (compute_resource_release_cached(g_pool.vtcm_rctx)) return -1;
+            g_pool.ac_rc = -1;
         }
-        if (compute_resource_release) {
-            (void)compute_resource_release(g_pool.vtcm_rctx);
-        }
+        if (!compute_resource_release || compute_resource_release(g_pool.vtcm_rctx)) return -1;
     }
     g_pool.hmx_rctx = 0u;
     g_pool.vtcm_rctx = 0u;
@@ -324,6 +325,7 @@ static void vtcm_shutdown(void) {
     g_pool.vtcm_size = 0u;
     g_pool.hmx_flags = 0u;
     g_pool.hmx_locked = 0u;
+    return 0;
 }
 #endif
 
@@ -375,8 +377,20 @@ static __attribute__((minsize)) void pool_init_once(void) {
     uint32_t expected = 0u;
     if (!atomic_compare_exchange_strong(&g_pool.inited, &expected, 1u)) {
         while (atomic_load_explicit(&g_pool.inited, memory_order_acquire) != 2u) {}
+        // The dispatcher serializes calls. Keep the worker pool, PD and
+        // imported buffers across idle. Only VTCM scratch is disposable.
+        if (g_pool.idle) {
+#if ENABLE_HAP_POWER
+            hap_power_init();
+#endif
+#if ENABLE_VTCM_CACHE
+            vtcm_init();
+#endif
+            g_pool.idle = 0u;
+        }
         return;
     }
+    g_pool.idle = 0u;
     atomic_store_explicit(&g_pool.stop, 0u, memory_order_release);
     atomic_store_explicit(&g_pool.workers_started, 0u, memory_order_release);
     atomic_store_explicit(&g_pool.busy_mode, 0u, memory_order_release);
@@ -431,10 +445,10 @@ static __attribute__((minsize)) void pool_init_once(void) {
 static void pool_shutdown(void) {
     if (atomic_load_explicit(&g_pool.inited, memory_order_acquire) != 2u) return;
 #if ENABLE_VTCM_CACHE
-    vtcm_shutdown();
+    (void)vtcm_shutdown();
 #endif
 #if ENABLE_HAP_POWER
-    hap_power_shutdown();
+    if (!g_pool.idle) (void)hap_power_shutdown();
 #endif
     uint32_t spawned = g_pool.spawned;
     if (spawned > 0u) {
@@ -1342,6 +1356,24 @@ __attribute__((minsize)) int x1e_npu_skel_handle_invoke(uint64_t handle, uint32_
     const uint32_t n_out  = SC_OUTBUFS(sc);
 
     switch (method) {
+    case X1E_NPU_SKEL_METHOD_IDLE: { /* Called by npud between completed jobs. */
+        if (n_in || n_out) return -1;
+        if (atomic_load_explicit(&g_pool.inited, memory_order_acquire) != 2u || g_pool.idle) return 0;
+        if (atomic_load_explicit(&g_pool.busy_mode, memory_order_acquire) ||
+            g_pool.main_hvx_held || g_x1e_hmx_held) return -2;
+#if ENABLE_VTCM_CACHE
+        if (vtcm_shutdown()) return -3;
+        x1e_sync_hmx_rctx();
+        g_x1e_vtcm_root = NULL;
+        g_x1e_vtcm_root_sz = 0u;
+#endif
+        g_pool.idle = 1u;
+#if ENABLE_HAP_POWER
+        return hap_power_shutdown();
+#else
+        return 0;
+#endif
+    }
     case 0u: { /* ECHO: in0(4B u32) -> out0(4B+8B cycles) */
         if (n_in < 1u || n_out < 1u || pra[0].buf.nLen < 4u || pra[1].buf.nLen < 4u) return -1;
         uint32_t val = *(const uint32_t *)pra[0].buf.pv;
@@ -1357,7 +1389,7 @@ __attribute__((minsize)) int x1e_npu_skel_handle_invoke(uint64_t handle, uint32_
         return 0;
     }
 
-    case 6u: { /* SYS_INFO: -> out0(16B..32B) */
+    case 6u: { /* SYS_INFO: -> out0(16B..40B) */
         if (n_out < 1u || pra[0].buf.nLen < 16u) return -1;
         pool_init_once();
         x1e_sync_hmx_rctx();
