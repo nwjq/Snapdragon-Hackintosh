@@ -34,13 +34,21 @@ cpu_seconds() {
 }
 
 case "$MODE" in
-  enable)
+  enable|enable-now)
     need_root
     defaults write "$PLIST" SMCMonitorCadence -int 0
     for label in $LABELS; do
       launchctl enable "system/$label"
+      if [ "$MODE" = enable-now ] && ! launchctl print "system/$label" >/dev/null 2>&1; then
+        launchctl bootstrap system "/System/Library/LaunchDaemons/$label.plist" ||
+          launchctl print "system/$label" >/dev/null
+      fi
     done
-    echo "PowerLog enabled in launchd (SMCMonitorCadence=0); reboot once so it starts in the normal boot order."
+    if [ "$MODE" = enable-now ]; then
+      echo "PowerLog registered for this session and future boots (SMCMonitorCadence=0)."
+    else
+      echo "PowerLog enabled in launchd (SMCMonitorCadence=0); reboot once so it starts in the normal boot order."
+    fi
     ;;
   disable)
     need_root
@@ -94,7 +102,7 @@ case "$MODE" in
     awk -v value="$average" 'BEGIN { exit(value < 2.0 ? 0 : 2) }'
     ;;
   *)
-    echo "usage: $0 {status|enable|disable|guard [seconds [interval]]}" >&2
+    echo "usage: $0 {status|enable|enable-now|disable|guard [seconds [interval]]}" >&2
     exit 2
     ;;
 esac

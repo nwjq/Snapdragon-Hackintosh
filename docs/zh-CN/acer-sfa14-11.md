@@ -483,6 +483,8 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 
 ### I01、I14 电池容量换算
 
+**12 月 20 日 19:57，I01 电池页。** 初装系统停用了两个 PerfPowerServices 服务。电量历史库缺失，设置页每 10 秒重试。宏碁上用 `sudo bash x1e-powerlog.sh enable-now` 可在当前会话启用服务，保持 SMC 轮询关闭。实测分步执行相同操作后，19:56:58 建库，19:57:05 设置页收到 96 个电量时间格和 24 个亮屏时间格，完成转换。20:03 服务累计消耗约 1.9 秒 CPU。建库前的历史无法补齐，图表显示还要复看。
+
 **I14 通过，I01 已核对接电状态。** Ubuntu 和 macOS 都读到设计能量 50010 mWh、最近满充能量 53260 mWh、循环 1 次，设计电压为 0。按原来的 7720 mV 换算会得到 6477 和 6898 mAh。
 
 现在优先用固件报告的有效设计电压。仅对型号 418577PV-3S 且设计能量 50010 mWh 的电池，缺失电压时参考[对应机型的替换电池规格](https://www.batterypro.jp/product/u418577phv-3s1p-battery)推算为 11550 mV。这个值未经电池铭牌确认。IORegistry 分开保留原始 DesignVoltage 和换算用的 X1ECapacityVoltage。去掉固定的联想品牌、65 W 和电压电流值。
