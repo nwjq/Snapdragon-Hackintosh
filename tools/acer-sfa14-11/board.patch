@@ -1,11 +1,12 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -33,5 +33,6 @@
+@@ -33,5 +33,7 @@
  #include "X1EDpuTiming.h"
  #include "X1EEdpAux.h"
 -#include "X1ETypecDp.h"
 +#include "AcerDp.h"
 +#include "AcerBattery.h"
++#include "AcerBlank.h"
  #include "X1EDpuPcc.h"
  #include "X1EDpu10Bit.h"
 @@ -141,5 +142,7 @@
@@ -17,7 +18,7 @@
 +static volatile uint8_t *gAcerHpd = nullptr;
  static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
  static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
-@@ -421,7 +424,12 @@
+@@ -421,7 +424,15 @@
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -28,6 +29,9 @@
 +    uint32_t fAcerViewport = 0;
 +    uint32_t fDpuHeight = 0; // physical lines, independent of the HiDPI canvas
 +    uint64_t fAcerWakeTime = 0;
++    acer_blank::State fAcerBlank;
++    acer_blank::WakeLight fAcerLight;
++    void restoreBacklight(uint16_t raw);
      uint32_t fTimingCount;
      uint32_t fTimingHz[kMaxTimings];
      // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
@@ -368,6 +372,35 @@
      }
      if (fDpuCtlLock && !fPanel) {
          IOLockFree(fDpuCtlLock);
+@@ -5527,9 +5595,28 @@
+     display->vblTick(0);
+ }
+
++void XnuDisplay::restoreBacklight(uint16_t raw)
++{
++    (void)x1eEdpSetRaw(raw, true);
++    if (X1EBacklight *bl = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE))
++        bl->setDisplayPower(true, raw);
++}
++
+ void XnuDisplay::vblTick(uint64_t hwTs)
+ {
+     auto *display = this;
++    if (fAcerLight.raw && fDisplayOn) {
++        uint64_t ns;
++        absolutetime_to_nanoseconds(mach_absolute_time() - fAcerLight.started, &ns);
++        const auto ms = static_cast<uint32_t>(ns / 1000000u);
++        if (auto raw = fAcerLight.tick(ms, fSubmitted)) {
++            restoreBacklight(raw);
++            char info[100];
++            snprintf(info, sizeof(info), "ms=%u first=%u swaps=%llu raw=%u",
++                     ms, fAcerLight.firstMs, fSubmitted - fAcerLight.submitted, raw);
++            setProperty("AcerWakeLight", info);
++        }
++    }
+     const uint32_t tickHz = (display->fRefreshHz >= 30 && display->fRefreshHz <= 240) ? display->fRefreshHz : 60;
+     const uint64_t vblTs = hwTs ? hwTs : mach_absolute_time();
+     uint64_t nominalPeriod = 0;
 @@ -5673,12 +5710,6 @@
              if (x1e_display_pacing::shouldPublishDiagTick(tickNum, display->fRefreshHz, 5u))
                  display->publishDpuDiagProperties_gated();
@@ -391,7 +424,53 @@
      bool on = sysPwr && apiPwr;
      if (on == fDisplayOn)
          return kIOReturnSuccess;
-@@ -6009,4 +6043,7 @@
+@@ -5989,6 +6079,37 @@
+     if (X1EPlatformShared *shared = x1ePlatformShared())
+         __atomic_store_n(&shared->displayOff, on ? 0u : 1u, __ATOMIC_RELEASE);
+     IOLog("XnuDisplay: display %s\n", on ? "on" : "off");
++    auto sleptMs = []() -> uint64_t {
++        const uint64_t now = mach_absolute_time();
++        uint64_t ns;
++        absolutetime_to_nanoseconds(mach_continuous_time() - now, &ns);
++        return ns / 1000000;
++    };
++    auto standbyFill = [&](bool blank) {
++        if (!fDpuMdp || !fDpuCtlLock) return;
++        if (blank && (!fAcerRates || !fDpuVsyncActive || gX1EBrightnessRaw ||
++                      fDpuVigIsUbwc || dpuHighHzState() == 1)) return;
++        if (!blank && !fAcerBlank.active) return;
++        struct IO {
++            volatile uint32_t *mdp;
++            uint32_t read(uint32_t offset) const { return mdp[offset / 4u]; }
++            void write(uint32_t offset, uint32_t val) { mdp[offset / 4u] = val; }
++            void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
++            void pause() { IOSleep(1); }
++        } io{fDpuMdp};
++        IOLockLock(fDpuCtlLock);
++        const auto leftFmt = acer_blank::vig(0) + acer_blank::format;
++        const auto rightFmt = acer_blank::vig(1) + acer_blank::format;
++        bool held = !blank && (io.read(leftFmt) & io.read(rightFmt) & acer_blank::solid);
++        bool ok = fAcerBlank.change(io, blank);
++        const uint32_t left = io.read(leftFmt), right = io.read(rightFmt);
++        const uint32_t frame = io.read(fDpuIntfOff + 0xacu);
++        IOLockUnlock(fDpuCtlLock);
++        char info[140];
++        snprintf(info, sizeof(info), "active=%u held=%u ok=%u entries=%u exits=%u failures=%u fmt=%#x/%#x frame=%u",
++                 fAcerBlank.active, held, ok, fAcerBlank.entries, fAcerBlank.exits, fAcerBlank.failures, left, right, frame);
++        setProperty("AcerBlank", info);
++    };
+     if (!on) {
+         if (gX1EBrightnessRaw > 0u)
+             gX1EBrightnessSavedRaw = gX1EBrightnessRaw;
+@@ -6000,10 +6121,16 @@
+         }
+         if (fVBL) fVBL->cancelTimeout();
+         (void)x1eEdpSetRaw(0u, false);
++        fAcerLight.off(sleptMs());
++        standbyFill(true);
+     } else {
++        standbyFill(false);
+         fPrevVblTs = 0;
          fVBLDue = 0;
          fLastVSyncStamp = 0;
 +        // Frame count can advance during sleep while mach_absolute_time stops.
@@ -399,6 +478,20 @@
 +        fDpuRateWinStartFrame = 0;
          if (__atomic_load_n(&fDpuIrqActive, __ATOMIC_ACQUIRE) &&
              !__atomic_load_n(&fDpuIrqTripped, __ATOMIC_ACQUIRE) && fDpuMdp) {
+             fDpuMdp[0x18u / 4u] = (1u << 23);
+@@ -6014,9 +6141,9 @@
+         }
+         scheduleNextVBL();
+         const uint16_t wakeRaw = gX1EBrightnessSavedRaw > 0u ? gX1EBrightnessSavedRaw : 1024u;
+-        (void)x1eEdpSetRaw(wakeRaw, true);
+-        if (X1EBacklight *bl = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE))
+-            bl->setDisplayPower(true, wakeRaw);
++        if (!fAcerRates || !acer_pwm::requested || !fVBL ||
++            !fAcerLight.defer(sleptMs(), mach_absolute_time(), fSubmitted, wakeRaw))
++            restoreBacklight(wakeRaw);
+         if (fPccEnabled && fPccActive) {
+             applyPccLocked(true);
+         }
 @@ -6141,7 +6178,9 @@
  {
      const uint32_t totalStripes = fStripeWorkersRunning + 1u;
