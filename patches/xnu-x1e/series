@@ -44,3 +44,4 @@
 0045-x1e-honor-halt-on-shutdown-timeout.patch
 0046-x1e-acer-cpu-retention.patch
 0047-x1e-darwin-asm-barriers.patch
+0048-x1e-acer-cluster-idle.patch
