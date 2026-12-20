@@ -10,31 +10,66 @@ constexpr uint32_t ctlFlush = 0x15018, pipes = 3, solid = 1u << 22;
 constexpr uint32_t format = 0x30, color = 0x3c;
 constexpr uint32_t vig(unsigned n) { return 0x4000 + 0x2000 * n; }
 
-// The previous desktop can remain on the first few frames of the lock
-// animation. Keep PWM off until the compositor has a replacement. A quiet
-// desktop may not post any swap, so always release on the bounded deadline.
+// restore-mode repairs stale AppKit data by briefly requesting the other
+// refresh rate, without resizing the desktop. Keep scanning at 120 Hz if the
+// matching request follows promptly. A lone 60 Hz selection must still apply.
+struct WakeRefresh {
+    uint64_t dueMs = 0;
+    bool hold(uint64_t elapsedMs, bool sameSizeToLow)
+    {
+        if (!sameSizeToLow || elapsedMs > 2000) {
+            dueMs = 0;
+            return false;
+        }
+        if (!dueMs) dueMs = elapsedMs + 450;
+        return true;
+    }
+    bool due(uint64_t elapsedMs) const { return dueMs && elapsedMs >= dueMs; }
+};
+
+// A short sleep can show the lock wallpaper dissolving into the desktop.
+// Longer sleeps also animate the clock. Leave the panel dark for the
+// transition, then ramp its PWM. A quiet desktop may not submit anything.
 struct WakeLight {
     uint64_t sleepMs = 0, started = 0, submitted = 0;
-    uint32_t firstMs = UINT32_MAX;
+    uint32_t firstMs = UINT32_MAX, settleMs = 0, rampMs = 0;
     uint16_t raw = 0;
+    unsigned step = 0;
+    bool wasOff = false;
     void off(uint64_t slept)
     {
         sleepMs = slept;
+        wasOff = true;
+        started = 0;
         raw = 0;
     }
     bool defer(uint64_t slept, uint64_t now, uint64_t count, uint16_t saved)
     {
-        if (!saved || slept < sleepMs + 1000) return false;
         started = now;
+        raw = 0;
+        if (!wasOff || !saved || slept < sleepMs) return false;
+        wasOff = false;
+        // Even without system sleep the compositor replays an old surface,
+        // a black frame and the wallpaper before the desktop is ready.
+        const auto duration = slept - sleepMs;
+        settleMs = duration >= 60000 ? 980 : duration >= 1000 ? 540 : 330;
         submitted = count;
         firstMs = UINT32_MAX;
+        rampMs = step = 0;
         raw = saved;
         return true;
     }
     uint16_t tick(uint32_t elapsedMs, uint64_t count)
     {
+        if (!raw) return 0;
         if (count != submitted && firstMs == UINT32_MAX) firstMs = elapsedMs;
-        if (elapsedMs < 450 && (firstMs == UINT32_MAX || elapsedMs < firstMs + 180)) return 0;
+        if (!rampMs) {
+            if (elapsedMs < settleMs + 300 && (firstMs == UINT32_MAX || elapsedMs < firstMs + settleMs))
+                return 0;
+            rampMs = elapsedMs;
+        }
+        step = 1 + (elapsedMs - rampMs) / 16;
+        if (step < 10) return 0;
         const auto restore = raw;
         raw = 0;
         return restore;

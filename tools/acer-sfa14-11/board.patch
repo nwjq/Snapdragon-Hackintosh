@@ -19,7 +19,7 @@
 +static volatile uint8_t *gAcerHpd = nullptr;
  static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
  static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
-@@ -421,7 +424,17 @@
+@@ -421,7 +424,24 @@
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -34,6 +34,13 @@
 +    acer_edp::Panel fAcerEdp;
 +    acer_blank::Timing fAcerTimingGate;
 +    acer_blank::WakeLight fAcerLight;
++    acer_blank::WakeRefresh fAcerRefresh;
++    uint64_t acerWakeMs() const
++    {
++        uint64_t ns;
++        absolutetime_to_nanoseconds(mach_absolute_time() - fAcerLight.started, &ns);
++        return ns / 1000000u;
++    }
 +    void restoreBacklight(uint16_t raw);
      uint32_t fTimingCount;
      uint32_t fTimingHz[kMaxTimings];
@@ -395,7 +402,7 @@
      }
      if (fDpuCtlLock && !fPanel) {
          IOLockFree(fDpuCtlLock);
-@@ -5527,9 +5595,28 @@
+@@ -5527,9 +5595,34 @@
      display->vblTick(0);
  }
 
@@ -409,16 +416,22 @@
  void XnuDisplay::vblTick(uint64_t hwTs)
  {
      auto *display = this;
++    if (fAcerRefresh.dueMs && fDisplayOn && fAcerRefresh.due(acerWakeMs())) {
++        if (dpuHighHzState() != 2 || fAcerTiming >= fTimingCount ||
++            fTimingHz[fAcerTiming] != 60u || triggerDpuHighHzSwitch(false))
++            fAcerRefresh = {};
++    }
 +    if (fAcerLight.raw && fDisplayOn) {
-+        uint64_t ns;
-+        absolutetime_to_nanoseconds(mach_absolute_time() - fAcerLight.started, &ns);
-+        const auto ms = static_cast<uint32_t>(ns / 1000000u);
++        const auto ms = static_cast<uint32_t>(acerWakeMs());
++        const auto prev = fAcerLight.step;
 +        if (auto raw = fAcerLight.tick(ms, fSubmitted)) {
 +            restoreBacklight(raw);
-+            char info[100];
-+            snprintf(info, sizeof(info), "ms=%u first=%u swaps=%llu raw=%u",
-+                     ms, fAcerLight.firstMs, fSubmitted - fAcerLight.submitted, raw);
++            char info[120];
++            snprintf(info, sizeof(info), "ms=%u first=%u swaps=%llu raw=%u ramp=%u",
++                     ms, fAcerLight.firstMs, fSubmitted - fAcerLight.submitted, raw, fAcerLight.rampMs);
 +            setProperty("AcerWakeLight", info);
++        } else if (prev != fAcerLight.step) {
++            acer_pwm::ramp(fAcerLight.raw, fAcerLight.step);
 +        }
 +    }
      const uint32_t tickHz = (display->fRefreshHz >= 30 && display->fRefreshHz <= 240) ? display->fRefreshHz : 60;
@@ -510,11 +523,12 @@
      if (!on) {
          if (gX1EBrightnessRaw > 0u)
              gX1EBrightnessSavedRaw = gX1EBrightnessRaw;
-@@ -6000,10 +6121,21 @@
+@@ -6000,10 +6121,22 @@
          }
          if (fVBL) fVBL->cancelTimeout();
          (void)x1eEdpSetRaw(0u, false);
 +        fAcerLight.off(sleptMs());
++        fAcerRefresh = {};
 +        standbyFill(true);
 +        if (fAcerBlank.active && !gX1EBrightnessRaw && acer_pwm::requested)
 +            fAcerEdp.setSleep(this, gX1EEdpAuxLock, true);
@@ -1115,13 +1129,18 @@
 +    return row < fDpuHeight ? row : fDpuHeight;
  }
 
-@@ -9626,5 +9790,5 @@
+@@ -9626,7 +9790,10 @@
          return false;
      }
 -    const uint32_t target = fDpuVStart + static_cast<uint32_t>(fVideo.v_height);   // first line after the active area
 +    const uint32_t target = fDpuVStart + fDpuHeight;   // first line after the active area
      uint32_t lines = (target + fDpuVTotal - line) % fDpuVTotal;
      if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
+         lines += fDpuVTotal;
++    // For a transient 60 Hz request deliver every other 120 Hz blank.
++    if (fAcerRefresh.dueMs && fRefreshHz == 60u)
++        lines += fDpuVTotal;
+     *due = now + period * lines / fDpuVTotal;
 @@ -9639,11 +9803,21 @@
      if (!fDpuVsyncActive || !fDpuMdp || dirtyY0 > dirtyY1)
          return;
@@ -1288,7 +1307,7 @@
      uint32_t hz = fTimingHz[timingID - kTimingID];
      if (fPanel) {
          if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) return kIOReturnNotReady;
-@@ -10442,16 +10651,16 @@
+@@ -10442,16 +10651,21 @@
              const IOReturn result = switchExternalRate(hz);
              if (result != kIOReturnSuccess) return result;
          }
@@ -1306,7 +1325,13 @@
 +            return kIOReturnNotReady;
 +        }
 +        const bool needSwitch = (hz == 120u && curState != 2) || (hz == 60u && curState == 2);
-         if (needSwitch) {
++        const bool hold = fAcerRates && fDisplayOn && fAcerLight.started && fVBL &&
++            fAcerRefresh.hold(acerWakeMs(), needSwitch && hz == 60u &&
++                              (timingID - kTimingID) / fAcerRates == fAcerViewport);
+-        if (needSwitch) {
++        if (hold)
++            IOLog("AcerDisplay: pacing wake refresh %u at %llu ms\n", timingID, acerWakeMs());
++        if (needSwitch && !hold) {
              IOLog("[x1e-g5-6] set_digital_out_mode(%u Hz, timing %u) triggering hardware switch\n", hz, timingID);
 -            triggerDpu90HzSwitch(hz == 90u);
 +            if (!triggerDpuHighHzSwitch(hz == 120u)) return kIOReturnBusy;

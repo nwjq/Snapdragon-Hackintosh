@@ -43,6 +43,8 @@ c=cc.index('uint32_t XnuDisplay::dpuActiveRow(')
 d=cc.index('void XnuDisplay::waitDpuSafeBeam(',c)
 test = """struct XnuDisplay {
     bool fDpuPll = true;
+    uint32_t fRefreshHz = 0;
+    struct { uint64_t dueMs = 0; } fAcerRefresh;
     uint32_t fDpuHeight = 1600, fDpuVTotal = 0, fDpuVStart = 0;
     uint32_t fDpuPllTicks = 0, fDpuPllBadReads = 0;
     uint32_t fDpuIntfOff = 0, kIntfLineCount = 0, line = 0;
@@ -59,6 +61,7 @@ void testVBL() {
     XnuDisplay d;
     for (unsigned hz = 60; hz <= 120; hz += 60) {
         const unsigned total = 198000 / hz;
+        d.fRefreshHz = hz;
         d.timing(total, total - 1600);
         assert(d.fDpuVTotal == total && d.fDpuVStart == total - 1600);
         uint64_t due = 0;
@@ -68,6 +71,14 @@ void testVBL() {
             // Measure time in physical scan lines. The target must wrap at line zero.
             assert(d.dpuNextVBL(d.line, total, &due));
             assert(due == (total - d.line < total / 4 ? 2 * total : total));
+            if (hz == 120) {
+                const uint64_t original = due;
+                d.fRefreshHz = 60;
+                d.fAcerRefresh.dueMs = 1;
+                assert(d.dpuNextVBL(d.line, total, &due) && due == original + total);
+                d.fRefreshHz = 120;
+                d.fAcerRefresh.dueMs = 0;
+            }
         }
         assert(!d.dpuNextVBL(total, total, &due));
     }

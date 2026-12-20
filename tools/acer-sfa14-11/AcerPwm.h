@@ -19,6 +19,15 @@ constexpr uint16_t duty(uint16_t raw, bool awake)
     return !awake ? 511 : raw >= kMax ? 0 : (uint16_t)(((kMax - raw) * 499u + kMax / 2u) / kMax);
 }
 
+// Inverted PWM, ten steps from black. Do not change the user's slider.
+constexpr uint16_t rampDuty(uint16_t raw, unsigned step)
+{
+    const unsigned end = duty(raw, true);
+    if (step >= 10) return end;
+    const unsigned weight = step * step * (30u - 2u * step);
+    return (uint16_t)(511u - ((511u - end) * weight + 500u) / 1000u);
+}
+
 constexpr bool matches(uint32_t mapping, uint32_t owner, uint16_t peripheral)
 {
     return ((mapping >> 8) & 0xfffu) == peripheral && !(owner & 7u);
@@ -126,6 +135,27 @@ static bool initialize()
     return true;
 }
 
+static bool programLocked(uint16_t target, bool awake)
+{
+    bool ok = setDuty(target);
+    if (!awake || (restoreSource && ok)) {
+        uint16_t actual = 0;
+        const uint8_t source = sourceForPower(awake);
+        bool switched = put(pin, 0x44, source) && get(pin, 0x44, actual) && actual == source;
+        restoreSource = !awake || !switched;
+        ok = ok && switched;
+    }
+    return ok;
+}
+
+static void ramp(uint16_t raw, unsigned step)
+{
+    if (!ready || !gX1EEdpAuxLock) return;
+    IOLockLock(gX1EEdpAuxLock);
+    (void)programLocked(rampDuty(raw, step), true);
+    IOLockUnlock(gX1EEdpAuxLock);
+}
+
 static int apply(XnuDisplay *display, uint16_t raw, bool awake)
 {
     if (!ready || !gX1EEdpAuxLock) return ENODEV;
@@ -133,16 +163,7 @@ static int apply(XnuDisplay *display, uint16_t raw, bool awake)
     const unsigned pct = (raw * 100u + kMax / 2u) / kMax;
     const uint16_t target = duty(raw, awake);
     IOLockLock(gX1EEdpAuxLock);
-    bool ok = setDuty(target);
-    if (!awake || restoreSource) {
-        // Program duty before reconnecting PWM. Retry on the next update
-        // if either the source write or its readback failed on wake.
-        uint16_t actual = 0;
-        const uint8_t source = sourceForPower(awake);
-        bool switched = put(pin, 0x44, source) && get(pin, 0x44, actual) && actual == source;
-        restoreSource = !awake || !switched;
-        ok = ok && switched;
-    }
+    bool ok = programLocked(target, awake);
     if (ok) {
         gX1EBrightnessRaw = raw;
         __atomic_store_n(&gX1EBrightnessPct, (int)pct, __ATOMIC_RELEASE);

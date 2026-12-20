@@ -71,20 +71,39 @@ static void checkTiming()
 int main()
 {
     checkTiming();
+    WakeRefresh refresh;
+    assert(!refresh.hold(10, false));
+    assert(refresh.hold(470, true) && !refresh.due(571));
+    assert(!refresh.hold(520, false) && !refresh.due(701)); // paired 120 Hz
+    assert(refresh.hold(600, true) && refresh.hold(770, true));
+    assert(!refresh.due(1049) && refresh.due(1050)); // explicit 60 Hz
+    assert(!refresh.hold(2001, true) && !refresh.due(3000));
     WakeLight light;
+    assert(!light.defer(0, 1, 0, 221)); // initial boot
     light.off(10000);
-    assert(!light.defer(10001, 20, 7, 221)); // display only
+    assert(light.defer(10001, 20, 7, 221)); // display only
+    assert(!light.tick(10, 8) && !light.tick(339, 9) && !light.step);
+    assert(!light.tick(340, 10) && light.step == 1);
+    assert(light.tick(485, 14) == 221);
+    light.off(10000);
     assert(!light.defer(9999, 20, 7, 221));
     assert(light.defer(70000, 20, 7, 221));
     assert(!light.tick(4, 7));
     assert(!light.tick(50, 8));
-    assert(!light.tick(229, 9));
-    assert(light.tick(230, 10) == 221 && !light.tick(231, 11));
+    assert(!light.tick(1029, 9) && !light.step);
+    assert(!light.tick(1030, 10) && light.step == 1);
+    assert(light.tick(1174, 10) == 221 && !light.tick(1190, 11));
+    light.off(10000);
     assert(light.defer(70000, 30, 7, 222));
-    assert(!light.tick(449, 7) && light.tick(450, 7) == 222);
-    assert(light.defer(70000, 40, 7, 223));
+    assert(!light.tick(1279, 7) && !light.step);
+    assert(!light.tick(1280, 7) && light.tick(1424, 7) == 222);
+    light.off(10000);
+    assert(light.defer(24000, 40, 7, 223));
+    assert(!light.tick(10, 8) && !light.tick(549, 9) && !light.step);
+    assert(!light.tick(550, 9) && light.step == 1);
+    assert(!light.tick(630, 9) && light.step == 6);
     light.off(70000);
-    assert(!light.tick(500, 8)); // screen turned off again
+    assert(!light.started && !light.tick(800, 8)); // screen turned off mid-ramp
     State s;
     Display d;
     assert(s.change(d, true) && s.change(d, true) && d.flushes == 1);
