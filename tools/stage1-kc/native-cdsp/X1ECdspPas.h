@@ -412,10 +412,21 @@ static bool lookupRails()
     return ok;
 }
 
-static int rpmhSendLocked(const uint32_t *addrs, const uint32_t *vals, unsigned count, bool *outDone = nullptr)
+static int rpmhSendLocked(const uint32_t *addrs, uint32_t *vals, unsigned count, bool *outDone = nullptr)
 {
     if (!gRscW.va || count == 0u || count > 4u) return -22;
     X1ERpmhLockGuard rpmhGuard;
+    // APPS RSC replaces each address's previous vote. VPU firmware stays
+    // resident between sessions, even when vpuActiveCount is zero.
+    if (rpmhGuard.locked && gMx.address) {
+        const uint32_t floor = rpmhGuard.shared->vpuMxcFloor;
+        for (unsigned i = 0; i < count; ++i) {
+            if (addrs[i] == gMx.address && vals[i] < floor) {
+                IOLog("[x1e-cdsp] preserve video mxc=%u on handover\n", floor);
+                vals[i] = floor;
+            }
+        }
+    }
     const QcomRscLayout layout = qcom_rsc_layout(gRscW.rd32(0));
     constexpr unsigned kTcs = 1u;
     const uint32_t irqBit = 1u << kTcs;
@@ -445,7 +456,7 @@ static int voteRails(uint32_t cxLvl, uint32_t mxLvl, uint32_t nspLvl)
 {
     if (!gRscW.va || !lookupRails()) return -2;
     const uint32_t addrs[3] = { gCx.address, gMx.address, gNsp.address };
-    const uint32_t vals[3]  = { cxLvl, mxLvl, nspLvl };
+    uint32_t vals[3] = { cxLvl, mxLvl, nspLvl };
     bool done = false;
     const int rc = rpmhSendLocked(addrs, vals, 3u, &done);
     gPas.voteDone = done ? 1u : 0u;

@@ -49,6 +49,8 @@ struct X1EPlatformShared {
 
     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
     volatile uint32_t cdspActiveCount;
+    // Protected by rpmhLock. Occupies the old padding before the pointer.
+    uint32_t vpuMxcFloor;
     IOLock *rpmhLock;
 };
 

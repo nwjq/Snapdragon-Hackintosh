@@ -540,6 +540,9 @@ static bool voteRpmhVideoRails(bool enable)
         return false;
     }
 
+    // CDSP uses the same APPS RSC TCS. Serialize the vote and publication
+    // of the floor so a simultaneous handover cannot drop the video rail.
+    X1ERpmhLockGuard rpmhGuard;
     constexpr unsigned kTcs = 1u;
     const QcomRscLayout layout = qcom_rsc_layout(rscW.rd32(0x00u));
 
@@ -551,6 +554,8 @@ static bool voteRpmhVideoRails(bool enable)
     if (hasMmcx) { addrs[cnt] = mmcx.address; vals[cnt] = enable ? mmcxIdx : 0u; ++cnt; }
     if (cnt > 0u) {
         railDone = sendRpmhActiveBatch(rscW, layout, kTcs, addrs, vals, cnt);
+        if (railDone && hasMxc && rpmhGuard.locked)
+            rpmhGuard.shared->vpuMxcFloor = mxcIdx;
     }
 
     /* BCM MM1 TCS vote: commit (bit 30) | valid (bit 29) | x=16 (bits 27:14) | y=0x41 (BIT(0) enable_mask + BW) */
