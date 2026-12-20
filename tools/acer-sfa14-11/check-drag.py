@@ -56,12 +56,17 @@ def measure(paths, trim=0):
                     for a, b in zip(rows, rows[1:]))
     if not any(r['hw_frame'] for r in rows):
         raise ValueError('没有面板帧计数')
+    # Count hardware refreshes with no new submission. These can be
+    # intentional when the window moves less than a point in one period.
+    span = sum(delta * count for delta, count in steps.items())
+    empty = sum((delta - 1) * count for delta, count in steps.items() if delta > 1)
     if trim:
         print(f"首尾各裁 {trim:g} 秒，保留 {(times[-1]-times[0])/1e9:.3f} 秒，", end="")
     print(f"{hz} Hz，直接翻帧 {sum(r['flipped'] for r in rows)}/{len(rows)}，"
           f"每秒更新 {1000/statistics.mean(dt):.2f} 次，"
           f"间隔中位数 {statistics.median(dt):.3f} ms，P95 {dt[int(.95*len(dt))]:.3f} ms，"
-          f"跨刷新周期分布 {dict(sorted(steps.items()))}")
+          f"跨刷新周期分布 {dict(sorted(steps.items()))}，"
+          f"中间无新提交的周期 {empty}/{span}，同周期额外提交 {steps[0]}")
 
 
 if __name__ == '__main__':

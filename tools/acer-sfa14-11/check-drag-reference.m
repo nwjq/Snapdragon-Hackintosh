@@ -80,7 +80,8 @@ static bool measure(CGWindowID window, int rate) {
     }
     double start = now(), elapsed, first = 0, last = 0, prevPointer = 0, prevWindow = 0;
     double firstDrag = 0, lastDrag = 0;
-    unsigned sent = 0, samples = 0, moves = 0, drags = 0;
+    unsigned sent = 0, samples = 0, moves = 0, drags = 0, singlePoint = 0;
+    double pointerTravel = 0, windowTravel = 0;
     bool interrupted = false;
     while ((elapsed = now() - start) < 8)
         @autoreleasepool {
@@ -103,8 +104,15 @@ static bool measure(CGWindowID window, int rate) {
             double wx = current.origin.x, time = now() - start;
             if (time >= .5 && time < 7.5) {
                 if (samples) {
+                    // The pointer has fractional coordinates. A title bar moving
+                    // by whole points may not need a new frame on every VBL.
+                    // Sum absolute deltas so reversing direction does not cancel.
+                    pointerTravel += fabs(px - prevPointer);
                     moves += px != prevPointer;
                     if (wx != prevWindow) {
+                        double distance = fabs(wx - prevWindow);
+                        windowTravel += distance;
+                        singlePoint += distance == 1;
                         if (!drags++)
                             firstDrag = time;
                         lastDrag = time;
@@ -125,11 +133,14 @@ static bool measure(CGWindowID window, int rate) {
         CGWarpMouseCursorPosition(saved);
     if (interrupted || elapsed < 8 || last - first < 6.9 || lastDrag - firstDrag < 6.5)
         return false;
-    printf("source=%s samples=%u seconds=%.3f pointer/s=%.2f window/s=%.2f\n",
+    double duration = last - first;
+    printf("source=%s samples=%u seconds=%.3f pointer/s=%.2f window/s=%.2f "
+           "pointer_pt/s=%.2f window_pt/s=%.2f one_pt=%u/%u\n",
            rate == 125   ? "125"
            : rate == 240 ? "240"
                          : "usb",
-           samples, last - first, moves / (last - first), drags / (last - first));
+           samples, duration, moves / duration, drags / duration,
+           pointerTravel / duration, windowTravel / duration, singlePoint, drags);
     return true;
 }
 
