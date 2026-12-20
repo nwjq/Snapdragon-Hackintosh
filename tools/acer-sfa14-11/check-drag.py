@@ -13,7 +13,21 @@ parse = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                             'perf-suite/ui_smoothness_6layer.py'))['parse_ftrace_plist']
 
 
-def measure(paths, trim=0):
+def report_timing(rows, steps):
+    # hw_frame is read after programming the flip. Compare the arrival
+    # times of those same swaps separately from their time in the driver.
+    for name, delayed in (("跨一周期", False), ("跨多周期", True)):
+        pairs = [(a, b) for a, b, n in zip(rows, rows[1:], steps)
+                 if n and (n > 1) == delayed]
+        if not pairs:
+            continue
+        arrivals = [(b['submit_ns'] - a['submit_ns']) / 1e6 for a, b in pairs]
+        latency = [b['present_us'] / 1000 for _, b in pairs]
+        print(f"{name} {len(pairs)} 组，提交间隔中位数 {statistics.median(arrivals):.3f} ms，"
+              f"后一帧驱动耗时中位数 {statistics.median(latency):.3f} ms")
+
+
+def measure(paths, trim=0, timing=False):
     if not math.isfinite(trim) or trim < 0:
         raise ValueError("裁剪秒数须为非负有限值")
     frames = {}
@@ -52,10 +66,13 @@ def measure(paths, trim=0):
         if len(rows) < 2:
             raise ValueError('裁剪后不足两帧')
     dt = sorted((b-a)/1e6 for a, b in zip(times, times[1:]))
-    steps = Counter((b['hw_frame']-a['hw_frame']) & 0xffffffff
-                    for a, b in zip(rows, rows[1:]))
+    deltas = [(b['hw_frame'] - a['hw_frame']) & 0xffffffff
+              for a, b in zip(rows, rows[1:])]
+    steps = Counter(deltas)
     if not any(r['hw_frame'] for r in rows):
         raise ValueError('没有面板帧计数')
+    if any(n >= 0x80000000 for n in steps):
+        raise ValueError('面板帧计数倒退')
     # Count hardware refreshes with no new submission. These can be
     # intentional when the window moves less than a point in one period.
     span = sum(delta * count for delta, count in steps.items())
@@ -67,6 +84,8 @@ def measure(paths, trim=0):
           f"间隔中位数 {statistics.median(dt):.3f} ms，P95 {dt[int(.95*len(dt))]:.3f} ms，"
           f"跨刷新周期分布 {dict(sorted(steps.items()))}，"
           f"中间无新提交的周期 {empty}/{span}，同周期额外提交 {steps[0]}")
+    if timing:
+        report_timing(rows, deltas)
 
 
 if __name__ == '__main__':
@@ -74,8 +93,10 @@ if __name__ == '__main__':
     parser.add_argument('paths', type=Path, nargs='+')
     parser.add_argument('--trim', type=float, default=0,
                         help='从首尾各去除指定秒数，默认保留完整的拖动区间')
+    parser.add_argument('--timing', action='store_true',
+                        help='对比连续刷新和跨过刷新周期时的提交节奏及驱动耗时')
     args = parser.parse_args()
     try:
-        measure(args.paths, args.trim)
+        measure(args.paths, args.trim, args.timing)
     except (ValueError, OSError) as err:
         sys.exit(str(err))
