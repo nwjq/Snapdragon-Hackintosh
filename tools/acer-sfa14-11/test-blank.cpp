@@ -29,8 +29,48 @@ struct Display {
     }
 };
 
+struct Pipe {
+    unsigned te = 1, count = 1300, ms = 0;
+    bool busy = false, ignoreOff = false, stalled = false;
+    bool idle() const { return !busy; }
+    uint32_t engine() const { return te; }
+    void engine(uint32_t value) { if (value || !ignoreOff) te = value; }
+    uint32_t frame() const { return count; }
+    void pause() { if (++ms % 17 == 0 && te && !stalled) ++count; }
+};
+
+static void checkTiming()
+{
+    Timing t;
+    Pipe p;
+    p.busy = true;
+    t.set(p, true);
+    assert(!t.stopped && p.te);
+    p.busy = false;
+    t.set(p, true);
+    t.set(p, true);
+    for (int i = 0; i < 1700; ++i) p.pause();
+    assert(t.stopped && !p.te && p.count == t.stopFrame);
+    t.set(p, false);
+    t.set(p, false);
+    assert(p.te && !t.stopped && t.stops == 1 && t.starts == 1);
+    assert(t.restartFrame == t.stopFrame && p.count == t.stopFrame + 1);
+    p.stalled = true;
+    t.set(p, true);
+    const auto start = p.ms;
+    t.set(p, false);
+    assert(p.ms - start == 42 && t.faults == 1 && !t.stopped && p.te);
+    t.set(p, true);
+    assert(!t.stopped && p.te);
+    Timing refused;
+    p.ignoreOff = true;
+    refused.set(p, true);
+    assert(p.te && !refused.stopped && refused.faults == 1);
+}
+
 int main()
 {
+    checkTiming();
     WakeLight light;
     light.off(10000);
     assert(!light.defer(10001, 20, 7, 221)); // display only

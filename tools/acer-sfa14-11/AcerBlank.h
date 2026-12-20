@@ -41,6 +41,41 @@ struct WakeLight {
     }
 };
 
+// Called under the CTL lock, with VBL callbacks cancelled. Gate only the
+// internal pipe after the sink and main link have both gone to sleep.
+struct Timing {
+    bool stopped = false;
+    uint32_t stopFrame = 0, restartFrame = 0;
+    unsigned stops = 0, starts = 0, faults = 0;
+    template<class IO> void set(IO &io, bool stop)
+    {
+        if (stopped == stop) return;
+        if (stop) {
+            if (faults || !io.idle() || io.engine() != 1) return;
+            io.engine(0);
+            if (io.engine() != 0) {
+                io.engine(1);
+                ++faults;
+                return;
+            }
+            stopped = true;
+            ++stops;
+            stopFrame = io.frame();
+        } else {
+            restartFrame = io.frame();
+            io.engine(1);
+            for (unsigned i = 0; i < 42 && io.frame() == restartFrame; ++i) io.pause();
+            if (io.engine() != 1 || io.frame() == restartFrame) {
+                ++faults;
+                io.engine(1);
+            } else {
+                ++starts;
+            }
+            stopped = false;
+        }
+    }
+};
+
 struct State {
     bool active = false;
     uint32_t saved[2] = {};

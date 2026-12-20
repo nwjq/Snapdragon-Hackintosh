@@ -19,7 +19,7 @@
 +static volatile uint8_t *gAcerHpd = nullptr;
  static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
  static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
-@@ -421,7 +424,16 @@
+@@ -421,7 +424,17 @@
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -32,6 +32,7 @@
 +    uint64_t fAcerWakeTime = 0;
 +    acer_blank::State fAcerBlank;
 +    acer_edp::Panel fAcerEdp;
++    acer_blank::Timing fAcerTimingGate;
 +    acer_blank::WakeLight fAcerLight;
 +    void restoreBacklight(uint16_t raw);
      uint32_t fTimingCount;
@@ -426,7 +427,7 @@
      bool on = sysPwr && apiPwr;
      if (on == fDisplayOn)
          return kIOReturnSuccess;
-@@ -5989,6 +6079,37 @@
+@@ -5989,6 +6079,62 @@
      if (X1EPlatformShared *shared = x1ePlatformShared())
          __atomic_store_n(&shared->displayOff, on ? 0u : 1u, __ATOMIC_RELEASE);
      IOLog("XnuDisplay: display %s\n", on ? "on" : "off");
@@ -435,6 +436,31 @@
 +        uint64_t ns;
 +        absolutetime_to_nanoseconds(mach_continuous_time() - now, &ns);
 +        return ns / 1000000;
++    };
++    auto panelTiming = [&](bool stop) {
++        if (!fDpuMdp || !fDpuCtlLock || !fDpuIntfOff) return;
++        if (stop ? (!fAcerEdp.session.off || fAcerEdp.session.errors) : !fAcerTimingGate.stopped) return;
++        struct IO {
++            volatile uint32_t *base;
++            uint32_t intf;
++            bool idle() const { return !base[acer_blank::ctlFlush / 4u]; }
++            uint32_t frame() const { return base[(intf + 0xacu) / 4u]; }
++            uint32_t engine() const { return base[intf / 4u]; }
++            void engine(uint32_t value) {
++                base[intf / 4u] = value;
++                __asm__ volatile("dsb sy" ::: "memory");
++            }
++            void pause() { IOSleep(1); }
++        } io{fDpuMdp, fDpuIntfOff};
++        IOLockLock(fDpuCtlLock);
++        auto &s = fAcerTimingGate;
++        s.set(io, stop);
++        uint32_t engine = io.engine(), frame = io.frame();
++        IOLockUnlock(fDpuCtlLock);
++        char info[140];
++        snprintf(info, sizeof(info), "en=%u stops=%u starts=%u faults=%u stop=%u before=%u now=%u",
++                 engine, s.stops, s.starts, s.faults, s.stopFrame, s.restartFrame, frame);
++        setProperty("AcerTimingGate", info);
 +    };
 +    auto standbyFill = [&](bool blank) {
 +        if (!fDpuMdp || !fDpuCtlLock) return;
@@ -464,7 +490,7 @@
      if (!on) {
          if (gX1EBrightnessRaw > 0u)
              gX1EBrightnessSavedRaw = gX1EBrightnessRaw;
-@@ -6000,10 +6121,19 @@
+@@ -6000,10 +6121,21 @@
          }
          if (fVBL) fVBL->cancelTimeout();
          (void)x1eEdpSetRaw(0u, false);
@@ -472,7 +498,9 @@
 +        standbyFill(true);
 +        if (fAcerBlank.active && !gX1EBrightnessRaw && acer_pwm::requested)
 +            fAcerEdp.setSleep(this, gX1EEdpAuxLock, true);
++        panelTiming(true);
      } else {
++        panelTiming(false);
 +        fAcerEdp.setSleep(this, gX1EEdpAuxLock, false);
 +        standbyFill(false);
          fPrevVblTs = 0;
