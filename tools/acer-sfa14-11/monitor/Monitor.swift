@@ -16,6 +16,15 @@ func formatted(_ v: Double, _ digits: Int = 1) -> String {
 func pct(_ v: Double, _ digits: Int = 0) -> String {
     v < 0 ? "—" : formatted(v, digits) + "%"
 }
+func coolingName(_ id: Int32) -> String? {
+    switch id {
+    case 1: "节能"
+    case 2, 3: "均衡"
+    case 4, 5: "性能"
+    case 6, 7: "高性能"
+    default: nil
+    }
+}
 func bytes(_ v: UInt64) -> String {
     if v == UInt64.max { return "—" }
     if v == 0 { return "0 MB" }
@@ -124,6 +133,7 @@ final class Monitor: ObservableObject {
             }.joined(separator: " · "),
             "GPU \(formatted(Double(m.megahertz), 0)) MHz \(pct(m.gpu, 1)) \(formatted(m.gpuTemp)) °C",
             "SoC \(formatted(m.soc)) °C，风扇 \(formatted(Double(m.fan), 0)) RPM",
+            coolingName(m.cooling).map { "散热策略 \($0)（EC \(m.cooling)）" } ?? "散热策略未读到",
             "内存 \(bytes(m.inUse)) / \(bytes(m.ram))，已压缩 \(bytes(m.compressed))，已交换 \(bytes(m.swapped))",
             "电量 \(pct(Double(m.battery)))，当前停充阈值 \(pct(Double(m.charge)))"
         ]
@@ -381,7 +391,14 @@ struct Panel: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 Divider().frame(height: 39).opacity(0.65)
                 VStack(alignment: .leading, spacing: 5) {
-                    Label("风扇转速", systemImage: "fan").font(label).foregroundStyle(muted)
+                    HStack(spacing: 6) {
+                        Label("风扇转速", systemImage: "fan").font(label).foregroundStyle(muted)
+                        if let profile = coolingName(r.cooling) {
+                            Text("EC " + profile).font(detail)
+                                .foregroundStyle(r.cooling == 1 ? mint : muted)
+                                .help("固件回读的散热档位 \(r.cooling)。风扇随温度自动起停")
+                        }
+                    }.lineLimit(1)
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(formatted(Double(r.fan), 0)).font(.system(size: 23, weight: .semibold, design: .rounded))
                         Text("RPM").font(label).foregroundStyle(muted)

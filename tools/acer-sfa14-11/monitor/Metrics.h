@@ -17,7 +17,7 @@ typedef struct {
 typedef struct {
     double time, cpu, work, soc, gpu, gpuTemp;
     AcerCluster c0, c1, c2;
-    int mode, megahertz, asleep, fan, throttle;
+    int mode, megahertz, asleep, fan, cooling, throttle;
     uint64_t ram, inUse, compressed, swapped;
     int pressure, charge, battery, connected;
 } AcerReading;

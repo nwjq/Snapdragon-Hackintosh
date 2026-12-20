@@ -123,6 +123,7 @@ AcerReading acerRead(AcerSampler *s) {
                      .charge = -1, .battery = -1, .connected = -1, .swapped = UINT64_MAX};
     cpuSample(s, &r, consecutive);
     r.mode = integer("debug.x1e_power_mode");
+    r.cooling = integer("debug.x1e_acer_profile");
     char buf[512];
     if (stringValue("debug.x1e_gpu_slumber_stats", buf, sizeof(buf))) {
         r.megahertz = number(buf, "cur_mhz");
