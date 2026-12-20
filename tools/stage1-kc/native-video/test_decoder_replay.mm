@@ -18,7 +18,7 @@ enum class Failure { Submit, Poll, Idle, Repeated, Late, Generic, Busy, Reopen, 
 struct Mock : x1e_vt_dec::IDecBridge {
     Failure failure;
     uint8_t uuid[16]{};
-    x1e_vt_dec::DecoderSession session{7, 1, uuid, cc("avc1"), *this};
+    x1e_vt_dec::DecoderSession session;
     X1EVtVpuDecOpenReq config{};
     uint32_t opens = 0, closes = 0, outputs = 0, cancels = 0, busy = 0;
     int32_t finish = 1;
@@ -26,7 +26,7 @@ struct Mock : x1e_vt_dec::IDecBridge {
     std::atomic<bool> ready{false}, done{false}, reopened{false};
     std::deque<uint64_t> submitted;
     std::vector<uint8_t> initial;
-    explicit Mock(Failure f) : failure(f) {}
+    explicit Mock(Failure f, uint32_t codec = cc("avc1")) : failure(f), session(7, 1, uuid, codec, *this) {}
 
     void send(WireBuilder w) {
         WireHeader h{};
@@ -163,6 +163,75 @@ struct Mock : x1e_vt_dec::IDecBridge {
         else assert(cancels && finish == x1e_vt_dec::kVtInvCancelled);
     }
 };
+
+// AVPlayer finishes a DoNotOutput sample before playback. A subsequent
+// temporal unit produces two hidden references and one visible picture.
+struct Av1Playback : Mock {
+    Av1Playback() : Mock(Failure::Busy, cc("av01")) {}
+    unsigned polls = 0, visible = 0;
+    int decSubmit(uint32_t, const uint8_t *, uint32_t, uint64_t token) override {
+        if (!ready) return 0;
+        submitted.push_back(token);
+        polls = 0;
+        return 1;
+    }
+    int decPoll(uint32_t, X1EVtVpuDecPollResp &ev, uint32_t) override {
+        if (submitted.empty() || ++polls == 1) return 0;
+        ev.token = submitted.front();
+        if (ev.token == 2 && polls <= 3) {
+            ev.pic_type = X1E_VPU_DEC_PIC_NOSHOW;
+            ev.raw_idx = UINT32_MAX;
+            ev.flags = X1E_VPU_DEC_POLL_DROPPED;
+        } else {
+            ev.raw_idx = 1;
+            submitted.pop_front();
+        }
+        return 1;
+    }
+    bool decDrain(uint32_t, bool) override {
+        assert(outputs > 0); // No drain between priming and its completion.
+        return true;
+    }
+    bool decEmit(uint32_t, uint32_t surface, uint32_t, uint32_t) override {
+        assert(surface == (outputs ? 8u : 0u));
+        if (surface) ++visible;
+        return true;
+    }
+    void run() {
+        AtomVec fmt;
+        fmt.begin(cc("av01"));
+        fmt.buf.resize(86);
+        put32(fmt.buf.data() + 32, (1920u << 16) | 1080u);
+        const uint8_t av1c[] = {0x81, 8, 0x0c, 0};
+        fmt.atom(cc("av1C"), av1c, sizeof(av1c));
+        fmt.end(0);
+        WireBuilder start(cc("dsta"), 0, uuid, 10);
+        start.addPara(cc(",fds"), cc("=fds"), fmt.buf.data(), fmt.buf.size());
+        send(start);
+        for (int token : {1, 2}) {
+            ready = false;
+            done = false;
+            // Only OBU framing is parsed by the daemon.
+            const uint8_t data[] = {0x32, 1, 0, 0x32, 1, 0, 0x1a, 1, 0};
+            AtomVec sample;
+            sample.begin(cc("sbuf"));
+            sample.atom(cc("sdat"), data, token == 1 ? 3 : sizeof(data));
+            sample.end(0);
+            WireBuilder frame(cc("dfrm"), 0, uuid, token);
+            frame.s64(cc(",frm"), token);
+            frame.u32(cc(",dfl"), token == 1 ? 0xbu : 9u);
+            frame.sampleChunk(cc(",sbf"), sample.buf.data(), sample.buf.size());
+            send(frame);
+            send(WireBuilder(cc("dfin"), 0, uuid, 10 + token));
+            ready = true;
+            for (int i = 0; i < 2000 && !done; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            assert(done && !finish && replies[token] == 1 && outputs == unsigned(token));
+        }
+        session.stopSession();
+        assert(visible == 1 && !cancels && closes == 1);
+    }
+};
 }
 int main() {
     @autoreleasepool {
@@ -170,6 +239,7 @@ int main() {
                           Failure::Late, Failure::Generic, Failure::Busy, Failure::Reopen, Failure::Invalidate}) {
             Mock(f).run();
         }
-        puts("PASS replay, async credits, sync completion, cancellation, no retry after output");
+        Av1Playback().run();
+        puts("PASS replay, credits, completion, cancellation, AV1 priming and hidden references");
     }
 }
