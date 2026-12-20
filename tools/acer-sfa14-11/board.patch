@@ -191,11 +191,12 @@
 +    const uint32_t bus = link->portIndex == 0 ? displayUsbBus(0) : 0;
      const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
          !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
-@@ -4511,4 +4525,26 @@
+@@ -4511,4 +4525,27 @@
  }
 
 +#include "AcerEc.h"
 +#include "AcerVideoSleep.h"
++#include "AcerDspSleep.h"
 +
 +static void acerEcStandby(bool enter)
 +{
@@ -218,14 +219,15 @@
 +
  static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
                                            void *messageArgument, vm_size_t)
-@@ -4529,4 +4565,6 @@
+@@ -4529,4 +4566,7 @@
                  gpuFn();
          }
 +        acerVideoStandby(true);
 +        acerEcStandby(true);
++        acerDspStandby(true);
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          if (gX1ECpuFreqReady)
-@@ -4536,5 +4574,11 @@
+@@ -4536,5 +4576,12 @@
          return kIOReturnSuccess;
      }
 +    case kIOMessageSystemWillNotSleep:
@@ -233,11 +235,12 @@
 +        acerVideoStandby(false);
 +        return kIOReturnSuccess;
      case kIOMessageSystemWillPowerOn: {
++        acerDspStandby(false);
 +        acerEcStandby(false);
 +        acerVideoStandby(false);
          IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
          __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
-@@ -4560,4 +4604,6 @@
+@@ -4560,4 +4607,6 @@
      }
      case kIOMessageSystemHasPoweredOn: {
 +        acerVideoStandby(false);

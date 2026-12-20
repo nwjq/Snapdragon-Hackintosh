@@ -43,7 +43,7 @@ sub sample {
     }
     my $gpu = qx{/usr/sbin/sysctl -n debug.x1e_gpu_slumber_stats 2>/dev/null};
     $record{gpu} = counters($gpu) if $gpu =~ /\bentries=/;
-    for my $key (qw(AcerEcSleep AcerEdpSleep AcerTimingGate AcerWakeLight AcerVideoSleep)) {
+    for my $key (qw(AcerEcSleep AcerEdpSleep AcerTimingGate AcerWakeLight AcerVideoSleep AcerDspSleep)) {
         $record{$key} = counters($1) if $power =~ /"\Q$key\E" = "([^"]*)"/;
     }
     $record{AcerVideoSleep}{skip} = $1 if $power =~ /"AcerVideoSleep" = "[^"]*\bskip=(\w+)/;
@@ -87,6 +87,17 @@ if (defined $b->{cpu} && defined $b->{cpu}{polls}) {
         printf " %s=%#x", $k, $c->{$k} if defined $c->{$k};
     }
     print "\n";
+}
+# Firmware residency over the last pair of driver notifications. These
+# windows include a little driver work and are independent of battery loss.
+if (ref $b->{AcerDspSleep} eq 'HASH') {
+    for my $name (qw(adsp cdsp)) {
+        my ($ms, $idle, $entries) = @{$b->{AcerDspSleep}}{
+            "${name}_ms", "${name}_idle_ms", "${name}_entries"};
+        next unless $ms && defined $idle && defined $entries && $idle >= 0 && $idle <= $ms;
+        printf "%s window_ms=%u idle_ms=%u idle_pct=%.3f entries=%u\n",
+            $name, $ms, $idle, 100 * $idle / $ms, $entries;
+    }
 }
 for my $item (qw(gpu AcerEcSleep AcerEdpSleep AcerTimingGate AcerVideoSleep)) {
     next unless ref $b->{$item} eq 'HASH';
