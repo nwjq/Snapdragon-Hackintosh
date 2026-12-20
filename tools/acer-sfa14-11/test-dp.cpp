@@ -108,7 +108,58 @@ static void testExtendedDesktop() {
     assert(!id.valid && !id.widthMm && !id.modelId);
 }
 
+static void testDesktopFallback() {
+    using namespace x1e_typec_dp;
+    // 3840x2160p60 preferred, 1080p only as a secondary timing.
+    uint8_t edid[256] = {0,255,255,255,255,255,255,0,0x04,0x43,0x34,0x12};
+    const uint8_t uhd[18] = {8,232,0,48,242,112,90,128,176,88,0x8a,0,0,0,0,0,0,0x1e};
+    const uint8_t fhd[18] = {2,58,128,24,113,56,45,64,88,44,0x45,0,0,0,0,0,0,0x1e};
+    const uint8_t qhd[18] = {86,94,0,160,160,160,41,80,48,32,0x35,0,0,0,0,0,0,0x1a};
+    auto checksum = [](uint8_t *p) {
+        p[127] = 0;
+        for (unsigned i = 0; i < 127; ++i) p[127] -= p[i];
+    };
+    memcpy(edid + 54, uhd, 18);
+    memcpy(edid + 72, fhd, 18);
+    memcpy(edid + 90, qhd, 18);
+    edid[126] = 1;
+    checksum(edid);
+    EdidSummary s{};
+    auto select = [&](unsigned len, unsigned lanes, unsigned width) {
+        selectDesktopTiming(edid, len, 2700, lanes, s);
+        assert(s.hActive == width && s.modelId == 0x04431234);
+    };
+    select(128, 4, 2560);
+    select(128, 2, 1920);
+    select(128, 1, 3840); // Neither secondary timing fits. No stale selection.
+    memset(edid + 72, 0, 36);
+    checksum(edid);
+    auto *cta = edid + 128;
+    cta[0] = 2; cta[1] = 3; cta[2] = 6; cta[4] = 0x41; cta[5] = 16;
+    checksum(cta);
+    select(255, 4, 3840);
+    select(256, 4, 1920);
+    VideoMode m{};
+    assert(videoModeFromEdid(s,m) && m.htotal == 2200 && m.vtotal == 1125 &&
+           !m.hNeg && !m.vNeg && modeMilliHz(m) == 60000);
+    cta[5] = 144;
+    select(256, 4, 3840); // Bad checksum.
+    checksum(cta);
+    select(256, 4, 1920);
+    cta[4] = 0x42; checksum(cta);
+    select(256, 4, 3840); // Data block crosses into detailed timings.
+    cta[4] = 0x21; checksum(cta);
+    select(256, 4, 3840); // An audio descriptor is not a video format.
+    memcpy(cta + 6, fhd, 18); checksum(cta);
+    select(256, 4, 1920);
+    cta[6 + 17] |= 0x80; checksum(cta);
+    select(256, 4, 3840); // Interlaced.
+    memcpy(edid + 54, fhd, 18); memcpy(edid + 72, qhd, 18); checksum(edid);
+    select(256, 4, 1920); // Preserve a supported preferred mode.
+}
+
 int main() {
+    testDesktopFallback();
     testMirror();
     testExtendedDesktop();
     using namespace x1e_typec_dp;

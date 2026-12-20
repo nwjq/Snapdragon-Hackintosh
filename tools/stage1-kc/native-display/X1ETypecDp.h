@@ -1336,6 +1336,65 @@ static inline bool dpComputeTu(uint32_t pclkKhz, uint32_t bpp, uint32_t lanes, u
     return true;
 }
 
+// A sink may prefer 4K while also advertising modes the external DPU can scan.
+// Retry from the original EDID for each link rate. Do not rewrite the EDID
+// published to macOS or change the timings of an already supported monitor.
+static inline void selectDesktopTiming(const uint8_t *edid, uint32_t length, uint16_t mbps,
+                                       uint8_t lanes, EdidSummary &out)
+{
+    EdidSummary preferred{};
+    if (!edid || length < 128u || !parseEdidBlock0(edid, preferred)) return;
+    out = preferred;
+    if (externalMode(out.hActive, out.vActive)) return;
+
+    uint32_t pixels = 0;
+    auto consider = [&](const EdidSummary &e) {
+        const uint32_t area = uint32_t(e.hActive) * e.vActive;
+        VideoMode mode{};
+        TuParams tu{};
+        if (area <= pixels || !externalMode(e.hActive, e.vActive) ||
+            e.refreshMilliHz < 49000u || e.refreshMilliHz > 61000u ||
+            !videoModeFromEdid(e, mode) || !dpComputeTu(mode.pclkKhz, 24, lanes, mbps, tu)) return;
+        out = e;
+        pixels = area;
+    };
+    auto detailed = [&](const uint8_t *d) {
+        EdidSummary e{};
+        if ((d[17] & 0x98u) == 0x18u && parseEdidBlock0(edid, e, 0, d)) consider(e);
+    };
+    for (unsigned i = 1; i < 4; ++i) detailed(edid + 54 + i * 18);
+    if (length < 256u || !edid[126]) return;
+
+    const uint8_t *cta = edid + 128;
+    const unsigned end = cta[2];
+    if (cta[0] != 2 || cta[1] < 3 || end < 4 || end > 127) return;
+    unsigned checksum = 0;
+    for (unsigned i = 0; i < 128; ++i) checksum += cta[i];
+    if (checksum & 255u) return;
+
+    bool vic16 = false;
+    for (unsigned i = 4; i < end;) {
+        const unsigned tag = cta[i++];
+        const unsigned next = i + (tag & 31u);
+        if (next > end) return;
+        if ((tag >> 5) == 2u) {
+            for (; i < next; ++i)
+                if (cta[i] == 16u || cta[i] == 144u) vic16 = true;
+        }
+        i = next;
+    }
+    for (unsigned i = end; i + 18u <= 127u; i += 18u) detailed(cta + i);
+    if (vic16) {
+        // CTA VIC 16, 1080p60 RGB. YCbCr-only blocks do not advertise an RGB mode.
+        EdidSummary e = preferred;
+        e.hActive = 1920; e.hBlank = 280; e.hFrontPorch = 88; e.hSyncWidth = 44;
+        e.vActive = 1080; e.vBlank = 45; e.vFrontPorch = 4; e.vSyncWidth = 5;
+        e.hSyncNeg = e.vSyncNeg = false;
+        e.pixelClkKhz = 148500; e.refreshMilliHz = 60000;
+        consider(e);
+    }
+}
+
 struct TpgRegs { uint32_t hsyncCtl, vPeriod, vPw, dispVStart, dispVEnd, displayHctl; };
 
 /* DP P0 timing engine values (msm_dp_panel_tpg_config arithmetic). */
@@ -2692,7 +2751,8 @@ static inline uint32_t branchOn(volatile uint8_t *cc, uint32_t cbcr)
 /* ctrl=4/5/6: QMP PHY0 DP PLL/TX at HBR2/HBR/RBR, DISP_CC DP0 link + pixel
  * clocks from the PHY, DP0 mainlink config and link training. Needs ctrl=3 to
  * have succeeded in this boot (COM in DP mode, AUX initialised, sink caps). */
-static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, uint16_t wantMbps)
+static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, uint16_t wantMbps,
+                                         bool desktopFallback)
 {
     st->linkTrained = st->streamReady = st->desktopPrepared = false;
     if (!st->auxReady) {
@@ -2760,6 +2820,8 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     if (lanes == 0u || lanes > pinLanes) lanes = pinLanes;
     if (lanes == 3u) lanes = 2u;
     const bool flipped = (p0.orientation == 1u);
+    if (desktopFallback)
+        selectDesktopTiming(st->edid, st->edidLen, mbps, lanes, st->edidSum);
 
     const PhyBringUp pb = qmpDpPhyPowerOn(pio, r, lanes, flipped);
     if (pb.err != kPhyErrNone) {
@@ -3103,7 +3165,7 @@ static inline void getEdidHex(char *out, size_t cap)
     if (st->lock) IOLockUnlock(st->lock);
 }
 
-static inline int runCtrl(int cmd, const DpConnectors &connectors)
+static inline int runCtrl(int cmd, const DpConnectors &connectors, bool desktopFallback = false)
 {
     Dp0State *st = dp0State();
     if (!st) return ENOMEM;
@@ -3143,7 +3205,7 @@ static inline int runCtrl(int cmd, const DpConnectors &connectors)
     } else if (cmd == 7 || cmd == 8 || (cmd >= 16 && cmd <= 18)) {
         rc = ctrlDp0TpgLocked(st, cmd != 8, cmd >= 16, cmd == 18 ? 144u : cmd == 17 ? 120u : 0u);
     } else if (cmd == 4 || cmd == 5 || cmd == 6) {
-        rc = ctrlDp0LinkTrainLocked(st, p0, cmd == 4 ? 5400u : (cmd == 5 ? 2700u : 1620u));
+        rc = ctrlDp0LinkTrainLocked(st, p0, cmd == 4 ? 5400u : (cmd == 5 ? 2700u : 1620u), desktopFallback);
     } else {
         snprintf(st->status, sizeof(st->status), "ctrl=%d err=unsupported", cmd);
         rc = EINVAL;

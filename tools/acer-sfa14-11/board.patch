@@ -204,6 +204,13 @@
 +    snprintf(out + used, sizeof(out) - used, " hdmiHPD=%d", gX1EDpConnectors.hpd());
      return SYSCTL_OUT(req, out, strlen(out) + 1u);
  }
+@@ -4181,5 +4201,5 @@
+             err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
+         else
+-            err = x1e_typec_dp::runCtrl(val, gX1EDpConnectors);
++            err = x1e_typec_dp::runCtrl(val, gX1EDpConnectors, gX1ESecondPort);
+         if (err == 0 && gX1EDisplay) {
+             char dbuf[512];
 @@ -4317,5 +4331,5 @@
      if (!link || !shared || !link->lock) return ENODEV;
      IOLockLock(link->lock);

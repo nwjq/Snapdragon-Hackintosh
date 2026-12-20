@@ -805,7 +805,9 @@ swiftc -parse-as-library tools/acer-sfa14-11/check-dictation.swift -o /tmp/check
 
 本机 ACPI 在 GPIO126 变化时通知 GPU0。对照 [SFA14-11 设备树](https://github.com/Ratizux/linux-device-acer-sfa14-11/blob/1496aea353957662ba1ec265beec1c2097056e9f/x1e78100-acer-sfa14-11.dts)，USB-C 走 DP0 和 PS8830，HDMI 走 DP2 和 CS5263。后者四条通道排列为 3、2、1、0，按 [QMP 的方向表](https://github.com/torvalds/linux/blob/master/drivers/phy/qualcomm/phy-qcom-qmp-combo.c#L2341-L2347) 使用正向。
 
-**主机验证。** HDMI 热插拔检测脚连续两次读到相同电平才更新连接状态，跳过 USB-C 协商和重定时器访问。端口选择、短脉冲、拔出后退回另一路及 USB-C 插头翻转的回放测试通过。27.3 内核和 `x1e-dp0d` 已构建，尚未部署到宏碁。
+**主机验证。** HDMI 热插拔检测脚连续两次读到相同电平才更新连接状态，跳过 USB-C 协商和重定时器访问。端口选择、短脉冲、拔出后退回另一路及 USB-C 插头翻转的回放测试通过。首轮只做了构建，随后已在第 20 项验证未接屏时的行为。
+
+**G11–G13 首选时序超出输出范围。** 控制端用首选 3840×2160、另列 1920×1080 的模拟 EDID 复现。旧版只选第一档，镜像和扩展都会拒绝该尺寸。第 20 项现在保留已支持的首选时序，否则从显示器明示的详细时序和 [CTA VIC 16](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_edid.c#L869-L873) 中选链路可用的兼容档。主机回放覆盖带宽变化、截断、错误校验和及隔行时序，内核已构建。尚未部署此改动，4K 原生输出未覆盖。
 
 **G11、G12 镜像几何。** 用模拟寄存器检查四档 HiDPI 与四种外屏时序的 16 种组合，覆盖连接时取图、切换缩放、中心和右下角指针坐标。1920×1080 和 2560×1440 各侧留黑 96 和 128 像素，1920×1200 和 2560×1600 全幅。切换档位时按当前可见区域更新外屏，避免显示固定画布的空白部分。原生屏幕时序、实际像素和稳定性仍需外屏验证。
 
