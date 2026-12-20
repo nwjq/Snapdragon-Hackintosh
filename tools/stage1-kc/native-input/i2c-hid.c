@@ -466,6 +466,9 @@ static uint32_t step_running(struct i2c_hid_dev *d)
         d->consecutive_errors = 0;
         switch (i2c_hid_classify_input(&d->rinfo, d->inbuf, d->desc.max_input, &in)) {
         case I2C_HID_IN_REPORT:
+            /* Only real input proves recovery. A successful reset alone can
+             * still be followed by NACKs or empty frames indefinitely. */
+            d->reinits = 0;
             d->stats.reports++;
             if (in.report_bytes == d->last_report_len &&
                 !memcmp(in.report, d->last_report, in.report_bytes))

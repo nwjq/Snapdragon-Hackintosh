@@ -170,6 +170,33 @@ int main(void)
     assert(dev.rdesc[9] != report[9]);
     report[9]--;
     assert(i2c_hid_step(&dev) == cfg.poll_us && dev.state == I2C_HID_S_RUNNING && !dev.init_errors);
+
+    // Separate outages must not exhaust the lifetime of the keyboard or touchpad.
+    i2c_hid_set_attention(&dev, asserted, NULL);
+    const unsigned outages = cfg.max_reinit + 1;
+    for (unsigned i = 0; i < outages + cfg.max_reinit; ++i) {
+        pending = -1;
+        for (unsigned j = 1; j < cfg.max_consecutive_errors; ++j)
+            assert(i2c_hid_drain(&dev) == cfg.poll_us);
+        assert(i2c_hid_drain(&dev) == cfg.init_retry_us && dev.state == I2C_HID_S_DESC);
+        assert(!i2c_hid_step(&dev) && dev.state == I2C_HID_S_POWER_ON);
+        dev.state = I2C_HID_S_RDESC; // Skip the fake bus's unsupported power/reset writes.
+        assert(i2c_hid_step(&dev) == cfg.poll_us && dev.state == I2C_HID_S_RUNNING);
+        length = i < outages ? 3 : 0;
+        pending = 1;
+        assert(i2c_hid_drain(&dev) == cfg.poll_us && !pending);
+        assert(dev.stats.reinits == i + 1);
+    }
+    // A device that returns only empty frames still hits the consecutive limit.
+    pending = -1;
+    for (unsigned j = 1; j < cfg.max_consecutive_errors; ++j)
+        assert(i2c_hid_drain(&dev) == cfg.poll_us);
+    assert(i2c_hid_drain(&dev) == I2C_HID_NO_WAKE && dev.failure == I2C_HID_F_REINIT);
+
+    assert(!i2c_hid_begin(&dev, &bus, &cfg, NULL, NULL));
+    assert(!i2c_hid_step(&dev));
+    dev.state = I2C_HID_S_RDESC;
+    assert(i2c_hid_step(&dev) == I2C_HID_NO_WAKE && !i2c_hid_run(&dev));
     dev.state = I2C_HID_S_RDESC;
     report[9]++;
     assert(i2c_hid_step(&dev) == cfg.init_retry_us);

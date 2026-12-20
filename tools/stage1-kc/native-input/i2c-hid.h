@@ -112,7 +112,7 @@ struct i2c_hid_config {
     uint32_t init_retry_us;          /* spacing of retried initialisation steps */
     uint32_t max_init_errors;
     uint32_t max_consecutive_errors; /* in RUNNING, before re-initialising */
-    uint32_t max_reinit;
+    uint32_t max_reinit;           /* consecutive attempts without a valid input */
     uint32_t max_reads_per_tick;     /* drain queued reports */
 };
 void i2c_hid_default_config(struct i2c_hid_config *cfg, uint8_t address, uint16_t desc_register);
