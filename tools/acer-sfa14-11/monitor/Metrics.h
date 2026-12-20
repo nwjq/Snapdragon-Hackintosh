@@ -6,6 +6,8 @@
 typedef struct {
     X1EActivity activity;
     uint64_t busyNs, stamp;
+    uint64_t decoded, encoded;
+    int videoReset;
     int fan;
     double fanTime;
 } AcerSampler;
@@ -16,6 +18,8 @@ typedef struct {
 
 typedef struct {
     double time, cpu, work, soc, gpu, gpuTemp;
+    double decodeRate, encodeRate;
+    int videoFault;
     AcerCluster c0, c1, c2;
     int mode, megahertz, asleep, fan, cooling, throttle;
     uint64_t ram, inUse, compressed, swapped;

@@ -5,6 +5,7 @@
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +47,38 @@ static double number(const char *line, const char *key) {
     char *end = NULL;
     const double v = strtod(s, &end);
     return s != end && isfinite(v) ? v : -1;
+}
+
+static int counter(const char *line, const char *key, uint64_t *count) {
+    const char *p = field(line, key);
+    if (!p || *p < '0' || *p > '9') return 0;
+    char *end;
+    errno = 0;
+    *count = strtoull(p, &end, 10);
+    return !errno && (!*end || *end == ' ');
+}
+
+// VPU33 counts decoded pictures separately from the GPU's render work.
+// Only compare samples from one continuous run, never across a firmware reset.
+static void videoSample(AcerSampler *s, AcerReading *r, const char *line, uint64_t dt) {
+    r->decodeRate = r->encodeRate = -1;
+    r->videoFault = 0;
+    int previous = s->videoReset;
+    s->videoReset = -1;
+    if (!line) return;
+    if (!field(line, "err") || !field(line, "sysErr")) return;
+    r->videoFault = number(line, "err") != 0 || number(line, "sysErr") != 0;
+    if (number(line, "st") != 20 || r->videoFault) return;
+    uint64_t reset, dec, enc;
+    if (!counter(line, "rst", &reset) || reset > INT_MAX ||
+        !counter(line, "dec", &dec) || !counter(line, "enc", &enc)) return;
+    s->videoReset = (int)reset;
+    if (dt && previous == s->videoReset && dec >= s->decoded && enc >= s->encoded) {
+        r->decodeRate = (dec - s->decoded) * 1e9 / dt;
+        r->encodeRate = (enc - s->encoded) * 1e9 / dt;
+    }
+    s->decoded = dec;
+    s->encoded = enc;
 }
 
 static void cpuSample(AcerSampler *state, AcerReading *r, int consecutive) {
@@ -128,14 +161,15 @@ AcerReading acerRead(AcerSampler *s) {
     if (stringValue("debug.x1e_gpu_slumber_stats", buf, sizeof(buf))) {
         r.megahertz = number(buf, "cur_mhz");
         r.asleep = number(buf, "slumber");
-        const char *busy = field(buf, "busy_ns");
-        if (busy && number(buf, "measured") == 1) {
-            uint64_t ns = strtoull(busy, NULL, 10);
+        uint64_t ns;
+        if (counter(buf, "busy_ns", &ns) && number(buf, "measured") == 1) {
             if (consecutive && s->busyNs != UINT64_MAX && ns >= s->busyNs)
                 r.gpu = fmin(100, 100.0 * (ns - s->busyNs) / dt);
             s->busyNs = ns;
         } else s->busyNs = UINT64_MAX;
     } else s->busyNs = UINT64_MAX;
+    videoSample(s, &r, stringValue("debug.x1e_vpu_status", buf, sizeof(buf)) ? buf : NULL,
+                consecutive ? dt : 0);
     s->stamp = now;
     if (stringValue("debug.x1e_tsens", buf, sizeof(buf)) && number(buf, "valid") == 1) {
         r.soc = number(buf, "max");

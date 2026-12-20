@@ -16,6 +16,9 @@ func formatted(_ v: Double, _ digits: Int = 1) -> String {
 func pct(_ v: Double, _ digits: Int = 0) -> String {
     v < 0 ? "—" : formatted(v, digits) + "%"
 }
+func videoRate(_ rate: Double) -> String {
+    rate < 0 ? "—" : formatted(rate, rate > 0 && rate < 1 ? 1 : 0) + " 帧/秒"
+}
 func coolingName(_ id: Int32) -> String? {
     switch id {
     case 1: "节能"
@@ -132,6 +135,7 @@ final class Monitor: ObservableObject {
                 "C\(i) \(formatted(c.ghz, 2)) GHz \(pct(c.percent, 1)) \(formatted(c.degrees)) °C"
             }.joined(separator: " · "),
             "GPU \(formatted(Double(m.megahertz), 0)) MHz \(pct(m.gpu, 1)) \(formatted(m.gpuTemp)) °C",
+            m.videoFault != 0 ? "VPU 异常" : "VPU 硬解 \(videoRate(m.decodeRate))，硬编 \(videoRate(m.encodeRate))",
             "SoC \(formatted(m.soc)) °C，风扇 \(formatted(Double(m.fan), 0)) RPM",
             coolingName(m.cooling).map { "散热策略 \($0)（EC \(m.cooling)）" } ?? "散热策略未读到",
             "内存 \(bytes(m.inUse)) / \(bytes(m.ram))，已压缩 \(bytes(m.compressed))，已交换 \(bytes(m.swapped))",
@@ -379,6 +383,19 @@ struct Panel: View {
                 Text(formatted(r.gpuTemp) + "°").font(label).foregroundStyle(muted)
                 Text(pct(r.gpu, 1)).font(headline).foregroundStyle(accent).frame(minWidth: 55, alignment: .trailing)
             }.help("频率为当前档位，GPU 占用由硬件忙碌时间的增量计算")
+            HStack(spacing: 8) {
+                glyph("film", r.videoFault != 0 ? amber : accent)
+                Text("视频引擎").font(headline)
+                Spacer()
+                if r.videoFault != 0 {
+                    Text("VPU 异常").font(label).foregroundStyle(amber)
+                } else {
+                    Text("硬解").font(label).foregroundStyle(muted)
+                    Text(videoRate(r.decodeRate)).font(label).foregroundStyle(r.decodeRate > 0 ? accent : muted)
+                    Text("硬编").font(label).foregroundStyle(muted).padding(.leading, 6)
+                    Text(videoRate(r.encodeRate)).font(label).foregroundStyle(r.encodeRate > 0 ? accent : muted)
+                }
+            }.lineLimit(1).help("整机硬件解码和编码的每秒输出帧数。预读时可能超过播放帧率。0 表示本次采样没有新帧，横线表示暂无读数。")
             Divider().opacity(0.65)
             HStack(spacing: inset) {
                 VStack(alignment: .leading, spacing: 5) {
