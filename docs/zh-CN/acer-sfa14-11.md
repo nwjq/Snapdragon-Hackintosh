@@ -458,6 +458,8 @@ sudo bash install-audio.sh ./adsp ./X1EAudio.driver
 
 11:27:22 关闭 Wi-Fi，3 秒后直接用「音乐」打开两首本地 AAC。断网期间进程已启动，主线程仍等待写锁。11:27:49 恢复 Wi-Fi，重新连入桌面后应用仍无窗口。下次启动后统计系统日志，已能播放视频和识别文字的进程也会报告产品标识缺失，单凭这条日志不能定位「音乐」卡住的原因。
 
+12:37 换到没有「音乐」资料库和偏好文件的另一账户，直接打开两段 AAC，未出现窗口。12:55 按 [Apple 的配置说明](https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.applicationaccess.yaml)仅对该账户临时设置 `allowMusicService=false`，读回生效后再次打开本地文件。两轮各 90 次主线程采样全部在等待写锁。退出测试进程后已移除配置，描述文件清单与测试前一致。
+
 ### I01、I14 电池容量换算
 
 **I14 通过，I01 已核对接电状态。** Ubuntu 和 macOS 都读到设计能量 50010 mWh、最近满充能量 53260 mWh、循环 1 次，设计电压为 0。按原来的 7720 mV 换算会得到 6477 和 6898 mAh。
