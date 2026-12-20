@@ -64,28 +64,25 @@ int SnapI2CHIDBus::attention(void *ctx)
 void SnapI2CHIDBus::deliver(void *ctx, const uint8_t *report, uint32_t len)
 {
     SnapI2CHIDBus *self = static_cast<SnapI2CHIDBus *>(ctx);
-    if (!report || !len || len > I2C_HID_MAX_INPUT)
-        return;
-    if (self->fPendingReports && self->fPendingCount < kPendingReportCap) {
-        PendingReport &slot = self->fPendingReports[self->fPendingCount++];
-        slot.len = static_cast<uint16_t>(len);
-        bcopy(report, slot.data, len);
-    } else {
-        self->fPendingDrops++;
-    }
+    if (self->fPendingReports)
+        self->fPendingReports->enqueue(report, len);
 }
 
+/* The producer claimed the queue inside its transport lock. Copy one report
+ * before releasing the slot, then call HID without the shared GENI lock. */
 void SnapI2CHIDBus::flushPendingReports()
 {
-    const uint32_t count = fPendingCount;
-    fPendingCount = 0;
-    if (!count || !fPendingReports || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE))
+    if (!fPendingReports)
         return;
-    for (uint32_t i = 0; i < count; i++) {
-        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE))
-            break;
-        const uint8_t *report = fPendingReports[i].data;
-        const uint32_t len = fPendingReports[i].len;
+    SnapHIDReportQueue::Report current;
+    for (;;) {
+        {
+            GeniBusLockGuard busGuard;
+            if (!fPendingReports->next(current, __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)))
+                return;
+        }
+        const uint8_t *report = current.data;
+        const uint32_t len = current.len;
 #if X1E_TRACKPAD_TEST
         cancelTrackpadTest();
 #endif
@@ -201,7 +198,7 @@ bool SnapI2CHIDBus::start(IOService *provider)
     X1EHidIrqManager::instance().ensureInit();
 
     fDev = static_cast<struct i2c_hid_dev *>(IOMallocZero(sizeof(*fDev)));
-    fPendingReports = static_cast<PendingReport *>(IOMallocZero(kPendingReportCap * sizeof(PendingReport)));
+    fPendingReports = static_cast<SnapHIDReportQueue *>(IOMallocZero(sizeof(*fPendingReports)));
     fWorkLoop = IOWorkLoop::workLoop();
     fGate = IOCommandGate::commandGate(this);
     fTimer = IOTimerEventSource::timerEventSource(this, timerAction);
@@ -344,7 +341,8 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
          * to finish GENI I2C before sleep, drain asserted attention, and discard pre-sleep reports. */
         GeniBusLockGuard busGuard;
         (void)i2c_hid_drain(self->fDev);
-        self->fPendingCount = 0;
+        if (self->fPendingReports)
+            self->fPendingReports->count = 0;
     }
     return kIOReturnSuccess;
 }
@@ -352,12 +350,16 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
 IOReturn SnapI2CHIDBus::gatedPostWake(OSObject *owner, void *, void *, void *, void *)
 {
     auto *self = static_cast<SnapI2CHIDBus *>(owner);
+    bool flush = false;
     __atomic_store_n(&self->fSystemSuspended, false, __ATOMIC_RELEASE);
     {
         GeniBusLockGuard busGuard;
         (void)i2c_hid_drain(self->fDev);
+        if (self->fPendingReports)
+            flush = self->fPendingReports->beginFlush();
     }
-    self->flushPendingReports();
+    if (flush)
+        self->flushPendingReports();
     if (self->fTimer && !__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE))
         self->fTimer->setTimeoutMS(5);
     return kIOReturnSuccess;
@@ -526,13 +528,19 @@ void SnapI2CHIDBus::publishIrqTelemetry(bool force)
              fIrqFallback ? fIrqFallback : "none");
     setProperty("X1EHidIrq", buf);
     if (fDev) {
+        uint32_t drops = 0;
+        {
+            GeniBusLockGuard busGuard;
+            if (fPendingReports)
+                drops = fPendingReports->drops;
+        }
         const auto &s = fDev->stats;
         snprintf(buf, sizeof(buf),
                  "addr=0x%02x state=%s failure=%s badDesc=%u badRdesc=%u transfersFailed=%u "
                  "reinits=%u empty=%u bogus=%u rejected=%u heldNoData=%u dropped=%u",
                  fCfg.address, i2c_hid_state_name(fDev->state), i2c_hid_failure_name(fDev->failure),
                  s.bad_desc, s.bad_rdesc, s.transfer_errors, s.reinits, s.empty, s.bogus,
-                 s.bad_length + s.unknown_id + s.wrong_size, fHeldNoData, fPendingDrops);
+                 s.bad_length + s.unknown_id + s.wrong_size, fHeldNoData, drops);
         setProperty("X1EHidBus", buf);
     }
     char stepBuf[160];
@@ -564,7 +572,8 @@ void SnapI2CHIDBus::publishIrqTelemetry(bool force)
 void SnapI2CHIDBus::step(bool fromIrq)
 {
     uint32_t wake;
-    if (fStopping || __atomic_load_n(&fSystemSuspended, __ATOMIC_ACQUIRE) || !fDev)
+    bool flush = false;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&fSystemSuspended, __ATOMIC_ACQUIRE) || !fDev)
         return;
     X1EHidIrqManager &mgr = X1EHidIrqManager::instance();
     const uint64_t stepNowUs = ioNowUs(this);
@@ -607,6 +616,8 @@ void SnapI2CHIDBus::step(bool fromIrq)
 #endif
     {
         GeniBusLockGuard busGuard;
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&fSystemSuspended, __ATOMIC_ACQUIRE))
+            return;
         const uint64_t stepT0 = ioNowUs(this);
         wake = fIrqActive && fDev->attention && fDev->state == I2C_HID_S_RUNNING
             ? i2c_hid_drain(fDev) : i2c_hid_step(fDev);
@@ -622,8 +633,11 @@ void SnapI2CHIDBus::step(bool fromIrq)
             else if (dtUs < 2000u) fStepBuckets[3]++;
             else fStepBuckets[4]++;
         }
+        if (fPendingReports)
+            flush = fPendingReports->beginFlush();
     }
-    flushPendingReports();
+    if (flush)
+        flushPendingReports();
 #if SNAP_I2C_HID_FNKEYS
     noteRejectedInput();
 #endif

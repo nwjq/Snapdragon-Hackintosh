@@ -69,6 +69,8 @@ clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-hid-init.c "$hid/i2c-hid.c" "$h
 clang -std=c11 -I"$hid" tools/acer-sfa14-11/test-keyboard.c "$hid/hid-keyboard.c" -o "$out/test-keyboard"
 "$out/test-keyboard"
 # Run host regressions even when kernel-side synthetic input is disabled.
+clang++ -std=c++17 -pthread "$hid/test_hid_lock_order.cpp" -o "$out/test-hid-lock-order"
+"$out/test-hid-lock-order"
 clang -std=c11 -c "$hid/hid-ptp.c" -o "$out/test-hid-ptp.o"
 clang -std=c11 -c "$hid/hid-mt2.c" -o "$out/test-hid-mt2.o"
 clang++ -std=c++17 "$hid/test_trackpad.cpp" "$out/test-hid-ptp.o" "$out/test-hid-mt2.o" -o "$out/test-trackpad"
