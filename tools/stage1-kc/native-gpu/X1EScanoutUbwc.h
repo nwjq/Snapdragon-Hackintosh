@@ -68,10 +68,10 @@ public:
     static constexpr uint32_t kSlots = 16u;
 
     struct Slot {
-        bool     inUse = false;
         uint64_t clientId = 0ULL;
         uint64_t boHandle = 0ULL;
         uint32_t iosurfaceId = 0u;
+        bool     inUse = false;
         void    *md = nullptr;
         uint64_t firstPa = 0ULL;
         uint64_t totalBytes = 0ULL;
