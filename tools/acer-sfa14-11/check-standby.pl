@@ -6,6 +6,18 @@ use warnings;
 use JSON::PP;
 $| = 1;
 
+# Record driver counters with the two battery samples. No polling while
+# asleep. Older kernels and saved snapshots may lack all of these.
+sub counters {
+    my ($line) = @_;
+    my %out;
+    while ($line =~ /\b(\w+)=(-?\d+|0x[0-9a-f]+)\b/ig) {
+        my ($k, $v) = ($1, $2);
+        $out{$k} = $v =~ /^0x/i ? hex($v) : 0 + $v;
+    }
+    return \%out;
+}
+
 sub sample {
     my $start = time;
     my $clock = `/usr/sbin/sysctl -n kern.boottime kern.waketime machdep.x1e_sleep`;
@@ -25,6 +37,14 @@ sub sample {
                   mWh => $cap, full_mWh => $full);
     for (keys %record) {
         $record{$_} += 0 if $record{$_} =~ /^-?\d+$/;
+    }
+    if ($clock =~ /\b(polls=\d+[^\n]*)/) {
+        $record{cpu} = counters($1);
+    }
+    my $gpu = qx{/usr/sbin/sysctl -n debug.x1e_gpu_slumber_stats 2>/dev/null};
+    $record{gpu} = counters($gpu) if $gpu =~ /\bentries=/;
+    for my $key (qw(AcerEcSleep AcerEdpSleep AcerTimingGate AcerWakeLight)) {
+        $record{$key} = counters($1) if $power =~ /"\Q$key\E" = "([^"]*)"/;
     }
     return \%record;
 }
@@ -59,6 +79,23 @@ die "need one uninterrupted sleep on the same boot\n" unless
     $b->{total_ms} - $a->{total_ms} == $b->{last_ms} && $b->{wake} > $a->{time} &&
     $b->{wake} <= $b->{time} && $b->{wake} > $a->{wake};
 my $awake = $b->{time} - $a->{time} - $seconds;
+if (defined $b->{cpu} && defined $b->{cpu}{polls}) {
+    my $c = $b->{cpu};
+    printf "timer_polls=%d polls_per_s=%.2f", $c->{polls}, $c->{polls} / $seconds;
+    for my $k (qw(ret failed groups denied)) {
+        printf " %s=%#x", $k, $c->{$k} if defined $c->{$k};
+    }
+    print "\n";
+}
+for my $item (qw(gpu AcerEcSleep AcerEdpSleep AcerTimingGate)) {
+    next unless ref $a->{$item} eq 'HASH' && ref $b->{$item} eq 'HASH';
+    my @delta;
+    for my $key (qw(entries exits wakes fail errors stops starts faults)) {
+        next unless defined $a->{$item}{$key} && defined $b->{$item}{$key};
+        push @delta, "$key=" . ($b->{$item}{$key} - $a->{$item}{$key});
+    }
+    print "$item delta @delta\n" if @delta;
+}
 printf "power=%s->%s percent=%u->%u mWh=%u->%u awake_s=%.1f\n",
     $a->{source}, $b->{source}, $a->{percent}, $b->{percent}, $a->{mWh}, $b->{mWh}, $awake;
 die "outside I06: need 6-8 h on battery with both samples near sleep/wake\n" unless
