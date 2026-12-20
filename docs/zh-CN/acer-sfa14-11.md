@@ -62,6 +62,8 @@
 
 宏碁报告四种格式均支持硬解，但不能据此判断程序用了哪个解码器。上述 Safari HEVC 样片未使用骁龙视频引擎，活动监视器 GPU 数字也不能单独用来判断是否硬解。AV1 故障后热复位报 SYS_INIT 超时，故障期间的 WebM 测试不作结论。B 站同一视频重新加载仍整块变绿，采样再次命中 AppleH264SW。此现象在原生 AV1 测试之前就已出现，分开追踪。
 
+**01:56，F09 发现两种 VP9 测试条件不同。** 直接解码程序在启动时[显式注册 VP9 补充解码器](https://developer.apple.com/documentation/videotoolbox/vtregistersupplementalvideodecoderifavailable%28_%3A%29)，此前的 AVPlayer 测试没有这一步。控制端 M1 Pro、macOS 27.2.1 用同一份 1080p25 MP4 交替启动四个独立进程。默认两次都报不可播放，AVPlayer 时钟前进约 1.9 秒仍取不到图像。注册后两次 AVAssetReader 均读出 300/300 帧，AVPlayer 前约 1.9 秒分别取得 47、48 帧。宏碁需在两种条件下分别确认画面与 VPU 增量。显式注册成功也不能代表系统默认播放器或 Safari 通过。
+
 **01:22–01:29，F03 应用菜单卡顿。** Safari 保持同一条静音的 B 站视频，1512×945、120 Hz，在应用菜单内每秒滚动 20 次，每半秒换向。保持同一菜单进程，切换 Safari 侧边栏，重新打开菜单。每轮首尾各裁 0.7 秒，保留约 10 秒完整的直接翻帧。下表是驱动更新，未测每个图标实际移动距离。
 
 | Safari 侧边栏 | 调度 | 每秒更新 | 间隔 P99 | 最慢 1% | 最长间隔 |
@@ -892,6 +894,8 @@ sysctl debug.x1e_cdsp_pas debug.x1e_vpu_status
 /tmp/check-video chart.mp4 270
 /tmp/check-video result.mp4 270
 /tmp/check-video av1.mp4 300 --1080p25 --preroll
+/tmp/check-video vp9.mp4 300 --1080p25
+/tmp/check-video vp9.mp4 300 --1080p25 --register-vp9
 ```
 
 09:01，确认 CDSP 为 11 后，H.264、HEVC 两次均取到第 0–269 帧，硬解各增加 270，时钟偏差 P99 分别为 5.09、4.62 毫秒。

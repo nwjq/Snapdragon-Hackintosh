@@ -5,6 +5,7 @@
 import AVFoundation
 import Cocoa
 import QuartzCore
+import VideoToolbox
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -101,9 +102,15 @@ final class Playback: NSObject {
 
 let flags = CommandLine.arguments.dropFirst(3)
 guard CommandLine.arguments.count >= 3, Set(flags).count == flags.count,
-      Set(flags).isSubset(of: ["--1080p25", "--preroll"]), let count = Int(CommandLine.arguments[2]),
+      Set(flags).isSubset(of: ["--1080p25", "--preroll", "--register-vp9"]), let count = Int(CommandLine.arguments[2]),
       count > 0 else {
-    fail("用法 check-video <4K 30 fps 文件> <从片头播放的帧数> [--1080p25] [--preroll]")
+    fail("用法 check-video <视频文件> <从片头播放的帧数> [--1080p25] [--preroll] [--register-vp9]")
+}
+// vt_dec_e2e registers VP9 before opening the asset. Keep the default
+// AVPlayer path separate so it can be tested in a fresh process.
+if flags.contains("--register-vp9") {
+    VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)
+    print("已请求注册 VP9 补充解码器")
 }
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
