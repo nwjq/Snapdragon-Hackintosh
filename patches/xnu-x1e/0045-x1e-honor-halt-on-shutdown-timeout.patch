@@ -1,0 +1,70 @@
+Subject: [PATCH] x1e: preserve halt requests in the shutdown watchdog
+
+Carry the requested PSCI operation on the shutdown thread call. A
+stalled halt should not turn into an unsolicited restart. Leave reboot,
+panic, UPS delay and the separate boot watchdog on the reset path.
+
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -185,5 +185,5 @@
+ #if defined(BCM2837)
+ extern void x1e_reboot_mark(const char *stage);
+-extern void x1e_reboot_arm_watchdog(void);
++extern void x1e_reboot_arm_watchdog(bool halt);
+ #endif
+
+@@ -206,5 +206,5 @@
+
+ #if defined(BCM2837)
+-	x1e_reboot_arm_watchdog();
++	x1e_reboot_arm_watchdog((howto & (RB_HALT | RB_PANIC | RB_UPSDELAY)) == RB_HALT);
+ 	x1e_reboot_mark("reboot_kernel_enter");
+ #endif
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -1092,4 +1092,5 @@
+ extern int (*PE_halt_restart)(unsigned int type);
+ extern void (* volatile x1e_klog_flush_fn)(void);
++#define X1E_PE_HALT_CPU 0
+ #define X1E_PE_RESTART_CPU 1
+
+@@ -1100,5 +1101,5 @@
+
+ void x1e_reboot_mark(const char *stage);
+-void x1e_reboot_arm_watchdog(void);
++void x1e_reboot_arm_watchdog(bool halt);
+
+ void
+@@ -1110,15 +1111,17 @@
+
+ static void
+-x1e_shutdown_wd_cb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++x1e_shutdown_wd_cb(__unused thread_call_param_t p0, thread_call_param_t p1)
+ {
+-	printf("[x1e-reboot] WATCHDOG: stuck at stage=%s >%us -> forcing PSCI SYSTEM_RESET\n",
+-	    x1e_reboot_last_stage ? x1e_reboot_last_stage : "unknown", x1e_shutdown_wd_secs);
++	const unsigned int type = (unsigned int)(uintptr_t)p1;
++	printf("[x1e-reboot] WATCHDOG: stuck at stage=%s >%us -> forcing PSCI %s\n",
++	    x1e_reboot_last_stage ? x1e_reboot_last_stage : "unknown", x1e_shutdown_wd_secs,
++	    type == X1E_PE_HALT_CPU ? "SYSTEM_OFF" : "SYSTEM_RESET");
+ 	if (PE_halt_restart != NULL) {
+-		PE_halt_restart(X1E_PE_RESTART_CPU);
++		PE_halt_restart(type);
+ 	}
+ }
+
+ void
+-x1e_reboot_arm_watchdog(void)
++x1e_reboot_arm_watchdog(bool halt)
+ {
+ 	uint32_t secs = 15;
+@@ -1135,5 +1138,6 @@
+ 	uint64_t deadline = 0;
+ 	clock_interval_to_deadline(secs, NSEC_PER_SEC, &deadline);
+-	thread_call_enter_delayed(x1e_shutdown_wd_call, deadline);
++	const unsigned int type = halt ? X1E_PE_HALT_CPU : X1E_PE_RESTART_CPU;
++	thread_call_enter1_delayed(x1e_shutdown_wd_call, (thread_call_param_t)(uintptr_t)type, deadline);
+ 	printf("[x1e-reboot] armed shutdown watchdog (%u s)\n", secs);
+ }
