@@ -2263,6 +2263,14 @@
          if (kernel_thread_start(usbU3GuardianThread, nullptr, &wth) == KERN_SUCCESS)
 --- a/NVMeAcer.cpp
 +++ b/NVMeAcer.cpp
+@@ -23,6 +23,7 @@
+ #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+ #include <kern/thread.h>
+ #include <libkern/OSByteOrder.h>
++#include "AcerNvme.h"
+ #include <mach/kmod.h>
+ #include <pexpert/pexpert.h>
+
 @@ -215,7 +215,7 @@
          uint64_t first_lba = 0;
          uint64_t last_lba = 0;
@@ -2281,6 +2289,38 @@
              return false;
          }
          const uint64_t end = lba + nblks - 1;
+@@ -525,6 +525,31 @@
+         const uint8_t *id = static_cast<const uint8_t *>(ident.va);
+         copy_trimmed(product_, sizeof(product_), id + 24, 40);
+         copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
++        const uint32_t pci = ssd.r32(0);
++        if (pci == 0x501b2646) {
++            strlcpy(vendor_, "Kingston", sizeof(vendor_));
++        }
++        if (acer_nvme::supported(pci, product_, id)) {
++            auto request = [&](bool set, uint32_t &value) {
++                if (!set) bzero(ident.va, kPageSize);
++                IOFlushProcessorCache(kernel_task, (IOVirtualAddress)ident.va, kPageSize);
++                __builtin_arm_dsb(0xf);
++                SQE feature = {};
++                feature.cdw0 = set ? 0x09 : 0x0a;
++                feature.cdw10 = 0x0c; // APST, current value, SV=0
++                feature.cdw11 = set ? 1u : 0u;
++                feature.prp1 = ident.pa;
++                int rc = submit(admin_, feature, &value);
++                IOFlushProcessorCache(kernel_task, (IOVirtualAddress)ident.va, kPageSize);
++                __builtin_arm_dsb(0xf);
++                return rc;
++            };
++            auto result = acer_nvme::enable(static_cast<uint64_t *>(ident.va), request);
++            char desc[100];
++            snprintf(desc, sizeof(desc), "enabled=%u known=%u configured=%u status=%d",
++                     result.enabled, result.known, result.configured, result.status);
++            setProperty("AcerNVMeAPST", desc);
++        }
+     }
+
+     // Identify Namespace 1
 @@ -640,7 +640,8 @@
          }
          const uint64_t first = OSReadLittleInt64(e, 32);
