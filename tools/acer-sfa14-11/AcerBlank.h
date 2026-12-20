@@ -10,23 +10,6 @@ constexpr uint32_t ctlFlush = 0x15018, pipes = 3, solid = 1u << 22;
 constexpr uint32_t format = 0x30, color = 0x3c;
 constexpr uint32_t vig(unsigned n) { return 0x4000 + 0x2000 * n; }
 
-// restore-mode repairs stale AppKit data by briefly requesting the other
-// refresh rate, without resizing the desktop. Keep scanning at 120 Hz if the
-// matching request follows promptly. A lone 60 Hz selection must still apply.
-struct WakeRefresh {
-    uint64_t dueMs = 0;
-    bool hold(uint64_t elapsedMs, bool sameSizeToLow)
-    {
-        if (!sameSizeToLow || elapsedMs > 2000) {
-            dueMs = 0;
-            return false;
-        }
-        if (!dueMs) dueMs = elapsedMs + 450;
-        return true;
-    }
-    bool due(uint64_t elapsedMs) const { return dueMs && elapsedMs >= dueMs; }
-};
-
 // A short sleep can show the lock wallpaper dissolving into the desktop.
 // Longer sleeps also animate the clock. Leave the panel dark for the
 // transition, then ramp its PWM. A quiet desktop may not submit anything.

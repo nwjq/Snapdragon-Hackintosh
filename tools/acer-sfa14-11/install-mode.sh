@@ -29,7 +29,7 @@ if [[ ${1:-} == remove ]]; then
     exit
 fi
 [[ $# == 0 ]] || { echo '用法：install-mode.sh [--all-users] [remove]' >&2; exit 2; }
-sysctl -n debug.x1e_acer_refresh >/dev/null
+sysctl -n debug.x1e_acer_confirm >/dev/null
 src="$(dirname "$0")/restore-mode"
 test -x "$src"
 mkdir -p "$(dirname "$bin")" "$(dirname "$agent")"

@@ -20,7 +20,7 @@
 +static volatile uint8_t *gAcerHpd = nullptr;
  static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
  static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
-@@ -421,7 +424,26 @@
+@@ -421,7 +424,27 @@
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -33,11 +33,12 @@
 +    void acerStageViewportLocked();
 +    uint32_t fDpuHeight = 0; // physical lines, independent of the HiDPI canvas
 +    uint64_t fAcerWakeTime = 0;
++    unsigned fAcerReplay = 0;
++    bool fAcerApplyReplay = false;
 +    acer_blank::State fAcerBlank;
 +    acer_edp::Panel fAcerEdp;
 +    acer_blank::Timing fAcerTimingGate;
 +    acer_blank::WakeLight fAcerLight;
-+    acer_blank::WakeRefresh fAcerRefresh;
 +    uint64_t acerWakeMs() const
 +    {
 +        uint64_t ns;
@@ -48,7 +49,7 @@
      uint32_t fTimingCount;
      uint32_t fTimingHz[kMaxTimings];
      // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
-@@ -465,9 +473,9 @@
+@@ -465,9 +473,26 @@
      void publishCursorDiag();
  public:
      void cursorKnobChanged();
@@ -57,6 +58,23 @@
 -    int dpu90HzState() const { return __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE); }
 +    void runDpuHighHzSwitchAsync(bool toHigh);
 +    bool triggerDpuHighHzSwitch(bool toHigh);
++    IOReturn confirmAcerTiming(unsigned hz)
++    {
++        if (!fDpuRefreshGate || !fAcerRates) return kIOReturnNotReady;
++        return fDpuRefreshGate->runAction([](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
++            auto *d = OSDynamicCast(XnuDisplay, owner);
++            if (!d || !d->fDisplayOn || !d->fAcerReplay) return kIOReturnNotReady;
++            const unsigned id = d->fAcerReplay;
++            if (d->fTimingHz[id - kTimingID] != reinterpret_cast<uintptr_t>(arg))
++                return kIOReturnBadArgument;
++            // WindowServer has already switched its workspace to the replayed
++            // timing. The existing scanout buffer now contains that workspace.
++            d->fAcerApplyReplay = true;
++            const auto status = d->set_digital_out_mode(kColorID, id);
++            d->fAcerApplyReplay = false;
++            return status;
++        }, reinterpret_cast<void *>(static_cast<uintptr_t>(hz)));
++    }
 +    int dpuHighHzState() const { return __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE); }
      void setDpuUbwcMode(int mode);
      int runDpu10BitSelfTest(int mode);
@@ -83,7 +101,7 @@
      IOCommandGate *fDpuRefreshGate = nullptr;
      uint32_t fDpuRateWinStartFrame = 0;
      uint64_t fDpuRateWinStartNs = 0;
-@@ -1048,27 +1054,27 @@
+@@ -1048,27 +1054,38 @@
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_arm64_mm_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
              nullptr, 0, x1eArm64MmRegsSysctl, "A",
              "X1E M4a: read SCTLR_EL1, TCR_EL1, MAIR_EL1, MIDR_EL1");
@@ -115,6 +133,17 @@
 +SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_acer_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
 +            nullptr, 0, x1eDpuHighHzSysctl, "I",
 +            "X1E G5-3: read state (0=60Hz,1=switching,2=120Hz,-1=reverted); write 120 or 60 to switch");
++static int acerConfirmTiming(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int hz = 0;
++    const int err = sysctl_handle_int(oidp, &hz, 0, req);
++    if (err || !req->newptr) return err;
++    if (hz != 60 && hz != 120) return EINVAL;
++    if (!gX1EDisplay) return ENODEV;
++    return gX1EDisplay->confirmAcerTiming(hz) == kIOReturnSuccess ? 0 : EALREADY;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_acer_confirm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, acerConfirmTiming, "I", "Confirm the desktop uses the cached wake timing");
  static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
  {
      (void)arg1;
@@ -336,12 +365,13 @@
 +        acerEcStandby(false); // retry if the bus was unavailable at WillPowerOn
          const int lidOpen = x1eReadLidOpenRaw();
          __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
-@@ -4601,7 +4615,8 @@
+@@ -4601,7 +4615,9 @@
      sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
      sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
      sysctl_register_oid(&sysctl__debug_x1e_input_boost);
 -    sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
 +    sysctl_register_oid(&sysctl__debug_x1e_acer_refresh);
++    sysctl_register_oid(&sysctl__debug_x1e_acer_confirm);
 +    sysctl_register_oid(&sysctl__debug_x1e_acer_profile);
      sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
      sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
@@ -487,12 +517,13 @@
      if (!IOMobileFramebufferLegacy::start(provider)) {
          IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
          stopCopies();
-@@ -5070,7 +5107,8 @@
+@@ -5070,7 +5107,9 @@
              sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
              sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
              sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
 -            sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
 +            sysctl_unregister_oid(&sysctl__debug_x1e_acer_refresh);
++            sysctl_unregister_oid(&sysctl__debug_x1e_acer_confirm);
 +            sysctl_unregister_oid(&sysctl__debug_x1e_acer_profile);
              sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
              sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
@@ -512,7 +543,7 @@
      }
      if (fDpuCtlLock && !fPanel) {
          IOLockFree(fDpuCtlLock);
-@@ -5527,9 +5595,34 @@
+@@ -5527,9 +5595,29 @@
      display->vblTick(0);
  }
 
@@ -526,11 +557,6 @@
  void XnuDisplay::vblTick(uint64_t hwTs)
  {
      auto *display = this;
-+    if (fAcerRefresh.dueMs && fDisplayOn && fAcerRefresh.due(acerWakeMs())) {
-+        if (dpuHighHzState() != 2 || fAcerTiming >= fTimingCount ||
-+            fTimingHz[fAcerTiming] != 60u || triggerDpuHighHzSwitch(false))
-+            fAcerRefresh = {};
-+    }
 +    if (fAcerLight.raw && fDisplayOn) {
 +        const auto ms = static_cast<uint32_t>(acerWakeMs());
 +        const auto prev = fAcerLight.step;
@@ -638,7 +664,7 @@
          if (fVBL) fVBL->cancelTimeout();
          (void)x1eEdpSetRaw(0u, false);
 +        fAcerLight.off(sleptMs());
-+        fAcerRefresh = {};
++        fAcerReplay = 0;
 +        standbyFill(true);
 +        if (fAcerBlank.active && !gX1EBrightnessRaw && acer_pwm::requested)
 +            fAcerEdp.setSleep(this, gX1EEdpAuxLock, true);
@@ -1270,7 +1296,7 @@
 +    return row < fDpuHeight ? row : fDpuHeight;
  }
 
-@@ -9626,7 +9790,10 @@
+@@ -9626,7 +9790,7 @@
          return false;
      }
 -    const uint32_t target = fDpuVStart + static_cast<uint32_t>(fVideo.v_height);   // first line after the active area
@@ -1278,9 +1304,6 @@
      uint32_t lines = (target + fDpuVTotal - line) % fDpuVTotal;
      if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
          lines += fDpuVTotal;
-+    // For a transient 60 Hz request deliver every other 120 Hz blank.
-+    if (fAcerRefresh.dueMs && fRefreshHz == 60u)
-+        lines += fDpuVTotal;
      *due = now + period * lines / fDpuVTotal;
 @@ -9639,11 +9803,21 @@
      if (!fDpuVsyncActive || !fDpuMdp || dirtyY0 > dirtyY1)
@@ -1403,6 +1426,21 @@
              at<uint32_t>(timingData, 44) = mode ? mode->vsyncEnd - mode->vsyncStart : fPanel ? 5u : 6u;
              at<uint32_t>(timingData, 48) = mode ? mode->vtotal - mode->vsyncEnd : fPanel ? 36u : 14u;
              at<uint32_t>(timingData, 52) = mode ? mode->vsyncStart - mode->vdisplay : fPanel ? 4u : 3u;
+@@ -10288,7 +10482,12 @@
+             if (!timing) { timingsOk = false; break; }
+             at<uint64_t>(timing, kElementID) = kTimingID + i;
+-            at<uint32_t>(timing, kElementScore) = 2000 - i * 100;
++            // Prefer the fast timing when the system rebuilds its native
++            // refresh range on wake. Keep stable IDs for the user's modes.
++            const bool nativePair = fAcerRates == 2 && canvas.w == acer_panel::largest.w &&
++                                    fTimingHz[0] == 60 && fTimingHz[1] == 120;
++            const auto rank = nativePair ? (i ^ 1u) : i;
++            at<uint32_t>(timing, kElementScore) = 2000 - rank * 100;
+             ioavTimingSetColorElements(timing, timingColors);
+-            if (!timings->setObject(timing)) timingsOk = false;
++            if (!timings->setObject(nativePair && hz == 120 ? i - 1u : i, timing)) timingsOk = false;
+             timing->release();
+             if (!timingsOk) break;
 @@ -10295,10 +10489,10 @@
          }
          if (!timingsOk)
@@ -1426,29 +1464,32 @@
 +              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? (sink.widthMm + 5) / 10 : (kWidthMM + 5) / 10) &&
 +              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? (sink.heightMm + 5) / 10 : (kHeightMM + 5) / 10) &&
                appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
-@@ -10435,6 +10629,21 @@
+@@ -10435,6 +10629,24 @@
  {
      if (colorID != kColorID || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
          return kIOReturnBadArgument;
-+    // IOMFB replays the largest 60 Hz timing immediately after panel power-on,
++    // IOMFB replays the largest timing immediately after panel power-on,
 +    // even when WindowServer keeps the existing smaller HiDPI desktop.
-+    // Consume only this first replay. Later mode changes are user requests.
++    // Keep a single pending ID. WindowServer can reuse its cached
++    // timing on an explicit switch without calling us a second time.
++    unsigned replay = 0;
 +    if (fAcerWakeTime) {
 +        uint64_t ns = 0;
 +        absolutetime_to_nanoseconds(mach_absolute_time() - fAcerWakeTime, &ns);
 +        fAcerWakeTime = 0;
 +        const unsigned i = timingID - kTimingID;
 +        if (ns < 50000000ULL && fAcerRates && fAcerTiming < fTimingCount &&
-+            acer_panel::presets[i / fAcerRates].w == acer_panel::largest.w && fTimingHz[i] == 60u) {
++            acer_panel::presets[i / fAcerRates].w == acer_panel::largest.w) {
 +            IOLog("AcerDisplay: wake timing %u -> %u after %llu us\n",
 +                  timingID, kTimingID + fAcerTiming, ns / 1000ULL);
++            if (timingID != kTimingID + fAcerTiming) replay = timingID;
 +            timingID = kTimingID + fAcerTiming;
 +        }
 +    }
      uint32_t hz = fTimingHz[timingID - kTimingID];
      if (fPanel) {
          if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) return kIOReturnNotReady;
-@@ -10442,16 +10651,21 @@
+@@ -10442,16 +10651,16 @@
              const IOReturn result = switchExternalRate(hz);
              if (result != kIOReturnSuccess) return result;
          }
@@ -1466,20 +1507,14 @@
 +            return kIOReturnNotReady;
 +        }
 +        const bool needSwitch = (hz == 120u && curState != 2) || (hz == 60u && curState == 2);
-+        const bool hold = fAcerRates && fDisplayOn && fAcerLight.started && fVBL &&
-+            fAcerRefresh.hold(acerWakeMs(), needSwitch && hz == 60u &&
-+                              (timingID - kTimingID) / fAcerRates == fAcerViewport);
--        if (needSwitch) {
-+        if (hold)
-+            IOLog("AcerDisplay: pacing wake refresh %u at %llu ms\n", timingID, acerWakeMs());
-+        if (needSwitch && !hold) {
+         if (needSwitch) {
              IOLog("[x1e-g5-6] set_digital_out_mode(%u Hz, timing %u) triggering hardware switch\n", hz, timingID);
 -            triggerDpu90HzSwitch(hz == 90u);
 +            if (!triggerDpuHighHzSwitch(hz == 120u)) return kIOReturnBusy;
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -10475,8 +10684,46 @@
+@@ -10475,8 +10684,47 @@
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }
@@ -1496,7 +1531,7 @@
 +            const bool flip = fDpuFlipMode >= 2 && fDpuSmmuReady;
 +            // A live frame still belongs to the old timing. Leave it alone
 +            // until the replacement is ready, including on a login or wake.
-+            const bool defer = flip && fDpuFlips && !fDpuOnBootFb &&
++            const bool defer = !fAcerApplyReplay && flip && fDpuFlips && !fDpuOnBootFb &&
 +                !__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
 +            fAcerPendingViewport = defer ? index : UINT32_MAX;
 +            const char *err = defer ? nullptr :
@@ -1522,6 +1557,7 @@
 +        snprintf(status, sizeof(status), "%ux%u -> 2560x1600", canvas.w, canvas.h);
 +        setProperty("AcerViewport", status);
 +        fAcerTiming = timingID - kTimingID;
++        fAcerReplay = replay;
 +        dispW = canvas.w;
 +        dispH = canvas.h;
 +    }

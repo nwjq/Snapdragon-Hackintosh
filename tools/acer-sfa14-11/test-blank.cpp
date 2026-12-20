@@ -99,13 +99,6 @@ int main()
 {
     checkTiming();
     checkScaledBlank();
-    WakeRefresh refresh;
-    assert(!refresh.hold(10, false));
-    assert(refresh.hold(470, true) && !refresh.due(571));
-    assert(!refresh.hold(520, false) && !refresh.due(701)); // paired 120 Hz
-    assert(refresh.hold(600, true) && refresh.hold(770, true));
-    assert(!refresh.due(1049) && refresh.due(1050)); // explicit 60 Hz
-    assert(!refresh.hold(2001, true) && !refresh.due(3000));
     WakeLight light;
     assert(!light.defer(0, 1, 0, 221)); // initial boot
     light.off(10000);
