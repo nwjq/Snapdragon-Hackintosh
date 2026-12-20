@@ -1233,7 +1233,13 @@ private:
                 break;
             }
             if (!stopping && !faulted) {
-                cv.wait_for(lk, std::chrono::milliseconds((!frames.empty() || haveSubmitted) ? 1 : 5));
+                // After an empty poll there is no outstanding picture to
+                // collect. decSubmit pumps pending firmware messages on resume.
+                if (frames.empty()) {
+                    cv.wait(lk, [&] { return stopping || faulted || finishWanted || !frames.empty(); });
+                } else {
+                    cv.wait_for(lk, std::chrono::milliseconds(1));
+                }
             }
         }
 

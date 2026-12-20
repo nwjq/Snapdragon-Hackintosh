@@ -169,6 +169,7 @@ struct Mock : x1e_vt_dec::IDecBridge {
 struct Av1Playback : Mock {
     Av1Playback() : Mock(Failure::Busy, cc("av01")) {}
     unsigned polls = 0, visible = 0;
+    std::atomic<unsigned> emptyPolls{0};
     int decSubmit(uint32_t, const uint8_t *, uint32_t, uint64_t token) override {
         if (!ready) return 0;
         submitted.push_back(token);
@@ -176,7 +177,11 @@ struct Av1Playback : Mock {
         return 1;
     }
     int decPoll(uint32_t, X1EVtVpuDecPollResp &ev, uint32_t) override {
-        if (submitted.empty() || ++polls == 1) return 0;
+        if (submitted.empty()) {
+            ++emptyPolls;
+            return 0;
+        }
+        if (++polls == 1) return 0;
         ev.token = submitted.front();
         if (ev.token == 2 && polls <= 3) {
             ev.pic_type = X1E_VPU_DEC_PIC_NOSHOW;
@@ -227,6 +232,11 @@ struct Av1Playback : Mock {
             for (int i = 0; i < 2000 && !done; ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             assert(done && !finish && replies[token] == 1 && outputs == unsigned(token));
+            // Allow the last nonblocking poll. With no pending pictures the
+            // next frame (or stopSession) must wake the worker by itself.
+            const unsigned before = emptyPolls.load();
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            assert(emptyPolls.load() - before <= 1);
         }
         session.stopSession();
         assert(visible == 1 && !cancels && closes == 1);
