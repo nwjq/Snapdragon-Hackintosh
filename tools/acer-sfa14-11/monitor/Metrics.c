@@ -147,13 +147,15 @@ static int batteryInt(io_service_t battery, CFStringRef key) {
     return value;
 }
 
-AcerReading acerRead(AcerSampler *s) {
+AcerReading acerRead(AcerSampler *s, int readFan) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     uint64_t dt = now - s->stamp;
-    int consecutive = s->stamp && dt > 0 && dt < 4000000000ULL;
+    int consecutive = s->stamp && dt > 0 && dt < 12000000000ULL;
     AcerReading r = {.time = now / 1e9,
                      .soc = -1, .gpu = -1, .gpuTemp = -1, .megahertz = -1, .asleep = -1,
-                     .charge = -1, .battery = -1, .connected = -1, .swapped = UINT64_MAX};
+                     .charge = -1, .resume = -1, .battery = -1, .connected = -1, .charging = -1,
+                     .millivolts = -1, .minutes = -1, .cycles = -1, .health = -1, .cellTemp = -1,
+                     .swapped = UINT64_MAX};
     cpuSample(s, &r, consecutive);
     r.mode = integer("debug.x1e_power_mode");
     r.cooling = integer("debug.x1e_acer_profile");
@@ -180,20 +182,34 @@ AcerReading acerRead(AcerSampler *s) {
         r.throttle = number(buf, "thr");
     }
     // The fan read performs an EC transaction. Avoid repeated reads during UI updates.
-    if (!consecutive || !s->fanTime || r.time - s->fanTime >= 2.8) {
+    if (readFan && (!consecutive || !s->fanTime || r.time - s->fanTime >= 2.8)) {
         s->fan = integer("debug.x1e_ec_fan");
         s->fanTime = r.time;
     }
-    r.fan = s->fan;
+    r.fan = s->fanTime ? s->fan : -1;
     memorySample(&r);
     int limit = integer("debug.x1e_batt_limit");
-    if (limit >= 5500 && limit <= 10099) r.charge = limit / 100;
+    if (limit >= 5500 && limit <= 10099) {
+        r.charge = limit / 100;
+        r.resume = limit % 100;
+    }
     io_service_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
     if (battery) {
         int maximum = batteryInt(battery, CFSTR("MaxCapacity"));
         int current = batteryInt(battery, CFSTR("CurrentCapacity"));
         if (maximum > 0 && current >= 0) r.battery = (int)lround(100.0 * current / maximum);
         r.connected = batteryInt(battery, CFSTR("ExternalConnected"));
+        r.charging = batteryInt(battery, CFSTR("IsCharging"));
+        r.millivolts = batteryInt(battery, CFSTR("Voltage"));
+        // Signed: negative while the battery supplies the machine.
+        r.milliamps = batteryInt(battery, CFSTR("InstantAmperage"));
+        r.minutes = batteryInt(battery, CFSTR("TimeRemaining"));
+        r.cycles = batteryInt(battery, CFSTR("CycleCount"));
+        int full = batteryInt(battery, CFSTR("AppleRawMaxCapacity"));
+        int design = batteryInt(battery, CFSTR("DesignCapacity"));
+        if (full > 0 && design > 0) r.health = (int)fmin(100, lround(100.0 * full / design));
+        int kelvin = batteryInt(battery, CFSTR("Temperature")); // 0.01 K
+        if (kelvin > 25000 && kelvin < 38000) r.cellTemp = kelvin / 100.0 - 273.15;
         IOObjectRelease(battery);
     }
     return r;

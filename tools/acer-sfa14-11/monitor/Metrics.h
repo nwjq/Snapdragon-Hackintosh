@@ -23,9 +23,11 @@ typedef struct {
     AcerCluster c0, c1, c2;
     int mode, megahertz, asleep, fan, cooling, throttle;
     uint64_t ram, inUse, compressed, swapped;
-    int pressure, charge, battery, connected;
+    int pressure, charge, resume, battery, connected;
+    int charging, millivolts, milliamps, minutes, cycles, health;
+    double cellTemp;
 } AcerReading;
 
 // Negative scalar readings mean "unavailable", not a measured zero.
-AcerReading acerRead(AcerSampler *state);
+AcerReading acerRead(AcerSampler *state, int readFan);
 int acerSelectMode(int mode);

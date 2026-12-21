@@ -16,7 +16,7 @@ iconutil -c icns "$out/AppIcon.iconset" -o "$contents/Resources/AppIcon.icns"
 xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -I"$driver" \
     -c "$src/Metrics.c" -o "$out/Metrics.o"
 xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -O \
-    -I "$driver" -import-objc-header "$src/Metrics.h" "$src"/{Monitor,App}.swift "$out/Metrics.o" \
+    -I "$driver" -import-objc-header "$src/Metrics.h" "$src"/{Monitor,Panel,App}.swift "$out/Metrics.o" \
     -framework IOKit -o "$contents/MacOS/AcerMonitor"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
