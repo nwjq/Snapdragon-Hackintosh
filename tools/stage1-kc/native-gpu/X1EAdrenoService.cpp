@@ -9,6 +9,7 @@
 #include "X1EAdrenoGmu.h"
 #include "X1EAdrenoPreempt.h"
 #include "NativeAdrenoABI.h"
+#include "X1EFrameHold.h"
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
 #include "X1EScanoutUbwc.h"
@@ -86,6 +87,50 @@ static x1e_gpu::SurfaceFenceTable *gSurfFence = nullptr;   // on the heap (9 KiB
 static uint64_t gScanQueries, gScanWaits;
 static x1e_gpu::ScanoutUbwcTable gScanoutUbwc{};
 static IOLock *gScanoutUbwcLock = nullptr;
+static x1e_gpu::FrameHoldTable gFrameHold{};
+static IOLock *gFrameHoldLock = nullptr;
+static uint64_t gFrameHoldOpened, gFrameHoldWaits, gFrameHoldWaitNs, gFrameHoldWaitMaxNs, gFrameHoldLate;
+
+static void closeFrameHolds(uint64_t clientId)
+{
+    if (!gFrameHoldLock || !clientId)
+        return;
+    IOLockLock(gFrameHoldLock);
+    if (gFrameHold.closeAll(clientId))
+        IOLockWakeup(gFrameHoldLock, &gFrameHold, false);
+    IOLockUnlock(gFrameHoldLock);
+}
+
+// The display's copy thread: until no ticket up to `mark` is open.
+static IOReturn waitFrameHold(uint32_t mark, uint64_t timeoutNs)
+{
+    if (!gFrameHoldLock)
+        return kIOReturnNotReady;
+    IOReturn ret = kIOReturnSuccess;
+    IOLockLock(gFrameHoldLock);
+    if (gFrameHold.pending(mark)) {
+        const uint64_t begin = mach_absolute_time();
+        uint64_t span = 0, took = 0;
+        nanoseconds_to_absolutetime(timeoutNs, &span);
+        AbsoluteTime deadline = begin + span;
+        while (gFrameHold.pending(mark)) {
+            if (IOLockSleepDeadline(gFrameHoldLock, &gFrameHold, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                if (gFrameHold.pending(mark)) {
+                    ret = kIOReturnTimeout;
+                    gFrameHoldLate++;
+                }
+                break;
+            }
+        }
+        absolutetime_to_nanoseconds(mach_absolute_time() - begin, &took);
+        gFrameHoldWaits++;
+        gFrameHoldWaitNs += took;
+        if (took > gFrameHoldWaitMaxNs)
+            gFrameHoldWaitMaxNs = took;
+    }
+    IOLockUnlock(gFrameHoldLock);
+    return ret;
+}
 
 static void unbindScanoutUbwcByHandle(uint64_t clientId, uint64_t boHandle)
 {
@@ -428,6 +473,8 @@ bool NativeAdrenoGpuPublished::init(OSDictionary *dict)
         return false;
     if (!gScanoutUbwcLock)
         gScanoutUbwcLock = IOLockAlloc();
+    if (!gFrameHoldLock)
+        gFrameHoldLock = IOLockAlloc();
     return true;
 }
 
@@ -473,6 +520,18 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
             uint64_t timeoutNs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2));
             __atomic_fetch_add(&gScanWaits, 1ULL, __ATOMIC_RELAXED);
             return x1eGpuWaitFence(fence, timeoutNs);
+        }
+        if (functionName->isEqualTo("X1EGpuHoldMark")) {   // param1 = uint32_t *mark
+            if (!param1) return kIOReturnBadArgument;
+            if (!gFrameHoldLock) return kIOReturnNotReady;
+            IOLockLock(gFrameHoldLock);
+            *static_cast<uint32_t *>(param1) = gFrameHold.mark();
+            IOLockUnlock(gFrameHoldLock);
+            return kIOReturnSuccess;
+        }
+        if (functionName->isEqualTo("X1EGpuWaitHold")) {   // param1 = mark, param2 = timeout in ns
+            return waitFrameHold(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1)),
+                                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2)));
         }
         if (functionName->isEqualTo("X1EGpuScanMark")) {   // F0-1: param1 = first physical page, param2 = 1 flip / 2 latched
             scanWatchMark(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param1)),
@@ -767,6 +826,7 @@ void NativeAdrenoUserClient::cleanupAllBos()
     }
     x1eGpuFlushPendingTlb();
     unbindScanoutUbwcByClient(cid);
+    closeFrameHolds(cid);
 }
 
 void NativeAdrenoUserClient::stop(IOService *provider)
@@ -897,6 +957,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         out->flags        = NativeAdrenoParamsHostImport | NativeAdrenoParamsOwnedCoherent |
                             NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed |
                             NativeAdrenoParamsSubmitManifestFlex | NativeAdrenoParamsScanoutUbwc |
+                            (fIsWindowServer && gFrameHoldLock ? NativeAdrenoParamsFrameHold : 0u) |
                             (x1eGpuGetStatusPageMd() ? NativeAdrenoParamsStatusPage : 0u);
         const uint64_t effMaxBo = (fVaSize >= 6ULL * 1024ULL * 1024ULL * 1024ULL) ? kMaxBoBytesBigVa : kMaxBoBytes;
         out->max_bo_bytes = effMaxBo;
@@ -1550,6 +1611,37 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
     case NativeAdrenoMethodNote:
         return kIOReturnSuccess;
 
+    case NativeAdrenoMethodFrameHold: {
+        if (!fIsWindowServer)
+            return kIOReturnNotPermitted;
+        if (args->structureInputSize != sizeof(NativeAdrenoAbiFrameHold) || !args->structureInput)
+            return kIOReturnBadArgument;
+        if (!gFrameHoldLock)
+            return kIOReturnNotReady;
+        const uint64_t ticket = static_cast<const NativeAdrenoAbiFrameHold *>(args->structureInput)->ticket;
+        if (ticket) {
+            args->structureOutputSize = 0;
+            IOLockLock(gFrameHoldLock);
+            const bool closed = gFrameHold.close(fClientId, ticket);
+            if (closed)
+                IOLockWakeup(gFrameHoldLock, &gFrameHold, false);
+            IOLockUnlock(gFrameHoldLock);
+            return closed ? kIOReturnSuccess : kIOReturnNotFound;
+        }
+        if (args->structureOutputSize < sizeof(NativeAdrenoAbiFrameHold) || !args->structureOutput)
+            return kIOReturnBadArgument;
+        IOLockLock(gFrameHoldLock);
+        const uint64_t opened = gFrameHold.open(fClientId);
+        if (opened)
+            gFrameHoldOpened++;
+        IOLockUnlock(gFrameHoldLock);
+        if (!opened)
+            return kIOReturnNoResources;
+        static_cast<NativeAdrenoAbiFrameHold *>(args->structureOutput)->ticket = opened;
+        args->structureOutputSize = sizeof(NativeAdrenoAbiFrameHold);
+        return kIOReturnSuccess;
+    }
+
     case NativeAdrenoMethodBindScanoutUbwc: {
         if (args->structureInputSize != sizeof(NativeAdrenoAbiBindScanoutUbwc) || !args->structureInput)
             return kIOReturnBadArgument;
@@ -1654,6 +1746,28 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         return kIOReturnUnsupported;
     }
 }
+
+// opened: frames WindowServer announced ahead of their submission. waits: swaps that reached the copy thread first.
+static int sysctl_x1e_frame_hold(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    uint64_t opened = 0, waits = 0, ns = 0, maxNs = 0, late = 0;
+    if (gFrameHoldLock) {
+        IOLockLock(gFrameHoldLock);
+        opened = gFrameHoldOpened;
+        waits = gFrameHoldWaits;
+        ns = gFrameHoldWaitNs;
+        maxNs = gFrameHoldWaitMaxNs;
+        late = gFrameHoldLate;
+        IOLockUnlock(gFrameHoldLock);
+    }
+    char text[128];
+    snprintf(text, sizeof(text), "opened=%llu waits=%llu avgUs=%llu maxUs=%llu late=%llu", (unsigned long long)opened,
+             (unsigned long long)waits, (unsigned long long)(waits ? ns / waits / 1000 : 0), (unsigned long long)(maxNs / 1000),
+             (unsigned long long)late);
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_frame_hold, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, sysctl_x1e_frame_hold, "A", "WindowServer frames announced before their GPU submission");
 
 static NativeAdrenoGpuPublished *gPublishedService = nullptr;
 static bool gGpuSysctlsRegistered = false;
@@ -1996,6 +2110,7 @@ void x1eAdrenoServicePublish()
     gPublishedService = svc;
     if (!gGpuSysctlsRegistered) {
         sysctl_register_oid(&sysctl__debug_x1e_gpu_opp_lock);
+        sysctl_register_oid(&sysctl__debug_x1e_frame_hold);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_dcvs_target);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_dcvs_swap_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_anim_opp);

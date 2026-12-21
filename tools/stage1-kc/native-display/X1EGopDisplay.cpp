@@ -551,6 +551,8 @@ private:
     uint64_t adrenoLastFence();
     uint32_t adrenoFreqMHz();
     void adrenoScanMark(uint64_t pa, uint32_t mode);
+    uint32_t adrenoHoldMark();
+    bool adrenoWaitHold(uint32_t mark, uint64_t timeoutNs, uint32_t *outWaitUs);
     bool adrenoWaitFence(uint64_t fence, uint64_t timeoutNs = 15000000ULL, uint32_t *outWaitUs = nullptr);
     bool adrenoQuerySurfaceFence(uint64_t firstPa, x1e_gpu::X1ESurfaceFenceReply *out);
     bool adrenoLookupScanoutUbwc(uint32_t sid, x1e_gpu::X1EScanoutUbwcLookup *out);
@@ -628,6 +630,7 @@ private:
     // A swap's GPU work: the 3D submissions made before it (droidvm_virtgpu_submitted at swap_submit). The host reads the surface for
     // the screen in another context, which does not wait for the guest's renderers: shown before that work has finished, a frame came
     // out half drawn (the wallpaper twitched). The copy thread waits for it; the waits, their time and the ones given up after 200 ms.
+    uint32_t fSubmitHold[16], fHoldToCopy, fCopyHold;   // WindowServer frames still on their way to the GPU (X1EFrameHold.h)
     uint64_t fSubmitWork[16], fCopyWork, fGpuWaits, fGpuWaitNs, fGpuWaitMaxNs, fGpuLate;
     uint32_t fScanoutResource;
     unsigned fScanoutFailures;
@@ -5445,6 +5448,30 @@ uint64_t XnuDisplay::adrenoLastFence()
     return 0;
 }
 
+uint32_t XnuDisplay::adrenoHoldMark()
+{
+    uint32_t mark = 0;
+    if (!fAdrenoSvc || fAdrenoSvc->callPlatformFunction("X1EGpuHoldMark", false, &mark, nullptr, nullptr, nullptr) != kIOReturnSuccess)
+        return 0;
+    return mark;
+}
+
+bool XnuDisplay::adrenoWaitHold(uint32_t mark, uint64_t timeoutNs, uint32_t *outWaitUs)
+{
+    if (!mark || !fAdrenoSvc)
+        return true;
+    const uint64_t begin = mach_absolute_time();
+    const IOReturn ret = fAdrenoSvc->callPlatformFunction("X1EGpuWaitHold", false,
+                                                          reinterpret_cast<void *>(static_cast<uintptr_t>(mark)),
+                                                          reinterpret_cast<void *>(static_cast<uintptr_t>(timeoutNs)),
+                                                          nullptr, nullptr);
+    uint64_t took = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &took);
+    if (outWaitUs)
+        *outWaitUs += static_cast<uint32_t>(took / 1000ULL);
+    return ret == kIOReturnSuccess;
+}
+
 uint32_t XnuDisplay::adrenoFreqMHz()
 {
     if (!fAdrenoSvc)
@@ -6031,6 +6058,7 @@ IOReturn XnuDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsign
         const unsigned idx = at<uint32_t>(rec, kSwapRecordID) % 16;
         fSubmitTime[idx] = mach_absolute_time();
         fSubmitWork[idx] = fGpu.ready() ? droidvm_virtgpu_submitted() : adrenoLastFence();
+        fSubmitHold[idx] = adrenoHoldMark();
     }
     const uint8_t *r = reinterpret_cast<const uint8_t *>(rec);
     if (r && __atomic_load_n(&fBacklight, __ATOMIC_RELAXED) && r[x1e_bl::kSwapBrightnessPresent + kBrightnessOffsetDelta]) {
@@ -6840,6 +6868,7 @@ void XnuDisplay::program_hardware_gated()
     const unsigned swapIdx = at<uint32_t>(swap, kSwapRequestID) % 16;
     uint64_t &submitted = fSubmitTime[swapIdx];
     const uint64_t work = fSubmitWork[swapIdx];
+    fHoldToCopy = fSubmitHold[swapIdx];
     const uint64_t submittedAt = submitted;   // kept for the frame trace: the fence statistics below clear it
     if (submitted) {
         uint64_t waited = 0;
@@ -7009,6 +7038,9 @@ void XnuDisplay::requestCopy(IOSurface *surface, bool refresh, uint64_t work)
     fCopyNext = surface;
     fCopyRefresh = refresh;
     fCopyWork = work;
+    fCopyHold = refresh ? 0 : fHoldToCopy;
+    if (!refresh)
+        fHoldToCopy = 0;
     fCopySeq = refresh ? 0u : fLatchSeqToCopy;
     fLatchSeqToCopy = 0;
     fCopyRequestTime = mach_absolute_time();
@@ -7044,6 +7076,7 @@ void XnuDisplay::copyLoop()
         }
         bool refresh = fCopyRefresh;
         const uint64_t work = fCopyWork;
+        const uint32_t hold = fCopyHold;
         const uint32_t seq = fCopySeq;
         fCopySeq = 0;
         fCopyNext = nullptr;
@@ -7095,6 +7128,8 @@ void XnuDisplay::copyLoop()
                     fGpuLate++;
             }
         } else if (work || fAdrenoSvc) {
+            if (hold && !adrenoWaitHold(hold, 50000000ULL, &frameGpuWaitUs))
+                fGpuLate++;
             uint64_t firstPa = 0;
             if (gX1ESurfaceFence && fDpuFlipMode >= 2u && fDpuSmmuReady)
                 firstPa = preUbwc.matched && preUbwc.firstPa ? preUbwc.firstPa : lookupDpuSlotPa(surface);
