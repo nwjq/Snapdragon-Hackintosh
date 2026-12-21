@@ -82,7 +82,7 @@ static uint64_t      gScanLogged[2];
 static uint64_t      gScanRecentPa[32];
 static uint32_t      gScanRecentIdx = 0;
 static IOSimpleLock *gScanLock = nullptr;
-static x1e_gpu::SurfaceFenceTable gSurfFence{};
+static x1e_gpu::SurfaceFenceTable *gSurfFence = nullptr;   // on the heap (9 KiB): the collection's __DATA has no room to spare; set before gScanLock
 static uint64_t gScanQueries, gScanWaits;
 static x1e_gpu::ScanoutUbwcTable gScanoutUbwc{};
 static IOLock *gScanoutUbwcLock = nullptr;
@@ -335,7 +335,7 @@ void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool co
     if (!gScanLock)
         return;
     IOSimpleLockLock(gScanLock);
-    gSurfFence.recordSubmit(pages, count, complete, fence, ring);
+    gSurfFence->recordSubmit(pages, count, complete, fence, ring);
     IOSimpleLockUnlock(gScanLock);
 }
 
@@ -415,6 +415,13 @@ bool NativeAdrenoGpuPublished::init(OSDictionary *dict)
     setProperty("chip-id", 0x43050C01ULL, 32);
     setProperty("model", "Qualcomm Adreno X1-85");
     setProperty("NativeSandboxGrantProcess", "*");
+    if (!gSurfFence) {
+        void *table = IOMalloc(sizeof(*gSurfFence));
+        if (!table)
+            return false;
+        bzero(table, sizeof(*gSurfFence));   // what its member initializers give
+        gSurfFence = static_cast<x1e_gpu::SurfaceFenceTable *>(table);
+    }
     if (!gScanLock)
         gScanLock = IOSimpleLockAlloc();
     if (!gScanLock)
@@ -484,8 +491,8 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
                 X1EGpuRecoveryStats rec{};
                 x1eGpuGetRecoveryStats(&rec);
                 if (rec.recoveryEpoch)
-                    gSurfFence.recordRecovery(rec.recoveryEpoch);
-                gSurfFence.query(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param1)), reply);
+                    gSurfFence->recordRecovery(rec.recoveryEpoch);
+                gSurfFence->query(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param1)), reply);
                 IOSimpleLockUnlock(gScanLock);
             } else {
                 return kIOReturnNotReady;
