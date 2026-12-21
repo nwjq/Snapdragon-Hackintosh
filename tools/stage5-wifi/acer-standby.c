@@ -3,6 +3,33 @@
 // The Acer keeps PCIe and RAM powered in s2idle. Tell the radio to stop
 // queuing traffic for a host which will not service the rings during sleep.
 #include "ath12k-src/mac.h"
+#include "ath12k-src/pci.h"
+#include "ath12k-src/mhi.h"
+
+// The radio's WoW acknowledgement does not suspend the PCIe transport.
+// Use the driver's confirmed state bit, as both MHI helpers return void.
+static int acer_mhi_pm(struct ath12k_base *ab, bool enter)
+{
+    struct ath12k_pci *pci = ath12k_pci_priv(ab);
+    struct mhi_controller *mhi = pci->mhi_ctrl;
+    if (!mhi || !test_bit(ATH12K_MHI_POWER_ON, &pci->mhi_state))
+        return 0; // Keep the previous WoW handshake if MHI is unavailable.
+    if (enter == !!test_bit(ATH12K_MHI_SUSPEND, &pci->mhi_state))
+        return 0;
+
+    // Startup allows 90 seconds. Sleep allows 350 ms including the radio
+    // acknowledgement (200 ms) and up to two waits for MHI state changes.
+    unsigned timeout = mhi->timeout_ms;
+    mhi->timeout_ms = 55;
+    if (enter)
+        ath12k_mhi_suspend(pci);
+    else
+        ath12k_mhi_resume(pci);
+    mhi->timeout_ms = timeout;
+
+    // A busy transport can stay awake. Do not send host wake over M3.
+    return !enter && test_bit(ATH12K_MHI_SUSPEND, &pci->mhi_state) ? -EIO : 0;
+}
 
 static int acer_host_awake(struct ath12k *ar)
 {
@@ -59,8 +86,10 @@ static int acer_station_pm(struct ath12k *ar, int enter)
                                          WMI_STA_KEEPALIVE_INTERVAL_DEFAULT);
         if (rc) return rc;
         rc = acer_radio_sleep(ar);
-        if (!rc) return 0;
+        if (!rc) return acer_mhi_pm(ab, true);
     } else {
+        rc = acer_mhi_pm(ab, false);
+        if (rc) return rc;
         rc = acer_host_awake(ar);
     }
     // Waiting pumps transport work, including disconnects. Walk the live
