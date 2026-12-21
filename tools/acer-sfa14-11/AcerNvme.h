@@ -55,4 +55,42 @@ Result enable(uint64_t *table, Request request)
     r.known = !r.status && expected(table);
     return r;
 }
+
+struct Link {
+    uint32_t root = 0, card = 0; // Link Control before the change
+    bool enabled = false;
+};
+
+// Firmware sets up the L1 substates of this link but leaves ASPM off, so the
+// SSD's PHYs stay in L0 for good, in use and asleep. Root is the port's
+// configuration space and Card the SSD's. PCIe r4.0 5.4.1.3: turn L1 on
+// upstream first, off downstream first.
+template<class Root, class Card>
+Link enableL1(Root &root, Card &card)
+{
+    Link link;
+    if (root.r32(0) != 0x011117cb || card.r32(0) != 0x501b2646 || (root.r32(0x70) & 255) != 0x10 ||
+        (card.r32(0x80) & 255) != 0x10 || !(root.r32(0x80) & 0x20000000u)) return link;
+    const uint32_t rootCap = root.r32(0x7c), cardCap = card.r32(0x8c);
+    const unsigned limit = (card.r32(0x84) >> 9) & 7;
+    if (!(rootCap & cardCap & (1u << 11)) || ((rootCap >> 15) & 7) > limit ||
+        ((cardCap >> 15) & 7) > limit) return link;
+    // Write the low half only, the upper half is Link Status with W1C bits.
+    link.root = root.r32(0x80) & 0xffff;
+    link.card = card.r32(0x90) & 0xffff;
+    if ((link.root | link.card) & 3) return link;
+    root.w32(0x80, link.root | 2);
+    if ((root.r32(0x80) & 0xffff) != (link.root | 2)) {
+        root.w32(0x80, link.root);
+        return link;
+    }
+    card.w32(0x90, link.card | 2);
+    if ((card.r32(0x90) & 0xffff) != (link.card | 2)) {
+        card.w32(0x90, link.card);
+        root.w32(0x80, link.root);
+        return link;
+    }
+    link.enabled = true;
+    return link;
+}
 } // namespace acer_nvme

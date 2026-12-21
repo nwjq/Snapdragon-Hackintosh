@@ -2695,7 +2695,7 @@
              return false;
          }
          const uint64_t end = lba + nblks - 1;
-@@ -525,6 +525,31 @@
+@@ -525,6 +525,38 @@
          const uint8_t *id = static_cast<const uint8_t *>(ident.va);
          copy_trimmed(product_, sizeof(product_), id + 24, 40);
          copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
@@ -2723,6 +2723,13 @@
 +            snprintf(desc, sizeof(desc), "enabled=%u known=%u configured=%u status=%d",
 +                     result.enabled, result.known, result.configured, result.status);
 +            setProperty("AcerNVMeAPST", desc);
++            uint32_t l1 = 1;
++            PE_parse_boot_argn("acer-nvme-l1", &l1, sizeof(l1));
++            if (l1) {
++                const auto link = acer_nvme::enableL1(rp, ssd);
++                snprintf(desc, sizeof(desc), "l1=%u root=%#x ssd=%#x", link.enabled, link.root, link.card);
++                setProperty("AcerNVMeLink", desc);
++            }
 +        }
      }
 
