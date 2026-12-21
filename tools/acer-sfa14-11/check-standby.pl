@@ -47,6 +47,7 @@ sub sample {
         $record{$key} = counters($1) if $power =~ /"\Q$key\E" = "([^"]*)"/;
     }
     $record{AcerVideoSleep}{skip} = $1 if $power =~ /"AcerVideoSleep" = "[^"]*\bskip=(\w+)/;
+    $record{AcerPlatformSleep} = $1 if $power =~ /"AcerPlatformSleep" = "([^"]+)"/;
     return \%record;
 }
 
@@ -90,6 +91,9 @@ if (defined $b->{cpu} && defined $b->{cpu}{polls}) {
 }
 # Firmware residency over the last pair of driver notifications. These
 # windows include a little driver work and are independent of battery loss.
+if (defined $b->{AcerPlatformSleep}) {
+    print "AcerPlatformSleep $b->{AcerPlatformSleep}\n";
+}
 if (ref $b->{AcerDspSleep} eq 'HASH') {
     for my $name (qw(adsp cdsp)) {
         my ($ms, $idle, $entries) = @{$b->{AcerDspSleep}}{

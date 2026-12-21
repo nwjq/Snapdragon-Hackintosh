@@ -6,6 +6,21 @@ using namespace acer_dsp;
 int main()
 {
     const uint64_t hz = 19200000;
+    uint32_t rpm[0x400/4]{};
+    auto read = [&](unsigned off) { assert(off < sizeof(rpm) && !(off & 3)); return rpm[off/4]; };
+    assert(!rpmSample(read, 0, hz).now && !rpmSample(read, 3, hz).now);
+    auto *row = rpm + 0x88/4;
+    row[0] = 0x20726464;
+    auto empty = rpmSample(read, 2, hz);
+    assert(interval(empty, rpmSample(read, 2, 2*hz), hz).windowMs == 1000);
+    row[1] = 1;
+    row[2] = hz;
+    row[4] = 2*hz;
+    row[6] = hz;
+    auto delta = interval(empty, rpmSample(read, 2, 3*hz), hz);
+    assert(delta.idleMs == 1000 && delta.entries == 1);
+    auto unstable = [&](unsigned off) { return off == 0x8c ? ++row[1] : read(off); };
+    assert(!rpmSample(unstable, 2, 3*hz).now);
     // One open interval spans both samples. No new entries over 8 hours.
     auto a = sample({1, hz, hz / 2, 0}, hz * 2);
     auto b = sample({1, hz, hz / 2, 0}, hz * (2 + 28800));

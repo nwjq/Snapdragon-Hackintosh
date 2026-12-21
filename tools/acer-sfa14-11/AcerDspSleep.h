@@ -35,6 +35,27 @@ struct Interval {
     uint64_t windowMs, idleMs;
     uint32_t entries;
 };
+// RPMh has valid all-zero rows before the first platform collapse.
+// Missing or unstable rows must remain distinguishable from zero residency.
+template<class Read>
+static inline Sample rpmSample(Read read, unsigned row, uint64_t now)
+{
+    constexpr uint32_t tags[] = {0x64736f61, 0x64737863, 0x20726464}; // aosd, cxsd, ddr
+    if (row >= 3 || !now) return {};
+    const unsigned base = 0x48 + row * 32;
+    if (read(base) != tags[row]) return {};
+    auto ticks = [&](unsigned off) {
+        const uint64_t hi = read(base + off + 4);
+        return (hi << 32) | read(base + off);
+    };
+    auto snapshot = [&]() -> Raw {
+        return {read(base + 4), ticks(8), ticks(16), ticks(24)};
+    };
+    const auto r = snapshot();
+    if (!r.same(snapshot())) return {};
+    if (!r.count && !r.entered && !r.exited && !r.accumulated) return {now, 0, 0};
+    return sample(r, now);
+}
 static inline Interval interval(Sample a, Sample b, uint64_t hz)
 {
     if (!hz || !a.now || b.now <= a.now || b.count < a.count || b.total < a.total) return {};
@@ -44,6 +65,54 @@ static inline Interval interval(Sample a, Sample b, uint64_t hz)
 }
 
 #ifndef ACER_DSP_HOST_TEST
+// X1E80100 APPS RSC DRV-2 has three active, two sleep and two wake TCSes.
+// Read enable masks only. Old command data in disabled slots is not a vote.
+static void platformSleep(bool enter)
+{
+    using namespace x1e_adsp_pas;
+    static Window stats;
+    static Sample start[3];
+    static uint32_t masks[4], config;
+    static bool armed;
+    if (enter) {
+        armed = false;
+        if (!stats.open(0x0c3f0000ULL, 0x400)) return;
+        X1ERpmhLockGuard guard(0);
+        config = 0;
+        for (auto &mask : masks) mask = UINT32_MAX;
+        if (guard.locked && gRscW.va) {
+            const auto layout = qcom_rsc_layout(gRscW.rd32(0));
+            config = gRscW.rd32(0x0c);
+            if (((config >> 12) & 63u) >= 7 && (config >> 27)) {
+                for (unsigned i = 0; i < 4; ++i)
+                    masks[i] = gRscW.rd32(kRscTcsOff + (3 + i) * layout.tcs_stride + layout.cmd_enable);
+            }
+        }
+    } else if (!armed) return;
+    const auto read = [](unsigned off) { return stats.rd32(off); };
+    const uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
+    const uint64_t hz = __builtin_arm_rsr64("CNTFRQ_EL0");
+    Interval d[3]{};
+    unsigned valid = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto current = rpmSample(read, i, now);
+        if (enter) start[i] = current;
+        else {
+            d[i] = interval(start[i], current, hz);
+            if (d[i].windowMs) valid |= 1u << i;
+        }
+    }
+    armed = enter;
+    if (enter) return;
+    char line[280];
+    snprintf(line, sizeof(line),
+             "valid=%#x ms=%llu aosd_ms=%llu cxsd_ms=%llu ddr_ms=%llu entries=%u/%u/%u "
+             "cfg=%#x sleep_en=%#x/%#x wake_en=%#x/%#x",
+             valid, d[0].windowMs, d[0].idleMs, d[1].idleMs, d[2].idleMs,
+             d[0].entries, d[1].entries, d[2].entries, config, masks[0], masks[1], masks[2], masks[3]);
+    gX1EDisplay->setProperty("AcerPlatformSleep", line);
+}
+
 static inline Sample read(const QcomSmem &smem, uint16_t host, uint16_t item)
 {
     QcomSmemPartition part{};
@@ -92,6 +161,7 @@ static void acerDspStandby(bool enter)
 {
     static acer_dsp::Sample adsp{}, cdsp{};
     if (!gX1EBattSmemMap || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return;
+    acer_dsp::platformSleep(enter);
     QcomSmem smem{reinterpret_cast<volatile uint8_t *>(gX1EBattSmemMap->getVirtualAddress()),
                   x1e_adsp_survey::kSmemSize};
     // Qualcomm SMEM sleep stats, ADSP (2,606) and CDSP (5,607).
