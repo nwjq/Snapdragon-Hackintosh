@@ -23,6 +23,13 @@
 
 自动调试只做短时睡眠和恢复对照。整夜掉电由用户另行体验，不再为此暂停开发。
 
+**I06 外部实现对照，12 月 21 日。** 重点看整机电源域和内存驻留，同时保留唤醒能力。
+
+- [Yoga Slim 7x 上游](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/be5273c/patches/xnu-x1e/0038-x1e-s2idle-system-sleep.patch#L773-L824)用 WFI 等待和定时检查。最新 [#26](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/26) 只改部署前的启动参数检查。宏碁另有 C4 和 CL5，成功返回不能证明整机已深睡。
+- [小米 Pad 6 Pro](https://github.com/TunJinshou050608/UniXNU-liuqin/tree/6915c3b6d6a84fa9611a6ee4758695428ef14663)这份移植尚处初期。[Pad 6S Pro](https://github.com/UniXNU/UniXNU-sheng/blob/358df514adf25918951b6391954964776d215315/reports/macos-sleep-wake.md)用 PSCI 关闭副核，主核等待。12 GB 版有约一分钟定时及按键、开盖唤醒记录，未给出过夜能耗。
+- [一加平板 2 Pro](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/190aa67ffd3069f0e4b33e0123f2e9b8c246e615)在[睡眠时撤回启动固件遗留的总线请求](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/190aa67ffd3069f0e4b33e0123f2e9b8c246e615/kernel/patches/xnu-12377.121.6/local/arm64-withdraw-boot-chain-and-unused-HLOS-BCMs-in-the-sleep-.patch)，唤醒时恢复。该机核心电源域关闭后 CPU 定时器无法唤醒，改用[电源管理芯片的 RTC 中断](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/190aa67ffd3069f0e4b33e0123f2e9b8c246e615/kernel/patches/xnu-12377.121.6/local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch)。宏碁需先验证独立唤醒源，再试撤回带宽。不能照搬 SM8750 的资源编号或关闭显示共享电源。
+- [同芯片 Surface Pro 11 的 Linux 实测](https://lists.openwall.net/linux-kernel/2026/10/20/465)有 10308 秒睡眠记录，CXSD、AOSD、DDR 低功耗占比分别为 100%、99.8%、100%。撤销单个带宽监控补丁仍能达到，不能把该补丁当作通用修复。
+
 **08:17–08:24，I06 接电短睡排查。** m148 睡 15.001 秒，m149 睡 12.001、11.001 秒。12 核均返回，三个簇无拒绝。后两轮视频电源域都停过，未报错。首轮 15.103 秒的驱动窗口内，音频 DSP 低功耗 15.102 秒，计算 DSP 低功耗 15.103 秒。未测出这次过夜失电的具体原因。
 
 **USB 仍有疑点。** 原来的枚举兼容逻辑拦截端口挂起并主动唤醒 U3。m149 在整机睡眠时放行系统请求，临时采样仍看到相机和多口控制器停机前最后一次端口状态为 U0。主机控制器停机和端口进入 U3 是两个不同指标。两次醒来后摄像头、集线器、指纹桥和 ESP32 均重新枚举，网络首次请求都返回 200。未验证指纹功能，也没有据此判定省电。
