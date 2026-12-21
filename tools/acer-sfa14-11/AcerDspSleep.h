@@ -135,7 +135,11 @@ static inline Sample read(const QcomSmem &smem, uint16_t host, uint16_t item)
         const auto before = snapshot();
         __asm__ volatile("isb" ::: "memory");
         const uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
-        if (before.same(snapshot())) return sample(before, now);
+        if (before.same(snapshot())) {
+            // A subsystem that has never gone down publishes zeros. That is a valid start of an interval.
+            if (!before.count && !before.entered && !before.exited && !before.accumulated) return {now, 0, 0};
+            return sample(before, now);
+        }
     }
     return {};
 }
@@ -159,7 +163,7 @@ static void acerAdspStandby(bool enter)
 
 static void acerDspStandby(bool enter)
 {
-    static acer_dsp::Sample adsp{}, cdsp{};
+    static acer_dsp::Sample adsp{}, cdsp{}, apss{};
     if (!gX1EBattSmemMap || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return;
     acer_dsp::platformSleep(enter);
     QcomSmem smem{reinterpret_cast<volatile uint8_t *>(gX1EBattSmemMap->getVirtualAddress()),
@@ -167,19 +171,24 @@ static void acerDspStandby(bool enter)
     // Qualcomm SMEM sleep stats, ADSP (2,606) and CDSP (5,607).
     const auto audio = acer_dsp::read(smem, 2, 606);
     const auto compute = acer_dsp::read(smem, 5, 607);
+    // The CPU complex itself (any host, 631). Zero entries mean the system state was never reached.
+    const auto cores = acer_dsp::read(smem, QCOM_SMEM_HOST_GLOBAL, 631);
     if (enter) {
         adsp = audio;
         cdsp = compute;
+        apss = cores;
         return;
     }
     const uint64_t hz = __builtin_arm_rsr64("CNTFRQ_EL0");
     const auto a = acer_dsp::interval(adsp, audio, hz);
     const auto c = acer_dsp::interval(cdsp, compute, hz);
-    adsp = cdsp = {};
-    char line[200];
+    const auto p = acer_dsp::interval(apss, cores, hz);
+    adsp = cdsp = apss = {};
+    char line[280];
     snprintf(line, sizeof(line),
-             "adsp_ms=%llu adsp_idle_ms=%llu adsp_entries=%u cdsp_ms=%llu cdsp_idle_ms=%llu cdsp_entries=%u",
-             a.windowMs, a.idleMs, a.entries, c.windowMs, c.idleMs, c.entries);
+             "adsp_ms=%llu adsp_idle_ms=%llu adsp_entries=%u cdsp_ms=%llu cdsp_idle_ms=%llu cdsp_entries=%u "
+             "apss_ms=%llu apss_idle_ms=%llu apss_entries=%u apss_total=%u",
+             a.windowMs, a.idleMs, a.entries, c.windowMs, c.idleMs, c.entries, p.windowMs, p.idleMs, p.entries, cores.count);
     gX1EDisplay->setProperty("AcerDspSleep", line);
 }
 #endif
