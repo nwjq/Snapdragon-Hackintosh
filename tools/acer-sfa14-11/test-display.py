@@ -67,9 +67,11 @@ void testVBL() {
         for (d.line = 0; d.line < total; ++d.line) {
             const unsigned row = d.line < total - 1600 ? 1600 : d.line - (total - 1600);
             assert(d.dpuActiveRow(d.line) == row);
-            // Measure time in physical scan lines. The target must wrap at line zero.
+            // Measure time in physical scan lines. Flips latch on line zero: the tick is past it, still inside blanking.
             assert(d.dpuNextVBL(d.line, total, &due));
-            assert(due == (total - d.line < total / 4 ? 2 * total : total));
+            const unsigned next = d.line < 16 ? 16 : total + 16;
+            assert(due == (next - d.line < total / 4 ? next + total : next));
+            assert(due % total >= 8 && due % total < d.fDpuVStart);
             // A wake never inserts a second period at either refresh rate.
             assert(due < d.line + total + total / 4u);
         }

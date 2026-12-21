@@ -1347,7 +1347,7 @@
          return false;
      }
 -    const uint32_t target = fDpuVStart + static_cast<uint32_t>(fVideo.v_height);   // first line after the active area
-+    const uint32_t target = fDpuVStart + fDpuHeight;   // first line after the active area
++    const uint32_t target = fDpuVStart + fDpuHeight + 16u;   // 80 us into blanking: flips latch on its first line, and a tick on that edge often missed them by one frame
      uint32_t lines = (target + fDpuVTotal - line) % fDpuVTotal;
      if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
          lines += fDpuVTotal;
