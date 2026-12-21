@@ -1558,8 +1558,10 @@ static void handleStandby()
     const uint64_t start = nowMs();
     auto vote = [&](unsigned c, uint32_t hz, uint32_t attr) {
         uint8_t pkt[X1E_GPR_MAX_PACKET];
-        const uint32_t len = x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID,
-                                              ++gEng.token, kClks[c], hz, attr);
+        const uint32_t len = c < AudioClocks::count
+            ? x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token, kClks[c], hz, attr)
+            : x1e_ar_prm_vote(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
+                              c == AudioClocks::count ? X1E_AR_HW_MACRO : X1E_AR_HW_DCODEC, hz != 0);
         return sendCmdWait(pkt, len, hz ? X1E_AR_OP_PRM_REQUEST : X1E_AR_OP_PRM_RELEASE, nullptr, 35u, 80u);
     };
 
