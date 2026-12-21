@@ -6,12 +6,47 @@
 rustc's arm64e code calls function pointers with a plain blr/br, which faults on the signed pointers the rest of an arm64e process hands
 out (drivers/AdrenoMetal/bridge/RustPacBoundary.c). Every blr Xn / br Xn inside a function the link map attributes to an object of
 ARCHIVE_NAME becomes bl / b to nmb_pac_call_xN (xpaci; br), in place, before the image is signed. Intra-function jump-table `br Xn`
-(immediately preceded by `add Xn, Xn, Xm, {lsl,uxtw,sxtw} #2`) is skipped because nmb_pac_call_xN clobbers x16 across switch cases.
+(its target last written by `add Xn, Xn, Xm, {lsl,uxtw,sxtw} #2`, possibly a few scheduled instructions earlier) is skipped because
+nmb_pac_call_xN clobbers x16 across switch cases.
 blr/br x30 is left alone and counted."""
 import re
 import struct
 import sys
 from pathlib import Path
+
+LOOKBACK = 8
+
+
+def writes(word, reg):
+    """Whether `word` may write Xreg. Only the forms the scheduler moves between a jump table's add and br are cleared; any other
+    instruction naming reg in a destination field counts as a write."""
+    if (word & 0x3B000000) == 0x39000000 or (word & 0x3B200000) == 0x38000000:  # single load/store
+        store = ((word >> 22) & 3) == 0
+        writeback = (word & 0x3B000000) == 0x38000000 and (word >> 10) & 1
+        return (not store and not word & (1 << 26) and (word & 31) == reg) or (bool(writeback) and ((word >> 5) & 31) == reg)
+    if (word & 0x3A000000) == 0x28000000:  # load/store pair
+        load = word & (1 << 22) and not word & (1 << 26)
+        return (bool(load) and reg in (word & 31, (word >> 10) & 31)) or (bool(word & (1 << 23)) and ((word >> 5) & 31) == reg)
+    return (word & 31) == reg
+
+
+def branches(word):
+    return (word & 0x1C000000) == 0x14000000
+
+
+def jump_table(data, off, room, reg):
+    """Whether the br Xreg at `off` ends a switch: walk back, within the function, to the instruction that last wrote Xreg.
+      add xN, xN, xM, lsl #2          -> 0x8B000800 | (M << 16) | (N << 5) | N
+      add xN, xN, wM/xM, uxtw/sxtw #2 -> 0x8B204800 (uxtw) / 0x8B20C800 (sxtw)"""
+    for back in range(4, min(room, LOOKBACK * 4) + 1, 4):
+        word = struct.unpack_from('<I', data, off - back)[0]
+        same = ((word >> 5) & 31) == reg
+        if same and ((word & 0xFFE0FC1F) == (0x8B000800 | reg) or (word & 0xFFE07C1F) == (0x8B204800 | reg)):
+            return True
+        if branches(word) or writes(word, reg):
+            return False
+    return False
+
 
 if len(sys.argv) != 4:
     sys.exit(__doc__)
@@ -68,15 +103,9 @@ for address, size, index, name in symbols:
         if reg == 30:
             counts['x30'] += 1
             continue
-        if kind == 'br' and off >= 4:
-            prev = struct.unpack_from('<I', data, off - 4)[0]
-            # Intra-function switch jump table:
-            #   add xN, xN, xM, lsl #2       -> 0x8B000800 | (M << 16) | (N << 5) | N
-            #   add xN, xN, wM/xM, uxtw/sxtw #2 -> 0x8B204800 (uxtw) / 0x8B20C800 (sxtw)
-            if (((prev & 0xFFE0FC1F) == (0x8B000800 | reg)) and (((prev >> 5) & 31) == reg)) or \
-               (((prev & 0xFFE07C1F) == (0x8B204800 | reg)) and (((prev >> 5) & 31) == reg)):
-                counts['jt'] += 1
-                continue
+        if kind == 'br' and jump_table(data, off, pc - address, reg):
+            counts['jt'] += 1
+            continue
         delta = (tramp[reg] - pc) >> 2
         if not -(1 << 25) <= delta < (1 << 25):
             sys.exit('trampoline out of branch range at %#x' % pc)
