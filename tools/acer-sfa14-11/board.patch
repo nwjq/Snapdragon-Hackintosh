@@ -388,15 +388,13 @@
 +        acerDspStandby(true);
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          if (gX1ECpuFreqReady)
-@@ -4536,5 +4586,16 @@
+@@ -4536,5 +4586,14 @@
          return kIOReturnSuccess;
      }
 +    case kIOMessageSystemWillNotSleep:
-+        acerAdspStandby(false);
-+        acerEcStandby(false);
-+        acerVideoStandby(false);
-+        acerAudioStandby(false);
-+        return kIOReturnSuccess;
++        // Resume the same workers on cancellation. No wake token is owed.
++        messageArgument = nullptr;
++        [[fallthrough]];
      case kIOMessageSystemWillPowerOn: {
 +        acerDspStandby(false);
 +        acerAdspStandby(false);
@@ -1989,7 +1987,7 @@
                  }
              } else {
                  IOLog("[x1e-usb-probe] Address Device failed: cc=%u\n", (ev.status >> 24) & 0xffu);
-@@ -295,13 +351,42 @@
+@@ -295,13 +351,48 @@
      // Halt cleanly before handing over to AppleUSBXHCI
      mmioWrite32(base, capLen + 0x00u, 0u);
      for (int i = 0; i < 50 && !(mmioRead32(base, capLen + 0x04u) & 1u); i++) IOSleep(1);
@@ -2009,6 +2007,12 @@
  static uint64_t gXhciWrites64 = 0;
  static uint32_t gPortScWrLogCount = 0;
 +static volatile uint32_t *mpUsb2Ports;
++
++static bool acerUsbSleeping()
++{
++    const auto *shared = x1ePlatformShared();
++    return shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE);
++}
 +
 +// The two high-speed root ports enter U3 just before the host requests a
 +// descriptor. Let the guardian complete its two-phase resume outside the
@@ -2100,7 +2104,8 @@
                          }
                      }
                  }
-             } else if ((p1 & 3u) == 3u && p1Pls == 3u) {
+-            } else if ((p1 & 3u) == 3u && p1Pls == 3u) {
++            } else if ((p1 & 3u) == 3u && p1Pls == 3u && !acerUsbSleeping()) {
                  uint32_t wr15 = (p1 & 0x0E000200u) | (1u << 16) | (15u << 5); // LWS=1, PLS=15 (Resume)
                  mmioWrite32(base, p1Off, wr15);
 -                usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
@@ -2117,7 +2122,8 @@
 -            uint32_t p2Off = capLens[i] + 0x410u;
 +            uint32_t p2Off = capLens[i] + 0x400u + 16u*(lanes+lane);
              uint32_t p2 = mmioRead32(base, p2Off);
-             if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
+-            if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
++            if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u) && !acerUsbSleeping()) {
                  uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
                  mmioWrite32(base, p2Off, wr0);
                  if (wakeLogs < 24u) {
@@ -2326,7 +2332,7 @@
          uint32_t lo = r[offset / 4u];
          uint32_t hi = r[(offset + 4u) / 4u];
          uint64_t val = (uint64_t)lo | ((uint64_t)hi << 32);
-@@ -1210,12 +1388,31 @@
+@@ -1210,15 +1388,34 @@
      // Slot 420: intercept 32-bit register writes to prevent DWC3 U3 suspend dead-end
      void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
      {
@@ -2358,8 +2364,13 @@
 +                value &= ~(1u << 10);
 +            }
          } else if (isPortSc) {
-             // PORTSC: block LWS=1 && PLS=3 (U3 Suspend), keeping port active in U0
-             if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
+-            // PORTSC: block LWS=1 && PLS=3 (U3 Suspend), keeping port active in U0
+-            if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
++            // Preserve the enumeration workaround, but allow real system U3.
++            if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u) && !acerUsbSleeping()) {
+                 value &= ~((1u << 16) | (0xfu << 5));
+             }
+             uint32_t n = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
 @@ -1235,6 +1432,30 @@
      void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override
      {
