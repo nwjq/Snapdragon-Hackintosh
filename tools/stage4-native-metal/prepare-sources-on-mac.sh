@@ -3,6 +3,10 @@
 # NativeAdrenoMetalV2.bundle (v59, Geekbench 7 Metal 20,619 / OpenCL 15,427 on the Yoga Slim 7x).
 #
 #   src/                 UniXNU/NativeMetal f884d7e (MIT) + patches/NativeMetal-x1e-v59.patch
+#                        + patches/NativeMetal-x1e-smooth.patch: the Rust half of upstream's December 2026 CPU work
+#                          (21deec4 bb12492 5d76ba3 d611425 be181ba d24fb76 2312695, metal-plan part of 3d30634,
+#                          by Jelly10086) and the frame hold method. build-bundle-on-mac.sh applies the frontend
+#                          half (the same commits, 38d0e19 6a24ac4 1d87a67) from patches/frontend-smooth.patch
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
 #   venv/                Python with meson's mako dependency
@@ -20,7 +24,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,mesa-85fda3b-x1e-ir3.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-smooth.patch,mesa-85fda3b-x1e-ir3.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -32,6 +36,10 @@ if [ ! -d src ]; then
   git clone -q https://github.com/UniXNU/NativeMetal.git src
   git -C src checkout -q f884d7ea60213e366d6b3da4d3427ac151b41ad2
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-v59.patch"
+fi
+# Also brings a source tree laid out before this patch existed up to date.
+if ! grep -q nm_v2_device_frame_hold src/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-smooth.patch"
 fi
 
 if [ ! -d mesa ]; then
@@ -63,5 +71,5 @@ if [ ! -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a ]; then
     src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
     src/util/libmesa_util.a src/util/libmesa_util_simd.a
 fi
-echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59, Mesa 85fda3b + ir3 fixes"
+echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + smooth, Mesa 85fda3b + ir3 fixes"
 REMOTE_EOF
