@@ -49,3 +49,4 @@
 0050-x1e-quiet-boot.patch
 0051-x1e-mount-vm-by-role.patch
 0052-x1e-acer-pon-wake-irq.patch
+0053-x1e-sandbox-grant-by-signing-id.patch
