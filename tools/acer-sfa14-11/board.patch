@@ -1,6 +1,7 @@
 --- a/AcerDisplay.cpp
 +++ b/AcerDisplay.cpp
-@@ -33,5 +33,9 @@
+@@ -32,7 +32,11 @@
+ #include "DroidVMVirtioGpu.h"
  #include "X1EDpuTiming.h"
  #include "X1EEdpAux.h"
 -#include "X1ETypecDp.h"
@@ -11,7 +12,9 @@
 +#include "AcerEdpSleep.h"
  #include "X1EDpuPcc.h"
  #include "X1EDpu10Bit.h"
-@@ -141,5 +142,7 @@
+ #include "X1ECpuFreq.h"
+@@ -142,7 +146,9 @@ static int gX1EExternalIrq = 0;
+ static int gX1EExternalRates = 0;
  static uint32_t gX1EDpRecoveries = 0;
  static bool gX1ESecondPort = false;
 -static x1e_typec_dp::DpConnectors gX1EDpConnectors{};
@@ -20,7 +23,8 @@
 +static volatile uint8_t *gAcerHpd = nullptr;
  static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
  static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
-@@ -421,7 +424,27 @@
+ // 4.53 (G4e): UBWC 4.0 compressed scanout mode (0=off/linear, 1=kernel 3-band pattern, 2=Sidecar UBWC BO)
+@@ -423,7 +429,27 @@ private:
      // without jumping to an unsupported higher rate stored in old WindowServer preferences.
      uint32_t fRefreshHz;
      uint32_t fHostMaxHz;
@@ -49,7 +53,7 @@
      uint32_t fTimingCount;
      uint32_t fTimingHz[kMaxTimings];
      // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
-@@ -465,9 +473,26 @@
+@@ -467,9 +493,26 @@ private:
      void publishCursorDiag();
  public:
      void cursorKnobChanged();
@@ -79,13 +83,15 @@
      void setDpuUbwcMode(int mode);
      int runDpu10BitSelfTest(int mode);
      IOReturn triggerTracePublish(int mode);
-@@ -676,4 +684,5 @@
+@@ -680,6 +723,7 @@ private:
+     uint64_t fStripeSrcWidth = 0;
      uint64_t fStripeSrcHeight = 0;
      bool fStripeScaled = false;
 +    uint32_t fAcerClip = UINT32_MAX;  // fixed for the entire worker batch
      bool fStripeB3A8 = false;
      bool fStripeStop = false;
-@@ -811,12 +820,9 @@
+     uint32_t fStripeGen = 0;
+@@ -816,12 +860,9 @@ private:
      uint32_t fDpuVStart = 0;        // first active line (INTF_DISPLAY_V_START_F0 / hsync period)
      uint32_t fDpuMilliHz = 0;       // panel refresh measured from INTF_FRAME_COUNT, in mHz
      IOLock *fDpuCtlLock = nullptr;  // leaf lock guarding CTL_0 (0x15000) writes
@@ -101,7 +107,25 @@
      IOCommandGate *fDpuRefreshGate = nullptr;
      uint32_t fDpuRateWinStartFrame = 0;
      uint64_t fDpuRateWinStartNs = 0;
-@@ -1048,27 +1054,38 @@
+@@ -848,7 +889,7 @@ public:
+ private:
+     void keepPanelPhase_gated();
+     void waitPanelSlew();
+-    bool dpuRateSwitching() const { return __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE) == 1; }
++    bool dpuRateSwitching() const { return __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE) == 1; }
+     IOTimerEventSource *fVBL;
+     DisplayColorRemapMode fColorRemapMode;
+     uint32_t fSurfaceFormat;
+@@ -995,7 +1036,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vbl_log, CTLTYPE_INT | CTLFLAG_RW | CTLF
+             "X1E 4.51: enable periodic 2s/10s VBL IOLog summaries (0=off, 1=on)");
+ // WindowServer's display timer runs on multiples of the refresh period of the mach clock, wherever the panel is in its own. How long
+ // after the timer the panel latches is fixed at boot by chance, and decides whether a busy frame makes the next latch.
+-static int gX1EPanelPhaseUs = -1;   // where to keep it at 120 Hz (-1: leave it)
++static int gX1EPanelPhaseUs = 7500;   // where to keep it at 120 Hz (-1: leave it); 5200 scrolls 71 frames a second, 7500 84
+ static uint32_t gX1EPanelSlewing = 0, gX1EPanelSlewFailures = 0;
+ static thread_call_t gX1EPanelSlewCall = nullptr;
+ static void x1ePanelSlew(thread_call_param_t, thread_call_param_t)
+@@ -1092,27 +1133,38 @@ static int x1eArm64MmRegsSysctl(struct sysctl_oid *, void *, int, struct sysctl_
  SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_arm64_mm_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
              nullptr, 0, x1eArm64MmRegsSysctl, "A",
              "X1E M4a: read SCTLR_EL1, TCR_EL1, MAIR_EL1, MIDR_EL1");
@@ -147,17 +171,17 @@
  static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
  {
      (void)arg1;
-@@ -1301,6 +1307,9 @@
+@@ -1345,6 +1397,9 @@ static uint16_t gX1EBrightnessSavedRaw = 1024u;
  static int gX1EBrightnessPct = 50;
  static bool gX1EBrightnessInited = false;
-
+ 
 +#include "AcerPwm.h"
 +#include "AcerPanel.h"
 +
  static constexpr uint16_t kX1EOledStepTable[16] = {
      20u, 44u, 80u, 128u, 188u, 260u, 348u, 452u,
      576u, 720u, 888u, 1080u, 1296u, 1536u, 1792u, 2047u
-@@ -1365,6 +1374,8 @@
+@@ -1409,6 +1464,8 @@ int x1eEdpSetRaw(uint16_t raw, bool saveForWake)
      auto *display = gX1EDisplay;
      if (!display)
          return ENODEV;
@@ -166,13 +190,16 @@
      if (!gX1EEdpAuxLock)
          gX1EEdpAuxLock = IOLockAlloc();
      if (gX1EEdpAuxLock)
-@@ -2780,4 +2780,5 @@
+@@ -2827,6 +2884,7 @@ void x1eAudioGlinkPoll()
+ }
  static bool gX1EPmicUp = false;
  static uint32_t gX1EBattPollTicks = 0u;
 +static acer_battery::Discharge gAcerDischarge;
  static x1e_batt::BattSnapshot gX1EBattSnap = {
      .timeToEmptySec = x1e_batt::kUnknownTime,
-@@ -2832,4 +2832,7 @@
+     .timeToFullSec = x1e_batt::kUnknownTime,
+@@ -2879,6 +2937,9 @@ static void x1eBattInvalidateTelemetryLocked()
+         gX1EBattSnap.appliedStop = 100u;
          gX1EBattSnap.appliedResume = 95u;
      }
 +    gAcerDischarge = {};
@@ -180,7 +207,9 @@
 +    gX1EBattSnap.averageDischargeMa = 0;
      gX1EBattSnap.infoValid = false;
      gX1EBattSnap.statusValid = false;
-@@ -3003,6 +3014,6 @@
+     gX1EBattSnap.timeToEmptyValid = false;
+@@ -3121,8 +3182,8 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+                     ps.vid = pm.vid;
                      ps.events++;
                      const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
 -                    gX1EDpConnectors.update(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
@@ -189,7 +218,10 @@
 +                                                                    ps.svid, ps.hpd), restarting);
                      tp->pendingAckMask |= (1u << port);
                      IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
-@@ -3105,7 +3116,3 @@
+                           port, pm.orientation, pm.mux, hdr.opcode, svid, pm.svid, ext,
+@@ -3222,10 +3283,6 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+         gX1EBattSnap.powerState = st.power_state;
+         gX1EBattSnap.chgSource = st.charging_source;
          gX1EBattSnap.tempDeciK = st.temperature;
 -
 -        bool disch = (st.battery_state & 1u) != 0;
@@ -197,12 +229,11 @@
 -        bool ext   = (st.charging_source != 0u) || ((st.power_state & 1u) != 0);
          uint32_t denom = gX1EBattSnap.fullCap > 0u ? gX1EBattSnap.fullCap : gX1EBattSnap.designCap;
          int pct = 50;
-@@ -3115,19 +3122,28 @@
+         if (denom > 0u) {
+@@ -3233,21 +3290,30 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
+             if (pct > 100) pct = 100;
              if (pct < 0) pct = 0;
          }
-+        const auto flow = acer_battery::flow(st.battery_state, st.power_state,
-+                                             st.charging_source, st.rate, pct,
-+                                             gX1EBattSnap.appliedStop);
 -        int ma = 0;
 -        if (st.rate != 0xFFFFFFFFu && st.rate < 0x80000000u) {
 -            if (gX1EBattSnap.powerUnit == 0u && st.battery_voltage >= 3000u) {
@@ -212,6 +243,9 @@
 -            }
 -            if (disch && ma > 0) ma = -ma;
 -        }
++        const auto flow = acer_battery::flow(st.battery_state, st.power_state,
++                                             st.charging_source, st.rate, pct,
++                                             gX1EBattSnap.appliedStop);
 +        const uint32_t rate = acer_battery::magnitude(st.rate, flow.discharging);
 +        const int ma = acer_battery::currentMa(rate, gX1EBattSnap.powerUnit,
 +                                               st.battery_voltage, flow.discharging);
@@ -239,16 +273,19 @@
 +        gX1EBattSnap.limitHeld = flow.held;
          gX1EBattNeedStatus = false;
          x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
-@@ -3251,4 +3251,8 @@
+         publish = true;
+@@ -3298,6 +3364,10 @@ static void x1eBattPublishIoreg()
+         gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount, gX1EBattSnap.timeRxCount);
      gX1EDisplay->setProperty("X1EBattery", buf);
-
+ 
 +    snprintf(buf, sizeof(buf), "rate=0x%x estimateSec=%u meanMa=%d",
 +        gX1EBattSnap.rate,
 +        gX1EBattSnap.estimatedEmptySec, gX1EBattSnap.averageDischargeMa);
 +    gX1EDisplay->setProperty("AcerBatteryFlow", buf);
      char gbuf[384];
      snprintf(gbuf, sizeof(gbuf),
-@@ -3348,4 +3348,9 @@
+         "ver=%d broken=%d rxMsg=%u txMsg=%u rxData=%u unk=%u[%s]",
+@@ -3396,6 +3466,11 @@ static void x1eBattPollStepLocked()
          gX1EBattPollTicks++;
          const uint64_t now = mach_absolute_time();
          if (__atomic_exchange_n(&gX1EBattWakeReapply, 0, __ATOMIC_ACQ_REL) != 0) {
@@ -258,7 +295,12 @@
 +            gX1EBattSnap.timeToEmptyValid = false;
 +            gX1EBattSnap.timeToFullValid = false;
              gX1EBattNeedInfo = true;
-@@ -3397,7 +3410,13 @@
+             gX1EBattNeedStatus = true;
+             gX1EBattNeedTime = true;
+@@ -3513,11 +3588,17 @@ static void x1eBattPollStepLocked()
+     x1eBattPublishIoreg();
+ }
+ 
 +static void acerUpdateCooling(bool external);
 +
  static void x1eBattTimerCb(thread_call_param_t, thread_call_param_t)
@@ -272,49 +314,66 @@
 +    const bool valid = gX1EBattSnap.statusValid;
      bool qrtrFast = false;
      if (gX1EQrtrEnabled && !gX1EQrtrState.eolSeen && gX1EQrtrFastTicks < 100u) {
-@@ -3410,4 +3498,5 @@
+         gX1EQrtrFastTicks++;
+@@ -3527,6 +3608,7 @@ static void x1eBattTimerCb(thread_call_param_t, thread_call_param_t)
+     if (gX1ETypecPan && gX1EPmicUp && __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED) == 3)
          fast |= gX1ETypecPan->ucsi.active();
      if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
 +    if (valid) acerUpdateCooling(external);
-
+ 
      if (gX1EBattCall && gX1EBattRunning) {
-@@ -3414,2 +3426,5 @@
+         uint64_t dl = 0;
+@@ -3535,6 +3617,9 @@ static void x1eBattTimerCb(thread_call_param_t, thread_call_param_t)
+     }
+ }
+ 
 +#include "AcerAdspStandby.h"
 +static acer_dsp::PowerLimits gAcerPowerLimits;
 +
  static int x1eBattStartLocked()
  {
-@@ -3456,3 +3471,6 @@
+     if (gX1EBattRunning) return 0;
+@@ -3578,6 +3663,9 @@ static int x1eBattStartLocked()
+     gX1EPmicChan = qcom_glink_channel(&gX1EGlink, "PMIC_RTR_ADSP_APPS", 2048u, 4u, gX1EPmicRxStorage, &kPmicClient, nullptr, 1);
+     static const QcomGlinkClient kAudioClient = { x1eAudioStateCb, x1eAudioRecvCb };
      gX1EAudioChan = qcom_glink_channel(&gX1EGlink, "adsp_apps", 512u, 16u, gX1EAudioRxStorage, &kAudioClient, nullptr, 1);
 +    uint32_t panel = 0;
 +    if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2)
 +        gAcerPowerLimits.attach(gX1EGlink);
      if (gX1EQrtrEnabled)
          (void)x1eQrtrAttachLocked();
-@@ -4099,4 +4117,6 @@
+     if (!gX1EPmicChan)
+@@ -4221,6 +4309,8 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
+             tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
              tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
      }
 +    const size_t used = strlen(out);
 +    snprintf(out + used, sizeof(out) - used, " hdmiHPD=%d", gX1EDpConnectors.hpd());
      return SYSCTL_OUT(req, out, strlen(out) + 1u);
  }
-@@ -4181,5 +4201,5 @@
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_typec_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+@@ -4308,7 +4398,7 @@ static int x1eDp0CtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
+         if (val == 13 || val == 14 || val == 15)
              err = gX1EDisplay ? gX1EDisplay->dp0MirrorCtl(val) : ENODEV;
          else
 -            err = x1e_typec_dp::runCtrl(val, gX1EDpConnectors);
 +            err = x1e_typec_dp::runCtrl(val, gX1EDpConnectors, gX1ESecondPort);
          if (err == 0 && gX1EDisplay) {
              char dbuf[512];
-@@ -4317,5 +4331,5 @@
+             x1e_typec_dp::getStatus(dbuf, sizeof(dbuf));
+@@ -4439,7 +4529,7 @@ static int x1eDpUsbSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_re
+     auto *shared = x1ePlatformShared();
      if (!link || !shared || !link->lock) return ENODEV;
      IOLockLock(link->lock);
 -    const uint32_t bus = displayUsbBus(link->portIndex);
 +    const uint32_t bus = link->portIndex == 0 ? displayUsbBus(0) : 0;
      const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
          !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
-@@ -4511,4 +4525,65 @@
+         gX1EDpConnectors.candidate() == link->portIndex &&
+@@ -4638,6 +4728,67 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+     }
  }
-
+ 
 +#include "AcerEc.h"
 +#include "AcerVideoSleep.h"
 +#include "AcerDspSleep.h"
@@ -378,7 +437,9 @@
 +
  static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
                                            void *messageArgument, vm_size_t)
-@@ -4529,4 +4574,9 @@
+ {
+@@ -4656,6 +4807,11 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+             if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
                  gpuFn();
          }
 +        acerAudioStandby(true);
@@ -388,7 +449,9 @@
 +        acerDspStandby(true);
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
          if (gX1ECpuFreqReady)
-@@ -4536,5 +4586,14 @@
+             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
+@@ -4663,7 +4819,16 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+             acknowledgeSleepWakeNotification(messageArgument);
          return kIOReturnSuccess;
      }
 +    case kIOMessageSystemWillNotSleep:
@@ -403,7 +466,9 @@
 +        acerAudioStandby(false);
          IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
          __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
-@@ -4560,4 +4621,8 @@
+         __atomic_store_n(&gX1ECpuGovSleeping, 0, __ATOMIC_RELEASE);
+@@ -4687,6 +4852,10 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+         return kIOReturnSuccess;
      }
      case kIOMessageSystemHasPoweredOn: {
 +        acerAdspStandby(false);
@@ -412,7 +477,8 @@
 +        acerEcStandby(false); // retry if the bus was unavailable at WillPowerOn
          const int lidOpen = x1eReadLidOpenRaw();
          __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
-@@ -4601,7 +4615,9 @@
+         if (shared)
+@@ -4755,7 +4924,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
      sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
      sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
      sysctl_register_oid(&sysctl__debug_x1e_input_boost);
@@ -423,7 +489,8 @@
      sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
      sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
      sysctl_register_oid(&sysctl__debug_x1e_surface_fence);
-@@ -4670,4 +4684,9 @@
+@@ -4824,6 +4995,11 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
      sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
      {
 +        uint32_t panel = 0;
@@ -433,17 +500,16 @@
 +                                                x1e_typec_dp::kTlmmGpioSize, &gAcerHpd);
          uint32_t typecPan = 0;
          PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
-@@ -4776,14 +4795,14 @@
+         if (typecPan > 3u) typecPan = 2u;
+@@ -4918,14 +5094,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
          IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
      }
      gX1ECursorSysctlsRegistered = true;
 -    IOLog("XnuDisplay: R1 cursor sysctls registered (debug.x1e_cursor_model / _test / _regs / x1e_dpu_90hz)\n");
--}
--
--static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
 +    IOLog("XnuDisplay: R1 cursor sysctls registered (debug.x1e_cursor_model / _test / _regs / x1e_acer_refresh)\n");
-+}
-+
+ }
+ 
+-static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
 +static void x1eDpuHighHzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
  {
      auto *display = static_cast<XnuDisplay *>(p0);
@@ -451,9 +517,9 @@
 -        display->runDpu90HzSwitchAsync(reinterpret_cast<uintptr_t>(p1) != 0);
 +        display->runDpuHighHzSwitchAsync(reinterpret_cast<uintptr_t>(p1) != 0);
  }
-
+ 
  #include "X1EExternalDisplay.h"
-@@ -4797,18 +4816,11 @@
+@@ -4939,18 +5115,11 @@ bool XnuDisplay::start(IOService *provider)
      if (fRefreshHz < 30 || fRefreshHz > 240)
          fRefreshHz = 90;
      fHostMaxHz = fRefreshHz;
@@ -476,7 +542,7 @@
      fVBLHold = 0;
      PE_parse_boot_argn("xnudisplay-vbl-hold", &fVBLHold, sizeof(fVBLHold));
      {
-@@ -4850,8 +4862,17 @@
+@@ -4992,8 +5161,17 @@ bool XnuDisplay::start(IOService *provider)
          IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
          return false;
      }
@@ -496,7 +562,7 @@
      if (memory) {
          // Bare-metal X1E80100 UEFI GOP framebuffer: write-only Write-Combining mapping.
          // Gunyah EL2 maps 0xe4800000 non-cacheable, so never read from fScanout; diff against
-@@ -4864,6 +4885,33 @@
+@@ -5006,6 +5184,33 @@ bool XnuDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -530,7 +596,8 @@
      uint32_t scale = 2;
      PE_parse_boot_argn("x1e-scale", &scale, sizeof(scale));
      if (scale != 2 || fVideo.v_width < 1600 || (fVideo.v_width & 1) || (fVideo.v_height & 1))
-@@ -4928,14 +4928,17 @@
+@@ -5032,16 +5237,19 @@ bool XnuDisplay::start(IOService *provider)
+     IOLog("XnuDisplay: scanout %#lx %lux%lu row %lu -> render %ux%u (scale %ux, WC + %s + sw-cursor)\n",
            fVideo.v_baseAddr, fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes,
            fRenderWidth, fRenderHeight, fRenderScale, fShadow ? "RAM shadow dirty-span" : "direct");
 -    // Clear to a solid colour until the first frame: the boot console's text goes away and the screen shows that this mapping reaches it.
@@ -554,7 +621,8 @@
 +            spx[i] = quietBoot ? 0x00203050u : 0xff203050u;
      }
      __builtin_arm_dsb(0xf);
-@@ -4977,6 +5011,9 @@
+     unsigned useGpu = 0;   // bare-metal GOP scanout: no virtio-gpu
+@@ -5119,6 +5327,9 @@ bool XnuDisplay::start(IOService *provider)
      // On bare-metal GOP scanout, omit CursorPlane so WindowServer composites the cursor into the main surface.
      if (useGpu)
          setProperty("CursorPlane", 1ULL, 32);
@@ -564,7 +632,7 @@
      if (!IOMobileFramebufferLegacy::start(provider)) {
          IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
          stopCopies();
-@@ -5070,7 +5107,9 @@
+@@ -5216,7 +5427,9 @@ void XnuDisplay::stop(IOService *provider)
              sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
              sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
              sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
@@ -575,7 +643,7 @@
              sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
              sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
              if (gX1ELidSysctlRegistered) {
-@@ -5090,10 +5127,10 @@
+@@ -5236,10 +5449,10 @@ void XnuDisplay::stop(IOService *provider)
          }
          gX1EDisplay = nullptr;
      }
@@ -590,10 +658,10 @@
      }
      if (fDpuCtlLock && !fPanel) {
          IOLockFree(fDpuCtlLock);
-@@ -5527,9 +5595,29 @@
+@@ -5702,9 +5915,29 @@ void XnuDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
      display->vblTick(0);
  }
-
+ 
 +void XnuDisplay::restoreBacklight(uint16_t raw)
 +{
 +    (void)x1eEdpSetRaw(raw, true);
@@ -620,10 +688,10 @@
      const uint32_t tickHz = (display->fRefreshHz >= 30 && display->fRefreshHz <= 240) ? display->fRefreshHz : 60;
      const uint64_t vblTs = hwTs ? hwTs : mach_absolute_time();
      uint64_t nominalPeriod = 0;
-@@ -5673,12 +5710,6 @@
-             if (x1e_display_pacing::shouldPublishDiagTick(tickNum, display->fRefreshHz, 5u))
-                 display->publishDpuDiagProperties_gated();
+@@ -5846,12 +6079,6 @@ void XnuDisplay::vblTick(uint64_t hwTs)
              display->updateG5RateAndUnderrun_gated();
+             if (tickNum % display->fRefreshHz == 0)
+                 display->keepPanelPhase_gated();
 -            if (display->fDpu90HzPending && display->fDisplayOn && display->fFrames >= 60 && tickNum >= 900) {
 -                display->fDpu90HzPending = false;
 -                IOLog("[x1e-g5-3] desktop stable (frames=%llu ticks=%llu), triggering 90 Hz switch\n",
@@ -633,7 +701,7 @@
          }
      }
      display->scheduleNextVBL();
-@@ -5961,6 +5992,9 @@
+@@ -6135,6 +6362,9 @@ IOReturn XnuDisplay::do_power_state_change_gated()
          pwrLogCount++;
          IOLog("XnuDisplay: do_power_state_change_gated sys=%u api=%u fDisplayOn=%u\n", sysPwr, apiPwr, fDisplayOn);
      }
@@ -643,7 +711,7 @@
      bool on = sysPwr && apiPwr;
      if (on == fDisplayOn)
          return kIOReturnSuccess;
-@@ -5989,6 +6079,62 @@
+@@ -6167,6 +6397,62 @@ IOReturn XnuDisplay::do_power_state_change_gated()
      if (X1EPlatformShared *shared = x1ePlatformShared())
          __atomic_store_n(&shared->displayOff, on ? 0u : 1u, __ATOMIC_RELEASE);
      IOLog("XnuDisplay: display %s\n", on ? "on" : "off");
@@ -706,9 +774,9 @@
      if (!on) {
          if (gX1EBrightnessRaw > 0u)
              gX1EBrightnessSavedRaw = gX1EBrightnessRaw;
-@@ -6000,10 +6121,22 @@
-         }
+@@ -6179,10 +6465,22 @@ IOReturn XnuDisplay::do_power_state_change_gated()
          if (fVBL) fVBL->cancelTimeout();
+         waitPanelSlew();
          (void)x1eEdpSetRaw(0u, false);
 +        fAcerLight.off(sleptMs());
 +        fAcerReplay = 0;
@@ -729,7 +797,7 @@
          if (__atomic_load_n(&fDpuIrqActive, __ATOMIC_ACQUIRE) &&
              !__atomic_load_n(&fDpuIrqTripped, __ATOMIC_ACQUIRE) && fDpuMdp) {
              fDpuMdp[0x18u / 4u] = (1u << 23);
-@@ -6014,9 +6141,9 @@
+@@ -6193,9 +6491,9 @@ IOReturn XnuDisplay::do_power_state_change_gated()
          }
          scheduleNextVBL();
          const uint16_t wakeRaw = gX1EBrightnessSavedRaw > 0u ? gX1EBrightnessSavedRaw : 1024u;
@@ -742,7 +810,8 @@
          if (fPccEnabled && fPccActive) {
              applyPccLocked(true);
          }
-@@ -6141,7 +6178,9 @@
+@@ -6315,9 +6613,11 @@ static inline void x1eInvalidateCleanLines(const void *addr, size_t len)
+ void XnuDisplay::copyStripe(uint32_t stripeIdx)
  {
      const uint32_t totalStripes = fStripeWorkersRunning + 1u;
 -    const uint32_t yStart = (fRenderHeight * stripeIdx) / totalStripes;
@@ -755,24 +824,29 @@
 +    const size_t lineBytes = static_cast<size_t>(active.w) * 4u;
      const size_t n64 = lineBytes / 8u;
      uint32_t *lineBuf = fWorkerLine[stripeIdx];
-@@ -6164,5 +6203,5 @@
+     uint32_t *srcLine = fWorkerSrcLine[stripeIdx];
+@@ -6338,7 +6638,7 @@ void XnuDisplay::copyStripe(uint32_t stripeIdx)
+                 memcpy(srcLine, rawSrc, lineBytes);
                  if (stripeIdx == 0) readAbs += mach_absolute_time() - t0;
                  if (fStripeB3A8) {
 -                    for (uint32_t x = 0; x < fRenderWidth; x++) {
 +                    for (uint32_t x = 0; x < active.w; x++) {
                          uint32_t bgr = srcLine[x];
                          srcLine[x] = 0xff000000u | (static_cast<uint32_t>(kXr10ToByte.bytes[(bgr >> 20) & 1023u]) << 16) |
-@@ -6173,5 +6212,5 @@
+                                      (static_cast<uint32_t>(kXr10ToByte.bytes[(bgr >> 10) & 1023u]) << 8) |
+@@ -6347,7 +6647,7 @@ void XnuDisplay::copyStripe(uint32_t stripeIdx)
+                 }
                  src = reinterpret_cast<const uint8_t *>(srcLine);
              }
 -            uint8_t *shd = fShadow + static_cast<size_t>(y) * lineBytes;
 +            uint8_t *shd = fShadow + static_cast<size_t>(y) * fRenderWidth * 4u;
              const uint64_t *s64 = reinterpret_cast<const uint64_t *>(src);
              uint64_t *h64 = reinterpret_cast<uint64_t *>(shd);
-@@ -6510,6 +6549,47 @@
+             size_t first = 0;
+@@ -6685,6 +6985,47 @@ void XnuDisplay::drawSwCursorLocked()
      fDrawnCursorValid = true;
  }
-
+ 
 +// Diagnostic GOP only. All fields are counters or aggregate sample counts.
 +// Never read device memory. Paint after cursor compositing under fScanoutLock.
 +struct AcerFrameStats {
@@ -817,7 +891,7 @@
  void XnuDisplay::blitSwCursorLocked()
  {
      if (fDpuFlipMode >= 2u && fDpuSmmuReady && fDpuCursorReady) {
-@@ -6518,6 +6598,10 @@
+@@ -6693,6 +7034,10 @@ void XnuDisplay::blitSwCursorLocked()
      }
      restoreSwCursorLocked();
      drawSwCursorLocked();
@@ -826,14 +900,12 @@
 +        acerHud(fScanout,fVideo.v_width,fVideo.v_height,fVideo.v_rowBytes);
 +    }
  }
-
+ 
  IOReturn XnuDisplay::moveCursor(bool image)
-@@ -6556,6 +6640,16 @@
-     if (width && (planeRowBytes % 16u) == 0 && linear >= width * 4u && linear < ((width + 15u) & ~15ULL) * 4u + 64u)
-         return linear;
+@@ -6733,6 +7078,16 @@ static uint64_t losslessLinearRowBytes(uint64_t planeRowBytes, uint64_t width)
      return planeRowBytes;
-+}
-+
+ }
+ 
 +// NativeMetal accounts for 16 lines per row on its single-plane &BGA surfaces.
 +// CPU copies and DPU mappings must agree on which layouts are linear.
 +static bool acerLosslessPlane(uint32_t planes, uint64_t bpe, uint64_t bpr, uint64_t pitch,
@@ -842,10 +914,12 @@
 +    const bool linearMetal = planes == 1 && (bpe == 1 || bpe == 1024) && bpr &&
 +                             pitch == bpr / 16u && pitch != bpr && bpr % 16u == 0;
 +    return planes && (bpe == 4 || linearMetal) && base <= alloc && off <= alloc - base;
- }
-
++}
++
  void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
-@@ -6787,6 +6881,7 @@
+ {
+     if (!surface) {
+@@ -6963,6 +7318,7 @@ void XnuDisplay::program_hardware_gated()
      // under a quarter of 2944x1840, so its frames were ignored and the screen froze on the previous mode. Cursor surfaces are
      // at most 256x256 (65,536 px), far below 2944*1840/16 = 338,560 px.
      if (surface && area * 16 >= static_cast<uint64_t>(fRenderWidth) * fRenderHeight) {
@@ -853,7 +927,7 @@
          if (!fFrames++ && !fPanel)
              PE_initialize_console(nullptr, kPEDisableScreen);
          uint64_t now = mach_absolute_time(), gap = 0;
-@@ -7026,6 +7121,7 @@
+@@ -7208,6 +7564,7 @@ void XnuDisplay::copyLoop()
                      return ok;
                  });
              const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
@@ -861,7 +935,7 @@
              if (!waitedOk || (seq && active != seq) || (refresh && active)) {
                  fGpuFrameSkips++;
                  if (!refresh && (!seq || active == seq) && fTraceOn)
-@@ -7059,6 +7155,14 @@
+@@ -7241,6 +7598,14 @@ void XnuDisplay::copyLoop()
                                       static_cast<uint32_t>(ioSurfaceHeight(surface)));
              }
          }
@@ -876,7 +950,7 @@
          releasePreUbwc();
          const bool current = !seq || __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
          if (seq && current) {
-@@ -7086,28 +7190,53 @@
+@@ -7268,28 +7633,53 @@ void XnuDisplay::copyLoop()
  bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, bool refresh, bool ready)
  {
      if (!surface || !fShadow || !fScanout || !fRowDirtyX0 || !fRowDirtyX1 || !fPendingDirtyX0 || !fPendingDirtyX1)
@@ -933,10 +1007,10 @@
          width > rowBytes / 4u || base > memory->getLength() || height > (memory->getLength() - base) / rowBytes)
 -        return false;
 +        return failFrame("layout");
-
+ 
      if (!ready && (gpuFence || fAdrenoSvc)) {
          x1e_gpu::X1ESurfaceFenceReply reply{};
-@@ -7118,7 +7247,7 @@
+@@ -7300,7 +7690,7 @@ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, boo
                  absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsed);
                  return elapsed;
              }, [&](uint64_t target, uint64_t remaining) { return adrenoWaitFence(target, remaining); }))
@@ -944,8 +1018,8 @@
 +            return failFrame("fence");
      }
      __asm__ volatile("dsb ish" ::: "memory");
-
-@@ -7134,19 +7263,22 @@
+ 
+@@ -7316,19 +7706,22 @@ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, boo
      };
      // A refresh of a surface a newer swap has replaced (fShown moves before that swap's capture) would put an old frame back.
      if (refresh && surface != fShown)
@@ -957,9 +1031,8 @@
      const uint8_t *bytes = surfaceBytes(surface, memory);
      if (!bytes)
 -        return bail(true);
--
 +        { bail(true); return failFrame("map"); }
-+
+ 
 +    if (fAcerRates && (width != fStripeSrcWidth || height != fStripeSrcHeight))
 +        IOLog("[acer-ui] surface %ux%u viewport %u stride %u\n",
 +              (unsigned)width, (unsigned)height, fAcerViewport, (unsigned)rowBytes);
@@ -973,14 +1046,17 @@
          if (fXMapSourceWidth != width) {
              for (uint32_t x = 0; x < fRenderWidth; x++)
                  fXMap[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * width) / fRenderWidth);
-@@ -7161,4 +7293,6 @@
+@@ -7342,6 +7735,8 @@ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, boo
+     fStripeSrcWidth = width;
      fStripeSrcHeight = height;
      fStripeScaled = !exact;
 +    if (exact && fAcerRates)
 +        fAcerClip = __atomic_load_n(&fAcerViewport, __ATOMIC_ACQUIRE);
      fStripeB3A8 = isB3A8;
      __atomic_store_n(&fStripeDirty, 0u, __ATOMIC_RELAXED);
-@@ -7178,6 +7312,8 @@
+     __atomic_store_n(&fStripeDone, 0u, __ATOMIC_RELAXED);
+@@ -7359,8 +7754,10 @@ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, boo
+             IOLockSleep(fStripeLock, const_cast<uint32_t *>(&fStripeDone), THREAD_UNINT);
          IOLockUnlock(fStripeLock);
      }
 +    const auto active = acer_panel::copyArea(fAcerClip, {fRenderWidth, fRenderHeight});
@@ -990,7 +1066,8 @@
 +        for (uint32_t y = 0; y < active.h; y++) {
              uint16_t x0 = fRowDirtyX0[y], x1 = fRowDirtyX1[y];
              if (x0 < x1) {
-@@ -7194,6 +7330,23 @@
+                 if (fPendingDirtyX0[y] >= fPendingDirtyX1[y]) {
+@@ -7376,6 +7773,23 @@ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, boo
      if (fRenderHeight > 0 && fRenderWidth > 0) {
          uint32_t cpx = *reinterpret_cast<const uint32_t *>(fShadow + static_cast<size_t>(fRenderHeight / 2) * fRenderWidth * 4u + (fRenderWidth / 2) * 4u);
          fLastCenter = cpx;
@@ -1014,7 +1091,8 @@
          fLastLit = (cpx & 0xffffffu) != 0 ? 1 : 0;
      }
      fLastCopiedSeed = ioSurfaceUnlockSeed(surface);
-@@ -7587,6 +7740,6 @@
+@@ -7768,8 +8182,8 @@ void XnuDisplay::initDpuVsync()
+         absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
          fDpuMilliHz = ns ? static_cast<uint32_t>(static_cast<uint64_t>(f1 - f0) * 1000000000000ULL / ns) : 0;
          fDpuIntfOff = off;
 -        fDpuVTotal = (vtotal > fVideo.v_height && vtotal < 8192u) ? vtotal : static_cast<uint32_t>(fVideo.v_height + 40u);
@@ -1023,7 +1101,8 @@
 +        fDpuVStart = (vstart <= fDpuVTotal - fDpuHeight) ? vstart : 0;
          fDpuVsyncActive = true;
          IOLog("XnuDisplay: DPU INTF_%u panel refresh %u.%03u Hz measured (%u frames / %llu us), VBL grid %u Hz%s\n", i,
-@@ -7628,10 +7781,6 @@
+               fDpuMilliHz / 1000, fDpuMilliHz % 1000, f1 - f0, ns / 1000, fRefreshHz,
+@@ -7810,10 +8224,6 @@ void XnuDisplay::initDpuVsync()
      probeDisplaySmmuReadOnly();
      initDpuSmmuStage1();
      initDpuVsyncIrq();
@@ -1032,17 +1111,16 @@
 -        runDpu90HzSwitchAsync(true);
 -    }
  }
-
+ 
  // G5-1: Read-only dump of DPU INTF_5 and eDP controller (0x0AEA0000) timing/MSA registers (zero MMIO writes).
-@@ -7713,18 +7862,18 @@
+@@ -7895,18 +8305,18 @@ void XnuDisplay::dumpDpuEdpTimingReadOnly()
      setProperty("X1EG51TimingDump", prop);
  }
-
+ 
 -bool XnuDisplay::triggerDpu90HzSwitch(bool to90)
--{
--    if (!fDpu90HzMode || !fDpuVsyncActive || !fDpuMdp || !fDpu90HzCall)
 +bool XnuDisplay::triggerDpuHighHzSwitch(bool toHigh)
-+{
+ {
+-    if (!fDpu90HzMode || !fDpuVsyncActive || !fDpuMdp || !fDpu90HzCall)
 +    if (!fAcer120Hz || !fDpuVsyncActive || !fDpuMdp || !fDpuHighHzCall)
          return false;
 -    int expected = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
@@ -1059,8 +1137,8 @@
 +    thread_call_enter1(fDpuHighHzCall, reinterpret_cast<thread_call_param_t>(toHigh ? 1 : 0));
      return true;
  }
-
-@@ -7735,13 +7884,8 @@
+ 
+@@ -7917,13 +8327,8 @@ IOReturn XnuDisplay::applyActiveRefreshGated(OSObject *owner, void *arg0, void *
          return kIOReturnBadArgument;
      const uint32_t targetHz = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg0));
      const uint32_t measuredMilliHz = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg1));
@@ -1076,7 +1154,7 @@
      if (measuredMilliHz)
          d->fDpuMilliHz = measuredMilliHz;
      d->fRefreshHz = targetHz;
-@@ -7760,7 +7904,8 @@
+@@ -7942,7 +8347,8 @@ IOReturn XnuDisplay::applyActiveRefreshGated(OSObject *owner, void *arg0, void *
      }
      iomfbSetDisplayRefreshProperties(d);
      d->setProperty("X1EDpuPanelMilliHz", d->fDpuMilliHz, 32);
@@ -1086,16 +1164,15 @@
          if (d->fTimingHz[i] == targetHz) {
              d->setProperty("DPTimingModeId", static_cast<uint64_t>(kTimingID + i), 32);
              break;
-@@ -7771,28 +7916,28 @@
+@@ -7953,29 +8359,29 @@ IOReturn XnuDisplay::applyActiveRefreshGated(OSObject *owner, void *arg0, void *
      return kIOReturnSuccess;
  }
-
+ 
 -void XnuDisplay::runDpu90HzSwitchAsync(bool to90)
--{
++void XnuDisplay::runDpuHighHzSwitchAsync(bool toHigh)
+ {
 -    if (!fDpu90HzMode || !fDpuMdp || !fDpuVsyncActive) {
 -        __atomic_store_n(&fDpu90HzState, 0, __ATOMIC_RELEASE);
-+void XnuDisplay::runDpuHighHzSwitchAsync(bool toHigh)
-+{
 +    if (!fAcer120Hz || !fDpuMdp || !fDpuVsyncActive) {
 +        __atomic_store_n(&fDpuHighHzState, 0, __ATOMIC_RELEASE);
          return;
@@ -1108,7 +1185,8 @@
      }
 -    __atomic_store_n(&fDpu90HzState, 1, __ATOMIC_RELEASE);
 +    __atomic_store_n(&fDpuHighHzState, 1, __ATOMIC_RELEASE);
-
+     waitPanelSlew();
+ 
      IODeviceMemory *edpMem = IODeviceMemory::withRange(x1e_dpu::kEdpPhysBase, x1e_dpu::kEdpPhysSize);
      if (!edpMem) {
 -        __atomic_store_n(&fDpu90HzState, 0, __ATOMIC_RELEASE);
@@ -1124,14 +1202,14 @@
          setProperty("X1EG5Status", "edp-map-failed");
          return;
      }
-@@ -7843,21 +7988,21 @@
+@@ -8026,21 +8432,21 @@ void XnuDisplay::runDpu90HzSwitchAsync(bool to90)
      };
-
+ 
      const x1e_dpu::X1EDpuSwitchResult r = x1e_dpu::x1eSwitchDpuEdpTiming(
 -        ops, fDpuIntfOff, to90, fDpu90HzMinMilliHz, fDpu90HzMaxMilliHz);
 +        ops, fDpuIntfOff, toHigh, 119500u, 120500u);
      OSSafeReleaseNULL(edpMap);
-
+ 
      char status[256];
      snprintf(status, sizeof(status),
               "to=%u ok=%u reverted=%u revOk=%u reason=%s mHz=%u revMHz=%u latchUs=%u ur=%#x irqDelta=%llu pf=%#x",
@@ -1141,7 +1219,7 @@
               r.underrunMask, static_cast<unsigned long long>(r.irqDelta), r.progFetch);
      setProperty("X1EG5Status", status);
      IOLog("[x1e-g5-3] %s\n", status);
-
+ 
      if (r.ok) {
 -        const uint32_t newHz = to90 ? 90u : 60u;
 -        __atomic_store_n(&fDpu90HzState, to90 ? 2 : 0, __ATOMIC_RELEASE);
@@ -1150,7 +1228,7 @@
          if (fDpuRefreshGate) {
              fDpuRefreshGate->runAction(applyActiveRefreshGated,
                                         reinterpret_cast<void *>(static_cast<uintptr_t>(newHz)),
-@@ -7865,7 +8010,7 @@
+@@ -8048,7 +8454,7 @@ void XnuDisplay::runDpu90HzSwitchAsync(bool to90)
                                         nullptr, nullptr);
          }
      } else if (r.reverted) {
@@ -1159,7 +1237,7 @@
          if (r.revertMilliHz) {
              if (fDpuRefreshGate) {
                  fDpuRefreshGate->runAction(applyActiveRefreshGated,
-@@ -7875,8 +8020,8 @@
+@@ -8058,8 +8464,8 @@ void XnuDisplay::runDpu90HzSwitchAsync(bool to90)
              }
          }
      } else {
@@ -1170,16 +1248,16 @@
              fDpuRefreshGate->runAction(applyActiveRefreshGated,
                                         reinterpret_cast<void *>(static_cast<uintptr_t>(60u)),
                                         nullptr, nullptr, nullptr);
-@@ -7889,7 +8034,7 @@
+@@ -8072,7 +8478,7 @@ void XnuDisplay::updateG5RateAndUnderrun_gated()
      if (!fDpuMdp || !fDpuVsyncActive)
          return;
-
+ 
 -    const int state = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
 +    const int state = __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE);
      if (state != 1) {
          const uint32_t stat = fDpuMdp[x1e_dpu::kMdpIntrStatOff / 4u];
          if (stat & x1e_dpu::kIntf5UnderrunBit) {
-@@ -8407,9 +8552,11 @@
+@@ -8590,9 +8996,11 @@ void XnuDisplay::uploadHwCursorGlyphLocked()
  {
      if (!fDpuCursorVa)
          return;
@@ -1194,10 +1272,10 @@
      fHwGlyphSrcW = sW;
      fHwGlyphSrcH = sH;
      bzero(fDpuCursorVa, 128u * 128u * 4u);
-@@ -8445,13 +8592,18 @@
+@@ -8628,13 +9036,18 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
      if (!fDpuMdp || !fDpuSmmuReady || !fDpuCursorReady)
          return;
-
+ 
 -    const int32_t screenW = static_cast<int32_t>(fVideo.v_width);
 -    const int32_t screenH = static_cast<int32_t>(fVideo.v_height);
 -    const int32_t halfW   = screenW / 2; // 1472: LM_0 covers [0..1471], LM_1 covers [1472..2943]
@@ -1205,7 +1283,7 @@
 +    const int32_t screenW = fAcerRates ? acer_panel::width : static_cast<int32_t>(fVideo.v_width);
 +    const int32_t screenH = fAcerRates ? acer_panel::height : static_cast<int32_t>(fVideo.v_height);
 +    const int32_t halfW = screenW / 2;
-
+ 
      int32_t cx = 0, cy = 0;
      cursorOriginLocked(cx, cy);
 -    if ((fDpuOnBootFb || fPanel) && fDpuScaledW && fDpuScaledH) {
@@ -1217,7 +1295,7 @@
          // 4.77: the swap's cursor position is already in panel pixels (WindowServer scales it, since IOMFBScalingLimits says the
          // display scales; measured 1600x1000: mouse 511,226 -> swap 929,407), and its hotspot is scaled too. Only the glyph is
          // in the mode's pixels: scale the crop offset into the cursor surface with it (4.75 scaled the whole position: 2x off).
-@@ -8462,8 +8614,8 @@
+@@ -8645,8 +9058,8 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
      }
      uint32_t glyphW = fSwCursorW, glyphH = fSwCursorH;
      if (!gX1ECursorTest && fDpuCursorVa) {   // 4.76: glyph scaled with the mode, re-uploaded when the mode changes
@@ -1228,16 +1306,19 @@
          if (sW != fHwGlyphSrcW || sH != fHwGlyphSrcH)
              uploadHwCursorGlyphLocked();
          glyphW = fHwGlyphW;
-@@ -8567,5 +8719,5 @@
+@@ -8749,7 +9162,7 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
+         fl |= dpuCursorCtlLocked(l0, l1, fa);
          fDpuMdp[(0x15000u + 0x18u) / 4u] = fl;
          if (const uint32_t mirror = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE))
 -            x1e_typec_dp::dpuMirrorCursor(fDpuMdp, mirror);
 +            x1e_typec_dp::dpuMirrorCursor(fDpuMdp, mirror, fAcerRates ? acer_dp::cursorSpace : 0u);
          __asm__ volatile("dsb sy" ::: "memory");
          if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
-@@ -9056,4 +9056,18 @@
+         fDpuCursorLeftOn = vis;
+@@ -9147,6 +9560,20 @@ bool XnuDisplay::ensureUbwcTestBuffer()
+     return true;
  }
-
+ 
 +void XnuDisplay::acerStageViewportLocked()
 +{
 +    if (fAcerPendingViewport >= acer_panel::presetCount) return;
@@ -1254,18 +1335,25 @@
 +
  // 4.75: point VIG_0 / VIG_1 back at the GOP framebuffer (identity-mapped by the CB4 L1 block 0xC0000000-0xFFFFFFFF) so the
  // CPU copy path's scaled frames are what the panel shows. The next panel-sized surface flips straight back (dpuDirectFlip
-@@ -9069,4 +9083,5 @@
+ // rewrites the VIG address on every flip).
+@@ -9160,6 +9587,7 @@ void XnuDisplay::dpuShowBootFbForCopy(uint32_t srcW, uint32_t srcH)
+     if (fDpuOnBootFb || !fDpuMdp)
          return;
      if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
 +    acerStageViewportLocked();
      programVig01LinearLocked(fDpuBootAddr, fDpuBootStride);
      fDpuVigIsUbwc = false;
-@@ -9078,3 +9230,3 @@
+     if (fDpuVigIsXr10) {
+@@ -9259,7 +9687,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
+         const uint64_t w = ioSurfaceWidth(surface);
+         const uint64_t h = ioSurfaceHeight(surface);
          fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
 -        const bool sizeValid = fPanel ? (w >= 1280u && w <= 4096u && !(w & 1u) && h <= 2560u && w * 5u == h * 8u)
 +        const bool sizeValid = fPanel ? x1e_typec_dp::externalSurface(w, h, fPanelWidth, fPanelHeight)
                                        : (w == fVideo.v_width && h == fVideo.v_height);
-@@ -9123,16 +9275,26 @@
+         if (fmtInfo.kind == x1e_10bit::kScanUnsupported || !sizeValid) {
+             fDpuLastFbW = static_cast<uint32_t>(w);
+@@ -9306,16 +9734,26 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
              if (fmt == x1e_10bit::kFourccB3A8 && ioSurfacePlaneCount(surface) >= 1u) {
                  rowBytes = ioSurfacePlaneBytesPerRow(surface, 0u);
                  base = ioSurfaceBaseOffset(surface) + ioSurfacePlaneOffset(surface, 0u);
@@ -1297,31 +1385,40 @@
                  fDpuFlipFallbacks++;
                  return false;
              }
-@@ -9372,4 +9387,5 @@
+@@ -9463,6 +9901,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
+ 
      // Atomic hardware flip: update VIG_0 (left half) and VIG_1 (right half), then CTL_0 FLUSH.
      if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
 +    if (!refresh) acerStageViewportLocked();
      if (isUbwc) {
          programVig01UbwcLocked(iova, pixelOffset, static_cast<uint32_t>(rowBytes), metaStride);
-@@ -9401,5 +9563,7 @@
+         fDpuVigIsUbwc = true;
+@@ -9581,9 +10020,11 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+         char err[128] = {};
+         uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
+         const bool extend = __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && fExternalHead &&
 -            fExternalHead->fDpuRefreshGate && st->edidSum.product == 0xbc5au && !strcmp(st->edidSum.mfg, "CYS") &&
 -            st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
+-        if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
 +            fExternalHead->fDpuRefreshGate && st->edidSum.valid && opts == kDesktopOptions &&
 +            externalMode(st->mode.hdisplay, st->mode.vdisplay);
--        if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
 +        const uint32_t fit = fAcerRates && opts == kDesktopOptions ?
 +            acer_dp::fit(st->mode.hdisplay, st->mode.vdisplay) : 0u;
 +        if ((extend || fit || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
              !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
          const uint32_t control = mirrorCtl(opts);
-@@ -9409,5 +9573,5 @@
+         const uint32_t internalFetch = fDpuMdp[(kMdpCtl0 + kCtlFetchActive) / 4u];
+@@ -9591,7 +10032,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+                               (internalFetch & 2u))) || ((opts & (kMirOptDualFetch | kMirOptCursor)) &&
                                gX1ECursorPipe == 1) || ((opts & kMirOptDualFetch) && (internalFetch & (1u << 18)));
          const bool supported = st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
 -            (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay));
 +            (fit || !(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay));
          rc = (on || conflict) ? EBUSY : (!supported ? EINVAL : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts));
          if (rc != 0) {
-@@ -9420,9 +9584,9 @@
+             snprintf(st->status, sizeof(st->status), "mirror %s", on ? "err=already_on" : conflict ?
+@@ -9602,11 +10043,11 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+             if (opts & kMirOptEarlySend) dp0WriteStateCtrl(hw, kDpStateSendVideo);
              fDpuMdp[kMdpIntrClear / 4u] = hw.underrun;
              if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
 -            dpuMirrorEnable(fDpuMdp, (opts & kMirOptNoVbif) ? nullptr : vbif, st->mode, opts, rep, hw);
@@ -1333,7 +1430,9 @@
 +                dpuMirrorCursor(fDpuMdp, opts, fit ? acer_dp::cursorSpace : 0u);
              }
              if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
-@@ -9611,7 +9775,7 @@
+             st->activeOptions = opts;
+@@ -9793,9 +10234,9 @@ void XnuDisplay::initDpuVsyncIrq()
+ uint32_t XnuDisplay::dpuActiveRow(uint32_t line) const
  {
      if (line < fDpuVStart)
 -        return static_cast<uint32_t>(fVideo.v_height);
@@ -1342,8 +1441,10 @@
 -    return row < fVideo.v_height ? row : static_cast<uint32_t>(fVideo.v_height);
 +    return row < fDpuHeight ? row : fDpuHeight;
  }
-
-@@ -9626,7 +9790,7 @@
+ 
+ // The VBL tick's time locked to the end of the panel's active area (the start of vertical blanking), from the INTF line counter.
+@@ -9808,7 +10249,7 @@ bool XnuDisplay::dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due)
+         fDpuPllBadReads++;
          return false;
      }
 -    const uint32_t target = fDpuVStart + static_cast<uint32_t>(fVideo.v_height);   // first line after the active area
@@ -1351,8 +1452,8 @@
      uint32_t lines = (target + fDpuVTotal - line) % fDpuVTotal;
      if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
          lines += fDpuVTotal;
-     *due = now + period * lines / fDpuVTotal;
-@@ -9639,11 +9803,21 @@
+@@ -9821,13 +10262,23 @@ void XnuDisplay::waitDpuSafeBeam(uint32_t dirtyY0, uint32_t dirtyY1)
+ {
      if (!fDpuVsyncActive || !fDpuMdp || dirtyY0 > dirtyY1)
          return;
 -    const uint32_t physY0 = dirtyY0 * fRenderScale;
@@ -1377,14 +1478,17 @@
 +    if (row >= fDpuHeight || row < dangerLo || row > dangerHi)
          return;
      // The beam is over the dirty rows: writing now would show the frame's top half old and bottom half new. Wait (at most 4 ms)
-@@ -9653,5 +9827,5 @@
+     // until the beam has passed them or is in vertical blanking.
+@@ -9835,7 +10286,7 @@ void XnuDisplay::waitDpuSafeBeam(uint32_t dirtyY0, uint32_t dirtyY1)
+     for (unsigned i = 0; i < 80u; i++) {
          IODelay(50);
          row = dpuActiveRow(fDpuMdp[(fDpuIntfOff + kIntfLineCount) / 4u]);
 -        if (row >= fVideo.v_height || row > dangerHi || row < dangerLo)
 +        if (row >= fDpuHeight || row > dangerHi || row < dangerLo)
              break;
      }
-@@ -9683,6 +9857,7 @@
+     uint64_t ns = 0;
+@@ -9965,6 +10416,7 @@ bool XnuDisplay::flushDirtyToScanout(bool publish)
          }
      }
      if (any) {
@@ -1392,7 +1496,7 @@
          waitDpuSafeBeam(dirtyY0, dirtyY1);
          for (uint32_t y = dirtyY0; y <= dirtyY1; y++) {
              uint32_t x0 = fFlushDirtyX0[y], x1 = fFlushDirtyX1[y];
-@@ -9693,6 +9868,11 @@
+@@ -9975,6 +10427,11 @@ bool XnuDisplay::flushDirtyToScanout(bool publish)
      }
      if (fScanoutLock)
          IOLockUnlock(fScanoutLock);
@@ -1404,11 +1508,12 @@
      if (publish && fTraceOn)
          tracePresent();   // also when nothing changed: the frame is on the panel as of now
      if (any) {
-@@ -10232,2 +10412,3 @@
+@@ -10512,18 +10969,29 @@ bool XnuDisplay::createDisplayAttributes()
+     uint32_t height = fPanelHeight ? fPanelHeight : (fRenderHeight ? fRenderHeight : static_cast<uint32_t>(fVideo.v_height));
+     const uint32_t maxHz = fHostMaxHz ? fHostMaxHz : fRefreshHz;
      if (fPanel) {
 +        fDpuHeight = height;
          fTimingCount = fExternalTimings.count ? fExternalTimings.count : 1u;
-@@ -10234,14 +10415,24 @@
          for (uint32_t index = 0; index < fTimingCount; ++index)
              fTimingHz[index] = fExternalTimings.count ? fExternalTimings.hz(index) : fRefreshHz;
      } else {
@@ -1438,7 +1543,7 @@
      }
      bool done = false;
      OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
-@@ -10250,7 +10441,7 @@
+@@ -10532,12 +11000,13 @@ bool XnuDisplay::createDisplayAttributes()
      OSDictionary *scalingLimits = OSDictionary::withCapacity(2);
      OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(fTimingCount), *timingColors = OSArray::withCapacity(1);
      OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
@@ -1447,13 +1552,14 @@
      // Keep serial & IOMFBUUID tied to the physical render framebuffer size (2944x1840) so WindowServer digitizer
      // displayUUID binding remains invariant across x1e-notch-mode 0/1/2.
      const uint32_t serialW = fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width);
-@@ -10257,3 +10448,4 @@
      const uint32_t serialH = fRenderHeight ? fRenderHeight : static_cast<uint32_t>(fVideo.v_height);
 -    const uint32_t displaySerial = fPanel ? 0x01010125u :
 +    const auto &sink = fExternalTimings.identity;
 +    const uint32_t displaySerial = fPanel ? sink.modelId :
          ((serialW == 1280 && serialH == 800) ? 0 : (serialW << 16 | serialH));
-@@ -10269,15 +10461,17 @@
+     do {
+         if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !colors ||
+@@ -10551,15 +11020,17 @@ bool XnuDisplay::createDisplayAttributes()
          for (unsigned i = 0; i < fTimingCount; i++) {
              uint32_t hz = fTimingHz[i];
              const auto *mode = fPanel && fExternalTimings.count ? &fExternalTimings.modes[i] : nullptr;
@@ -1473,7 +1579,8 @@
              at<uint32_t>(timingData, 44) = mode ? mode->vsyncEnd - mode->vsyncStart : fPanel ? 5u : 6u;
              at<uint32_t>(timingData, 48) = mode ? mode->vtotal - mode->vsyncEnd : fPanel ? 36u : 14u;
              at<uint32_t>(timingData, 52) = mode ? mode->vsyncStart - mode->vdisplay : fPanel ? 4u : 3u;
-@@ -10288,7 +10482,12 @@
+@@ -10569,20 +11040,25 @@ bool XnuDisplay::createDisplayAttributes()
+             OSObject *timing = ioavTimingWithData(timingData, 2, 4);
              if (!timing) { timingsOk = false; break; }
              at<uint64_t>(timing, kElementID) = kTimingID + i;
 -            at<uint32_t>(timing, kElementScore) = 2000 - i * 100;
@@ -1488,7 +1595,6 @@
 +            if (!timings->setObject(nativePair && hz == 120 ? i - 1u : i, timing)) timingsOk = false;
              timing->release();
              if (!timingsOk) break;
-@@ -10295,10 +10489,10 @@
          }
          if (!timingsOk)
              break;
@@ -1498,20 +1604,26 @@
 +              appendNumber(product, "ProductID", fPanel ? sink.product : 0x0af2) &&
                appendNumber(product, "SerialNumber", displaySerial) &&
 -              appendString(product, "ProductName", fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
-+              appendString(product, "ProductName", fPanel ? (sink.monitorName[0] ? sink.monitorName : "External Display") : "Acer SFA14-11") &&
 -              appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
-+              appendNumber(product, "WeekOfManufacture", fPanel ? sink.week : 42) &&
 -              appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
++              appendString(product, "ProductName", fPanel ? (sink.monitorName[0] ? sink.monitorName : "External Display") : "Acer SFA14-11") &&
++              appendNumber(product, "WeekOfManufacture", fPanel ? sink.week : 42) &&
 +              appendNumber(product, "YearOfManufacture", fPanel ? sink.year : 2026)))
              break;
-@@ -10316,4 +10510,4 @@
+         // Native Samsung OLED SDC ATNA45DC02-0 hardware EDID chromaticity (100% DCI-P3 / 10-bit):
+         // Measured from /sys/class/drm/card0-eDP-1/edid:
+@@ -10596,8 +11072,8 @@ bool XnuDisplay::createDisplayAttributes()
+               attributes->setObject("Chromaticity", chromaticity) && attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanFalse) &&
+               attributes->setObject("DefaultWhitePoint", whitePoint) && attributes->setObject("SupportsStandby", kOSBooleanTrue) &&
                appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
 -              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? 34u : (kWidthMM + 5) / 10) &&
 -              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? 22u : (kHeightMM + 5) / 10) &&
 +              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? (sink.widthMm + 5) / 10 : (kWidthMM + 5) / 10) &&
 +              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? (sink.heightMm + 5) / 10 : (kHeightMM + 5) / 10) &&
                appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
-@@ -10435,6 +10629,24 @@
+               appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
+             break;
+@@ -10717,6 +11193,24 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
  {
      if (colorID != kColorID || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
          return kIOReturnBadArgument;
@@ -1536,7 +1648,7 @@
      uint32_t hz = fTimingHz[timingID - kTimingID];
      if (fPanel) {
          if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) return kIOReturnNotReady;
-@@ -10442,16 +10651,16 @@
+@@ -10724,16 +11218,16 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
              const IOReturn result = switchExternalRate(hz);
              if (result != kIOReturnSuccess) return result;
          }
@@ -1545,14 +1657,13 @@
 -        if (hz == 90u && curState == -1) {
 -            IOLog("[x1e-g5-6] set_digital_out_mode(90 Hz) ignored: locked at 60 Hz after auto-revert\n");
 -            return kIOReturnSuccess;
--        }
--        const bool needSwitch = (hz == 90u && curState != 2) || (hz == 60u && curState == 2);
 +    } else if (fDpuVsyncActive && fDpuMdp && fAcer120Hz >= 1u && (hz == 60u || hz == 120u)) {
 +        const int curState = dpuHighHzState();
 +        if (hz == 120u && curState == -1) {
 +            IOLog("[x1e-g5-6] set_digital_out_mode(120 Hz) ignored: locked at 60 Hz after auto-revert\n");
 +            return kIOReturnNotReady;
-+        }
+         }
+-        const bool needSwitch = (hz == 90u && curState != 2) || (hz == 60u && curState == 2);
 +        const bool needSwitch = (hz == 120u && curState != 2) || (hz == 60u && curState == 2);
          if (needSwitch) {
              IOLog("[x1e-g5-6] set_digital_out_mode(%u Hz, timing %u) triggering hardware switch\n", hz, timingID);
@@ -1561,7 +1672,7 @@
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -10475,8 +10684,47 @@
+@@ -10757,8 +11251,47 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }
@@ -1611,7 +1722,7 @@
      at<uint32_t>(this, kDisplayWidth) = dispW;
      at<uint32_t>(this, kDisplayHeight) = dispH;
      setProperty("DisplayWidth", static_cast<uint64_t>(dispW), 32);
-@@ -10489,7 +10723,8 @@
+@@ -10771,7 +11304,8 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
  IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
  {
      const uint32_t dispW = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));
@@ -1620,7 +1731,7 @@
 +    *pitch = mm > 0 ? static_cast<unsigned int>(dispW * 25.4 / mm + 0.5) : 96u;
      return kIOReturnSuccess;
  }
-
+ 
 --- a/X1EDpuTiming.h
 +++ b/X1EDpuTiming.h
 @@ -1,8 +1,8 @@
