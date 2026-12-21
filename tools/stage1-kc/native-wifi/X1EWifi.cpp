@@ -1394,6 +1394,58 @@ void bsdServicesStart()
          bundle ? "in the addon" : "NOT in the addon");
 }
 
+// SFA14-11 firmware configures both ends of PCIe4 but leaves ASPM off.
+// Only the standby worker changes Link Control, after the radio has parked.
+struct AcerStandbyLink {
+    uint32_t root = 0, card = 0;
+    bool changed = false;
+
+    void enter()
+    {
+        if (!gDbi.va || !gCfg.va || !(gDbi.r32(0x80) & 0x20000000u) ||
+            gCfg.r32(0) != 0x110717cbu || (gDbi.r32(0x70) & 255) != 0x10 ||
+            (gCfg.r32(0x70) & 255) != 0x10) return;
+
+        // Compare both L1 exit latency encodings with the card's tolerance.
+        const uint32_t rp = gDbi.r32(0x7c), ep = gCfg.r32(0x7c);
+        const unsigned limit = (gCfg.r32(0x74) >> 9) & 7;
+        if (!(rp & ep & (1u << 11)) || ((rp >> 15) & 7) > limit ||
+            ((ep >> 15) & 7) > limit) return;
+        root = gDbi.r32(0x80) & 0xffff;
+        card = gCfg.r32(0x80) & 0xffff;
+        if ((root | card) & 3) return;
+
+        // Enable L1 upstream first. Keep the upper W1C status bits clear.
+        gDbi.w32(0x80, root | 2);
+        if ((gDbi.r32(0x80) & 0xffff) != (root | 2)) {
+            gDbi.w32(0x80, root);
+            return;
+        }
+        changed = true;
+        bCfgWrite(0x80, 2, card | 2);
+        if ((gCfg.r32(0x80) & 0xffff) != (card | 2)) restore();
+    }
+
+    void restore()
+    {
+        if (!changed) return;
+        // Sample the root before a configuration read wakes the endpoint.
+        const unsigned state = gDbi.r32(0x728) & 63;
+        if (!(gDbi.r32(0x80) & 0x20000000u)) {
+            gDbi.w32(0x80, root);
+            changed = false;
+            xlog("standby PCIe4 link lost, state=%#x\n", state);
+            return;
+        }
+        bCfgWrite(0x80, 2, card);
+        const unsigned ep = gCfg.r32(0x80) & 0xffff;
+        gDbi.w32(0x80, root);
+        const unsigned rp = gDbi.r32(0x80) & 0xffff;
+        changed = false;
+        xlog("standby PCIe4 state=%#x restored=%u\n", state, ep == card && rp == root);
+    }
+};
+
 // Only the Wi-Fi worker may pump the transport while waiting for the radio.
 // The power thread can cancel a pending request without taking any of its locks.
 enum { kRunning, kRequest, kEntering, kParked, kResuming };
@@ -1446,11 +1498,14 @@ void workerStandby()
     int rc = (x1e_wifi_awdl_coex_flags() & active) ? EBUSY : nw_acer_wifi_standby(1);
     x1e_a80211_standby_result(true, rc, static_cast<unsigned>(pNowMs() - start));
     if (!rc) {
+        AcerStandbyLink link;
+        if (standbyState() == kEntering) link.enter();
         // Count only host time. Also release if a sleep request is abandoned.
         standbyTransition(kEntering, kParked);
         while (standbyState() == kParked && pNowMs() - start < 12000)
             waitWake(100);
         start = pNowMs();
+        link.restore();
         rc = nw_acer_wifi_standby(0);
         x1e_a80211_standby_result(false, rc, static_cast<unsigned>(pNowMs() - start));
     }
