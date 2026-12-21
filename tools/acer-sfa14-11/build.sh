@@ -46,7 +46,7 @@ clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/acer-sfa14-11/install-mode.sh tools/macos/x1e-powerlog.sh "$out/"
-cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcMode.h tools/acer-sfa14-11/AcerUvcSession.h tools/acer-sfa14-11/AcerUsbIr.h "$out/"
+cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcMode.h tools/acer-sfa14-11/AcerUvcSession.h tools/acer-sfa14-11/AcerUsbIr.h tools/acer-sfa14-11/AcerUsbResume.h "$out/"
 display=tools/stage1-kc/native-display
 clang++ -std=c++17 "$display/test_power_policy.cpp" -o "$out/test-power-policy"
 "$out/test-power-policy"
@@ -105,6 +105,8 @@ clang++ -std=c++17 "$hid/test_trackpad.cpp" "$out/test-hid-ptp.o" "$out/test-hid
 "$out/test-trackpad"
 clang++ -std=c++17 tools/acer-sfa14-11/test-usb-ir.cpp -o "$out/test-usb-ir"
 "$out/test-usb-ir"
+clang++ -std=c++17 tools/acer-sfa14-11/test-usb-resume.cpp -o "$out/test-usb-resume"
+"$out/test-usb-resume"
 clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"
 "$out/test-pwm"
 clang++ -std=c++17 tools/acer-sfa14-11/test-panel.cpp -o "$out/test-panel"
