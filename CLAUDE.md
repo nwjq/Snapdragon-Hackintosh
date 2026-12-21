@@ -25,7 +25,7 @@ git -C ../../port status -sb
 ./mac 'sw_vers; stat -f %Su /dev/console; pmset -g batt; sysctl -n machdep.x1e_sleep debug.x1e_sleep_max'
 ```
 
-- `./mac` 通过 SSH 在宏碁执行命令，`./admin` 提权。图形会话为 `arc4` 时用 `./b16/as4 '/Users/arc/acer-test/check-hidpi'` 和 `./windows4`。切换用户后先核对会话，脚本写死了 UID。连接凭据由原脚本读取本地忽略的 `.env`，不要打印或提交。
+- `./mac` 通过 SSH 在宏碁执行命令，`./admin` 提权。宏碁只剩管理员账户 `arc`（uid 501），日用和测试都用它，不要再建普通账户。图形会话命令用 `./b16/as4 '/Users/arc/acer-test/check-hidpi'` 和 `./windows4`，脚本名沿用旧称，写死的是 501。原 arc2–arc4 的文件在宏碁的「文稿/旧账户」。连接凭据由原脚本读取本地忽略的 `.env`，不要打印或提交。
 - `"$L/snap" "$PWD/peek-$(date +%s)" 900` 用 iPhone 拍物理屏幕，查看生成的 `.view.png`。ESP32 走独立串口。SSH 不通、HID 离线均不能单独判定关机。结合相机判断，避免误按电源。
 - **当前扎带固定的舵机只按到 30°，回停 60°。** 已确认睡眠时用 `"$HOME/.platformio/penv/bin/python" pon155/wake.py wake30`。机位变化后重新找触发点。旧脚本和旧笔记里的 26°、18° 会压得过深。
 - 保留控制端现有自动息屏策略。交接时相机帧在更新，防休眠显示截止 12 月 22 日 08:30。不要用锁屏或屏保替代降亮度。辅助说明在 `../../loop/闭环调试.md`、`../../../docs/实机调试经验.md`。脚本、录像、构建缓存均在 Git 外，仅克隆仓库不会获得现场。
