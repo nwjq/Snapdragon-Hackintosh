@@ -32,6 +32,12 @@ def cache_source(text):
     if (!x1e_air::digest({header}, 96, {payload}, {length}, {digest}))
         return NM_AIR_CACHE_ERR_IO;"""
         text = replace_once(text, original, revised)
+    # WebKit 图形进程的沙盒允许写缓存目录，但禁止 fsync 和 F_FULLFSYNC，原来会因此删掉刚写好的缓存。
+    # 载入时要核对 SHA-256，断电留下的残缺文件只会重新编译，不必逐个强制刷盘。
+    text = replace_once(text, """#ifdef F_FULLFSYNC
+    if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
+    return ::fsync(fd) == 0;""", """    return ::fsync(fd) == 0 || errno == EPERM;""")
     # 旧缓存可能把线程组内存编译成设备写入。保留顶点和片段着色器的缓存。
     marker = "    put_lstr(buf, nm_air_compiler_revision());"
     return replace_once(text, marker, marker + """
