@@ -521,6 +521,14 @@ static inline bool parseAv1CConfig(const uint8_t *p, uint32_t n, DecStreamConfig
 
     cfg.codedW     = (cfg.width + 15u) & ~15u;
     cfg.codedH     = (cfg.height + 15u) & ~15u;
+    // VPU33 can skip the first port-settings event if every initial hint
+    // already matches the stream. RAW startup needs that event. Reserve one
+    // extra row of blocks in the input allocation for aligned AV1 pictures.
+    // Leave the visible size, bitstream and firmware-reported RAW size alone.
+    if (cfg.codedW == cfg.width && cfg.codedH == cfg.height) {
+        if (cfg.codedH < 2176u) cfg.codedH += 16u;
+        else if (cfg.codedW < 4096u) cfg.codedW += 16u;
+    }
     cfg.bitDepth   = 8u;
     cfg.hfiCodec   = 4u;
     cfg.hfiProfile = 0u;

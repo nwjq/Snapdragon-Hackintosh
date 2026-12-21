@@ -249,6 +249,20 @@ int main() {
                           Failure::Late, Failure::Generic, Failure::Busy, Failure::Reopen, Failure::Invalidate}) {
             Mock(f).run();
         }
+        const uint8_t av1c[] = {0x81, 12, 0x0c, 0};
+        auto checkAv1 = [&](unsigned w, unsigned h, unsigned cw, unsigned ch) {
+            x1e_vt_dec::DecStreamConfig cfg{};
+            cfg.width = w;
+            cfg.height = h;
+            assert(x1e_vt_dec::parseAv1CConfig(av1c, sizeof(av1c), cfg));
+            assert(cfg.width == w && cfg.height == h && cfg.hfiLevel == 12);
+            assert(cfg.codedW == cw && cfg.codedH == ch);
+        };
+        checkAv1(3840, 2160, 3840, 2176);
+        checkAv1(1920, 1088, 1920, 1104);
+        checkAv1(1920, 1080, 1920, 1088);
+        checkAv1(3840, 2176, 3856, 2176);
+        checkAv1(4096, 2176, 4096, 2176);
         Av1Playback().run();
         puts("PASS replay, credits, completion, cancellation, AV1 priming and hidden references");
     }
