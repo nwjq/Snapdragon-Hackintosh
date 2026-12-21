@@ -1,6 +1,6 @@
 # 宏碁 SFA14-11 安装、恢复与指纹调研
 
-2026-12-21 · [宏碁实测](acer-sfa14-11.md) · [产品里程碑](../../MILESTONES.md)
+2026-12-21 · [上游能力探索仓库](upstream-capabilities.md) · [宏碁实测](acer-sfa14-11.md) · [产品里程碑](../../MILESTONES.md)
 
 **安装优先参考一加平板 2 Pro，指纹优先核对 libfprint 的 Realtek 驱动和小米平板 6S Pro 的系统集成。** 下文区分外部项目公开能力和宏碁实测。本次调研不改变本期 65 项范围或验收状态。
 

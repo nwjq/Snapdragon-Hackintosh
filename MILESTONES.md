@@ -2,7 +2,7 @@
 
 **本期 65 项，延后 19 项，取消 36 项。** 沿用[原始编号](https://github.com/nwjq/Snapdragon-Hackintosh/blob/dfc7dc2a4199ccbcb94c6f8054fed5e65c86a3dd/MILESTONES.md)。[实机体验记录](docs/zh-CN/acer-sfa14-11.md)中，勾选且无评论的项目算通过。带反馈和未勾选的项目保留跟进。
 
-[实现顺序](#推荐实现顺序) · [并行安排](#一台宏碁怎样并行验证) · [逐项验收](#逐项验收) · [延后项目](#deferred)
+[实现顺序](#推荐实现顺序) · [并行安排](#一台宏碁怎样并行验证) · [逐项验收](#逐项验收) · [延后项目](#deferred) · [上游能力探索仓库](docs/zh-CN/upstream-capabilities.md)
 
 ## 12 月 21 日体验顺序
 
