@@ -1,0 +1,234 @@
+Subject: [PATCH] x1e: power the Acer's secondary cores off for system sleep
+
+Twelve retention requests seldom met inside Gunyah, so the CPU subsystem
+stayed up for whole nights. Take the secondary cores through XNU's own
+offline path to PSCI CPU_OFF, let the boot core request SS3 alone, and
+start the others again after wake. A core that will not go off brings
+the rest back and the sleep uses the parking path. acer-off=0 disables it.
+off: mask of cores powered off / ms down / ms up / SS3 return code.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1068,6 +1068,9 @@
+ {
+ 	return getCpuDatap()->cpu_cluster_id;
+ }
++
++/* Set while system sleep takes the secondary cores offline. Shutdown leaves it clear. */
++volatile uint32_t x1e_core_off;
+ 
+ __attribute__((noreturn))
+ void
+@@ -1191,6 +1194,21 @@
+ 		}
+ #endif
+ 		CleanPoU_DcacheRegion((vm_offset_t) cpu_data_ptr, sizeof(cpu_data_t));
++		if (x1e_core_off) {
++			/* PSCI CPU_OFF. CPU_ON brings the core back through the reset vector. */
++			uint64_t ctr;
++			__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++			const uintptr_t line = (uintptr_t)4 << ((ctr >> 16) & 15);
++			for (uintptr_t a = (uintptr_t)cpu_data_ptr & ~(line - 1); a < (uintptr_t)(cpu_data_ptr + 1); a += line) {
++				__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++			}
++			__builtin_arm_dsb(DSB_SY);
++			CleanPoC_Dcache();
++			register uint64_t fn __asm__("x0") = 0x84000002ULL;
++			__asm__ volatile("smc #0" : "+r"(fn) :: "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++			    "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++			panic("PSCI CPU_OFF refused: %d", (int)fn);
++		}
+ 
+ 		/* Architectural debug state: <rdar://problem/12390433>:
+ 		 *      Grab debug lock EDLAR and clear bit 0 in EDPRCR,
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -605,11 +605,109 @@
+ 	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+ 	    "x14", "x15", "x16", "x17", "cc", "memory");
+ 	return (int32_t)fn;
++}
++
++/*
++ * Retention requests from twelve cores must meet inside Gunyah before it
++ * lets the complex go, and about half of all sleeps never got there. With
++ * the secondary cores off (PSCI CPU_OFF) the boot core decides alone, and
++ * every nap of it takes the CPU subsystem down.
++ */
++#define ACER_SYSTEM_SS3 0x0200c354u
++extern int armcpu_sleep_begin(void);
++extern void armcpu_sleep_end(void);
++extern int armcpu_core_off(unsigned id);
++extern void armcpu_core_on(unsigned id);
++static uint32_t acer_offline;           /* logical cores that are off now */
++static uint32_t acer_off_mask;          /* the same, kept for the last sleep */
++static uint32_t acer_off_ms, acer_on_ms;
++static uint32_t acer_off_enabled = 1u;
++static int acer_system_rc;
++
++static int32_t
++acer_core_state(uint64_t affinity)
++{
++	register uint64_t fn __asm__("x0") = 0xc4000004ULL;
++	register uint64_t a1 __asm__("x1") = affinity;
++	register uint64_t a2 __asm__("x2") = 0;
++	__asm__ volatile("smc #0" : "+r"(fn), "+r"(a1), "+r"(a2) :
++	    : "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)fn;
++}
++
++static void
++acer_cores_up(void)
++{
++	if (!acer_offline) {
++		return;
++	}
++	const uint64_t start = x1e_cntvct();
++	for (unsigned cpu = 0; cpu < 32u; cpu++) {
++		if (acer_offline & (1u << cpu)) {
++			armcpu_core_on(cpu);
++		}
++	}
++	acer_offline = 0;
++	armcpu_sleep_end();
++	acer_on_ms = (uint32_t)((x1e_cntvct() - start) * 1000u / __builtin_arm_rsr64("CNTFRQ_EL0"));
++}
++
++/* All or nothing. A core that stays up brings the others back and leaves the parking path to do the job. */
++static void
++acer_cores_down(int boot)
++{
++	acer_off_mask = acer_off_ms = acer_on_ms = 0;
++	acer_system_rc = 0;
++	if (!acer_cluster_level || !acer_off_enabled || armcpu_sleep_begin() != 0) {
++		return;
++	}
++	const uint64_t start = x1e_cntvct();
++	bool ok = true;
++	for (int cpu = 0, last = ml_get_max_cpu_number(); ok && cpu <= last && cpu < 32; cpu++) {
++		processor_t processor = cpu_to_processor(cpu);
++		if (cpu == boot || processor == PROCESSOR_NULL || processor->state == PROCESSOR_OFF_LINE) {
++			continue;
++		}
++		if (armcpu_core_off((unsigned)cpu) != 0) {
++			ok = false;
++			break;
++		}
++		acer_offline |= 1u << cpu;
++		const uint64_t affinity = cpu_datap(cpu)->cpu_phys_id & 0xff00ffffffULL;
++		int32_t state = 0;
++		for (unsigned i = 0; i < 2000u && (state = acer_core_state(affinity)) != 1; i++) {
++			delay(50);
++		}
++		ok = state == 1;
++	}
++	if (!acer_offline) {
++		armcpu_sleep_end();
++	} else if (!ok) {
++		printf("[x1e-sleep] core refused to power off (off=%#x), parking instead\n", acer_offline);
++		acer_off_enabled = 0;
++		acer_cores_up();
++	}
++	acer_off_mask = acer_offline;
++	acer_off_ms = (uint32_t)((x1e_cntvct() - start) * 1000u / __builtin_arm_rsr64("CNTFRQ_EL0"));
+ }
+ 
+ static int32_t
+ acer_sleep_core(void)
+ {
++	if (acer_offline) {
++		int32_t down = acer_system_rc;
++		if (!down) {
++			__builtin_arm_dsb(DSB_SY);
++			down = acer_cpu_suspend(ACER_SYSTEM_SS3);
++		}
++		if (!down) {
++			return 0;
++		}
++		acer_system_rc = down;
++		return acer_cpu_suspend(4u);
++	}
++
+ 	const uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+ 	const uint32_t core = (mpidr >> 8) & 255u;
+ 	const uint32_t cluster = (mpidr >> 16) & 255u;
+@@ -955,7 +1053,8 @@
+ 	    n, lid_base, kbd_base, tpad_base, os_atomic_load(&x1e_sleep_max_s, relaxed), x1e_sleep_poll_ms);
+ 	x1e_gwdt_arm_for_sleep();
+ 
+-	/* 1. Park secondary CPUs */
++	/* 1. Power the secondary CPUs off, or park the ones that stay */
++	acer_cores_down(boot);
+ 	uint32_t want = 0u;
+ 	for (int cpu = 0, last = ml_get_max_cpu_number(); cpu <= last && cpu < MAX_CPUS; cpu++) {
+ 		if (cpu != boot && x1e_park_threads[cpu] != THREAD_NULL &&
+@@ -969,8 +1068,10 @@
+ 	x1e_park_want = want;
+ 	os_atomic_store(&x1e_parked, 0u, relaxed);
+ 	os_atomic_store(&x1e_frozen_ack, 0u, relaxed);
+-	os_atomic_inc(&x1e_park_gen, release);
+-	thread_wakeup((event_t)&x1e_park_gen);
++	if (want) {
++		os_atomic_inc(&x1e_park_gen, release);
++		thread_wakeup((event_t)&x1e_park_gen);
++	}
+ 
+ 	const char *abort_why = NULL;
+ 	uint32_t missing = 0u;
+@@ -1014,6 +1115,7 @@
+ 		for (int i = 0; i < 10000 && os_atomic_load(&x1e_parked, acquire) != 0u; i++) {
+ 			delay(100);
+ 		}
++		acer_cores_up();
+ 		x1e_sleep_aborts++;
+ 		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
+ 		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s)\n", n, missing, abort_why);
+@@ -1101,6 +1203,7 @@
+ 	if (ipi) {
+ 		(void)cpu_signal(getCpuDatap(), SIGPnop, NULL, NULL);
+ 	}
++	acer_cores_up();
+ 	thread_bind(prev);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 
+@@ -1159,7 +1262,7 @@
+ 	}
+ 	int n = snprintf(buf, len,
+ 	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d"
+-	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu latch=%u cl=%u groups=%#x denied=%#x clrc=%d pon_irq=%u pon_diag=%x",
++	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu latch=%u cl=%u groups=%#x denied=%#x clrc=%d pon_irq=%u pon_diag=%x off=%x/%u/%u/%d",
+ 	    x1e_sleep_enabled() ? 1 : 0,
+ 	    x1e_sleep_count, x1e_sleep_aborts,
+ 	    x1e_s2idle_reason_name(x1e_sleep_last_reason_val), x1e_sleep_last_reason_val,
+@@ -1171,7 +1274,7 @@
+ 	    os_atomic_load(&x1e_retention_failed, relaxed), os_atomic_load(&x1e_retention_rc, relaxed),
+ 	    (x1e_retention_ticks * 1000ULL) / __builtin_arm_rsr64("CNTFRQ_EL0"),
+ 	    acer_latch_status, acer_cluster_level, os_atomic_load(&acer_cluster_ok, relaxed),
+-	    os_atomic_load(&acer_cluster_failed, relaxed), os_atomic_load(&acer_cluster_rc, relaxed), acer_pon_line, acer_irq_diag);
++	    os_atomic_load(&acer_cluster_failed, relaxed), os_atomic_load(&acer_cluster_rc, relaxed), acer_pon_line, acer_irq_diag, acer_off_mask, acer_off_ms, acer_on_ms, acer_system_rc);
+ 	if (n < 0) {
+ 		return 0u;
+ 	}
+@@ -1198,6 +1301,7 @@
+ 		if (acer_cluster_level != 4u && acer_cluster_level != 5u) {
+ 			acer_cluster_level = 0;
+ 		}
++		PE_parse_boot_argn("acer-off", &acer_off_enabled, sizeof(acer_off_enabled));
+ 		x1e_retention_mask = 0xfff;
+ 		PE_parse_boot_argn("acer-ret", &x1e_retention_mask, sizeof(x1e_retention_mask));
+ 	}
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -480,7 +480,7 @@
+ sysctl_machdep_x1e_sleep SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2, oidp)
+-	char buf[384];
++	char buf[512];
+ 	size_t n = x1e_sleep_format(buf, sizeof(buf));
+ 	return SYSCTL_OUT(req, buf, n + 1);
+ }
