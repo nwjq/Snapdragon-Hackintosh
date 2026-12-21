@@ -7156,7 +7156,7 @@ void XnuDisplay::copyLoop()
                 [&](uint64_t target, uint64_t remaining) {
                     const uint32_t before = frameGpuWaitUs;
                     const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
-                    if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
+                    if (target > work && !hold && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
                         ++fGpuLateWork;
                         frameLateWork = true;
                     }
