@@ -77,6 +77,7 @@ struct DecSession {
     bool       active = false;
     bool       quarantined = false;
     bool       bwVoted = false;
+    bool       wholeWindow = false;
     DecStage   stage = DecStage::Closed;
     uint32_t   sid = 0;
     uint32_t   slotIdx = 0;
@@ -490,7 +491,7 @@ static void decHandleBufferLocked(DecSession &s, uint32_t port, const X1EHfiBuff
 
     /* 无像素输出：若是带 token 的 NOSHOW / 损坏丢帧，通知上层退还 token；立刻把 RAW 槽归还固件 */
     if (v.timestamp != 0ULL && !(isLast && v.data_size == 0u && !noShow && !s.curFrameError)) {
-        IOLog("[x1e-vpu33] DEC drop sid=%#x tok=%llu sz=%u flags=%#x pic=%#x fErr=%u info=%#x\n",
+        if (!noShow) IOLog("[x1e-vpu33] DEC drop sid=%#x tok=%llu sz=%u flags=%#x pic=%#x fErr=%u info=%#x\n",
               s.sid, (unsigned long long)v.timestamp, v.data_size, v.flags,
               s.curPicType, s.curFrameError ? 1u : 0u, s.curInfoType);
         s.curHasFbd = true;
@@ -909,16 +910,22 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     }
     if (!gVpu.msgScratch) return -12;
 
-    uint32_t slot = kMaxDecSessions;
+    uint8_t used[kMaxDecSessions]{};
     for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
         if (!gDecSess[i]) {
             gDecSess[i] = static_cast<DecSession *>(IOMalloc(sizeof(DecSession)));
             if (!gDecSess[i]) return -12;
             new (gDecSess[i]) DecSession();
         }
-        if (!gDecSess[i]->active && !gDecSess[i]->quarantined) { slot = i; break; }
+        if (gDecSess[i]->active || gDecSess[i]->quarantined) used[i] = gDecSess[i]->wholeWindow ? 2u : 1u;
     }
-    if (slot >= kMaxDecSessions) return -28;
+    DecPlace place{};
+    if (!decPlaceSession(used, cfg.codedW, cfg.codedH, place)) {
+        IOLog("[x1e-vpu33] DEC no window for %ux%u, used=%u%u%u%u\n",
+              cfg.codedW, cfg.codedH, used[0], used[1], used[2], used[3]);
+        return -28;
+    }
+    const uint32_t slot = place.slot;
 
     DecSession &s = *gDecSess[slot];
     s.~DecSession();
@@ -927,8 +934,9 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     s.cfg      = cfg;
     s.activeW  = cfg.activeW;
     s.activeH  = cfg.activeH;
-    s.iovaBase = kDecSlotBase[slot];
-    s.iovaEnd  = kDecSlotEnd[slot];
+    s.iovaBase = place.base;
+    s.iovaEnd  = place.end;
+    s.wholeWindow = uint64_t(cfg.codedW) * cfg.codedH > kDecHalfPixels;
     s.iovaCur  = s.iovaBase;
     s.sid      = gVpu.nextSid++;
     if (gVpu.nextSid == 0u) gVpu.nextSid = 0x100u;

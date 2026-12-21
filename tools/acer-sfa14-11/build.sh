@@ -57,6 +57,8 @@ clang++ -std=c++17 tools/stage1-kc/native-gpu/test_gpu_slumber.cpp -o "$out/test
 cp "$display/X1EDpuTiming.h" tools/acer-sfa14-11/{AcerDp,AcerBattery,AcerEc,AcerBlank,AcerEdpSleep,AcerVideoSleep,AcerDspSleep,AcerAdspStandby,AcerSplash}.h "$out/"
 clang++ -std=c++17 -I"$display" tools/acer-sfa14-11/test-ec.cpp -o "$out/test-ec"
 "$out/test-ec"
+clang++ -std=c++17 tools/stage1-kc/native-video/test_dec_slots.cpp -o "$out/test-dec-slots"
+"$out/test-dec-slots"
 clang -c tools/stage1-kc/native-video/X1EVpu33Hfi.c -o "$out/test-hfi.o"
 clang++ -std=c++17 tools/acer-sfa14-11/test-video-sleep.cpp "$out/test-hfi.o" -o "$out/test-video-sleep"
 "$out/test-video-sleep"

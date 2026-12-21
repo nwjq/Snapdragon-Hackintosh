@@ -30,6 +30,7 @@
 #include "../native-display/QcomRpmh.h"
 #include "../native-display/QcomScm.h"
 #include "../native-display/X1EPlatformShared.h"
+#include "X1EDecSlots.h"
 #include "X1EVpu33Hfi.h"
 
 extern "C" {
@@ -94,21 +95,18 @@ static constexpr uint32_t kPllTestCtlU1  = 0x34u;
 static constexpr uint32_t kPllTestCtlU2  = 0x38u;
 
 static constexpr uint32_t kMaxSessions    = 4u;
-static constexpr uint32_t kMaxDecSessions = 2u;
 static constexpr uint32_t kNumL2Tables    = 3u;     /* L1[1], L1[2], L1[3] */
 static constexpr uint32_t kMaxL3Tables    = 1280u;  /* [0x40000000..0xE0000000) = 2560 MiB / 2 MiB */
 static constexpr uint32_t kNonPixSlotBase = 0x81000000u; /* [0x80000000..0x80400000) UC region */
 static constexpr uint32_t kNonPixSlotSpan = 0x06000000u; /* 96 MiB x 4 = 384 MiB (covers 4K AVC 84 MiB & HEVC 70 MiB) */
 static constexpr uint32_t kPixSlotBase    = 0x99000000u; /* [0x99000000..0xAA000000) 4x68 MiB pixel slots (covers 4K 60 MiB) */
 static constexpr uint32_t kPixSlotSpan    = 0x04400000u; /* 68 MiB per encoder slot */
-static constexpr uint32_t kDecSlotBase[kMaxDecSessions] = { 0x40000000u, 0xAA000000u };
-static constexpr uint32_t kDecSlotEnd[kMaxDecSessions]  = { 0x7E000000u, 0xE0000000u }; /* 992 MiB + 864 MiB */
 static_assert(X1E_VPU33_IOVA_WIN_BASE == 0x40000000u && X1E_VPU33_IOVA_WIN_END == 0xE0000000u);
-static_assert(kDecSlotEnd[0] <= X1E_VPU33_UC_IOVA_BASE);
+static_assert(kDecWinBase[0] >= X1E_VPU33_IOVA_WIN_BASE && kDecWinEnd[0] <= X1E_VPU33_UC_IOVA_BASE);
 static_assert(X1E_VPU33_UC_IOVA_BASE + X1E_HFI_UC_REGION_BYTES <= kNonPixSlotBase);
 static_assert(kNonPixSlotBase + kMaxSessions * kNonPixSlotSpan <= kPixSlotBase);
-static_assert(kPixSlotBase + kMaxSessions * kPixSlotSpan <= kDecSlotBase[1]);
-static_assert(kDecSlotEnd[1] <= X1E_VPU33_IOVA_WIN_END);
+static_assert(kPixSlotBase + kMaxSessions * kPixSlotSpan <= kDecWinBase[1]);
+static_assert(kDecWinEnd[1] <= X1E_VPU33_IOVA_WIN_END);
 
 struct MmioWin {
     IOMemoryMap      *map  = nullptr;
@@ -279,6 +277,7 @@ struct EngineState {
 
     /* Per-session HFI RX mailboxes (prevents dropping packets across concurrent enc/dec) */
     static constexpr uint32_t kMaxMailboxes = 8u;
+    static_assert(kMaxMailboxes >= kMaxSessions + kMaxDecSessions);
     static constexpr uint32_t kMboxCap      = 24u;
     struct HfiMailbox {
         bool     inUse = false;
