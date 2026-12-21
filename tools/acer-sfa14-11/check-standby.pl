@@ -40,6 +40,7 @@ sub sample {
     }
     if ($clock =~ /\b(polls=\d+[^\n]*)/) {
         $record{cpu} = counters($1);
+        $record{cpu}{last_irq} = 0 + $1 if $clock =~ /\blast_irq=(\d+)/;
     }
     my $gpu = qx{/usr/sbin/sysctl -n debug.x1e_gpu_slumber_stats 2>/dev/null};
     $record{gpu} = counters($gpu) if $gpu =~ /\bentries=/;
@@ -84,6 +85,10 @@ my $awake = $b->{time} - $a->{time} - $seconds;
 if (defined $b->{cpu} && defined $b->{cpu}{polls}) {
     my $c = $b->{cpu};
     printf "timer_polls=%d polls_per_s=%.2f", $c->{polls}, $c->{polls} / $seconds;
+    if (defined $c->{pon_irq}) {
+        printf " pon_irq=%d", $c->{pon_irq};
+        printf " last_irq=%d", $c->{last_irq} if defined $c->{last_irq} && $c->{last_irq} < 1020;
+    }
     for my $k (qw(ret failed groups denied)) {
         printf " %s=%#x", $k, $c->{$k} if defined $c->{$k};
     }

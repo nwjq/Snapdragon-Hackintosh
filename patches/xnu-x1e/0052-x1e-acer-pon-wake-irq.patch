@@ -1,0 +1,220 @@
+Subject: [PATCH] x1e: route the Acer power-key release through the PDC while asleep
+
+Use PMK8550 PON on the SFA14-11 only. Keep the release latch and
+timer fallback for other inputs and for systems with a busy IRQ.
+The X1E PDC bank zero write uses the previous DRV bank three alias.
+Acknowledge PON only when it heads the pending interrupt list.
+pon_irq: 0 fallback, 1 armed, 2 release IRQ, 3 line not restored.
+
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -306,6 +306,129 @@
+ 	return pending == 0;
+ }
+
++/*
++ * SFA14-11, PMK8550 PON release -> SPMI bus 0 -> PDC pin 1 ->
++ * GIC SPI 481 (INTID 513). Only borrow an unused level line already
++ * routed to the primary CPU. The RTC alarm belongs to the ADSP.
++ */
++#define ACER_PON_IRQ       513u
++#define ACER_PON_MASK      2u
++#define ACER_PON_SET       (0x140u / 4u)
++#define ACER_PON_CLR       (0x1c0u / 4u)
++#define ACER_PON_PENDING   (0x240u / 4u)
++#define ACER_PON_UNPEND    (0x2c0u / 4u)
++#define ACER_SPMI_ENABLE   (0x100u / 4u)
++#define ACER_SPMI_STATUS   (0x104u / 4u)
++#define ACER_SPMI_ACK      (0x108u / 4u)
++
++static volatile uint32_t *acer_pdc, *acer_pdc_prev;
++static volatile uint64_t *acer_routes;
++static uint32_t acer_pon_line, acer_pdc_bank;
++static uint8_t acer_key_priority;
++static uint32_t acer_irq_diag;
++
++static void
++acer_pon_irq_restore(void)
++{
++	if (!acer_pon_line) {
++		return;
++	}
++	/* The wake loop only peeks at an SPI. Finish the PON interrupt
++	 * with the source still routed, then mask it before returning. */
++	uint32_t pending = acer_pon_write[ACER_SPMI_STATUS];
++	acer_irq_diag = pending;
++	if (pending & X1E_PON_KPDPWR_BIT) {
++		acer_pon_write[ACER_SPMI_ACK] = X1E_PON_KPDPWR_BIT;
++		__builtin_arm_dsb(DSB_SY);
++		if (acer_arm_latched_key()) {
++			acer_irq_diag |= 1u << 8;
++		}
++		if (acer_pon_write[ACER_SPMI_STATUS] & X1E_PON_KPDPWR_BIT) {
++			acer_pon_write[ACER_SPMI_ACK] = X1E_PON_KPDPWR_BIT;
++			__builtin_arm_dsb(DSB_SY);
++		}
++	}
++	acer_irq_diag |= (acer_pon_write[ACER_SPMI_STATUS] & 255u) << 16;
++	const uint32_t head = __builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu;
++	if (head == ACER_PON_IRQ) {
++		uint32_t id = (uint32_t)__builtin_arm_rsr64(X1E_ICC_IAR1_EL1) & 0xffffffu;
++		if (id < 1020u) {
++			__builtin_arm_wsr64(X1E_ICC_EOIR1_EL1, id);
++			__builtin_arm_isb(ISB_SY);
++			acer_irq_diag |= id == ACER_PON_IRQ ? 0x200u : 0x400u;
++		}
++	}
++	acer_pon_write[ACER_SPMI_ENABLE] = 0;
++	__builtin_arm_dsb(DSB_SY);
++	const uint64_t until = x1e_cntvct() + __builtin_arm_rsr64("CNTFRQ_EL0") / 1000u;
++	do {
++		x1e_gicd[ACER_PON_UNPEND] = ACER_PON_MASK;
++		__builtin_arm_dsb(DSB_SY);
++		if (!(x1e_gicd[ACER_PON_PENDING] & ACER_PON_MASK)) {
++			break;
++		}
++	} while (x1e_cntvct() < until);
++	acer_irq_diag |= (x1e_gicd[ACER_PON_PENDING] & 2u) << 10;
++	x1e_gicd[ACER_PON_CLR] = ACER_PON_MASK;
++	__builtin_arm_dsb(DSB_SY);
++	for (unsigned i = 0; i < 10000 && (x1e_gicd[0] >> 31); ++i) {
++		__asm__ volatile("yield");
++	}
++	acer_pdc_prev[0x1c / 4] = acer_pdc_bank;
++	((volatile uint8_t *)x1e_gicd)[0x400 + ACER_PON_IRQ] = acer_key_priority;
++	__builtin_arm_dsb(DSB_SY);
++	acer_irq_diag |= ((x1e_gicd[ACER_PON_PENDING] & 2u) << 11) |
++	    ((x1e_gicd[ACER_PON_SET] & 2u) << 12) | ((acer_pdc[0x10 / 4] & 2u) << 13);
++	if ((x1e_gicd[ACER_PON_PENDING] | x1e_gicd[ACER_PON_SET] |
++	    acer_pdc[0x10 / 4]) & ACER_PON_MASK) {
++		acer_pon_line = 3;
++	}
++}
++
++static void
++acer_pon_irq_arm(void)
++{
++	acer_pon_line = 0;
++	if (!acer_pon_write || !x1e_gicd || !acer_routes || !acer_pdc || !acer_pdc_prev ||
++	    x1e_pon_apid < 0 || !(x1e_spmi_core[0x2000 / 4 + x1e_pon_apid] & (1u << 24)) ||
++	    acer_pdc[0x1000 / 4] != 0x30000u || (acer_pdc[0x114 / 4] & 7u) != 4u ||
++	    acer_routes[ACER_PON_IRQ] != (__builtin_arm_rsr64("MPIDR_EL1") & 0xff00ffffffULL) ||
++	    (x1e_gicd[0xc80 / 4] & 12u) || (x1e_gicd[ACER_PON_SET] & ACER_PON_MASK) ||
++	    (x1e_gicd[ACER_PON_PENDING] & ACER_PON_MASK) || acer_pon_write[ACER_SPMI_ENABLE] ||
++	    (acer_pon_write[ACER_SPMI_STATUS] & ~X1E_PON_KPDPWR_BIT)) {
++		return;
++	}
++	acer_pdc_bank = acer_pdc[0x10 / 4];
++	if (acer_pdc_bank & ACER_PON_MASK) {
++		return;
++	}
++	if (acer_pon_write[ACER_SPMI_STATUS] & X1E_PON_KPDPWR_BIT) {
++		acer_pon_write[ACER_SPMI_ACK] = X1E_PON_KPDPWR_BIT;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	if (acer_pon_write[ACER_SPMI_STATUS]) {
++		return;
++	}
++	acer_key_priority = ((volatile uint8_t *)x1e_gicd)[0x400 + ACER_PON_IRQ];
++	acer_pon_line = 1;
++	acer_pon_write[ACER_SPMI_ENABLE] = 1;
++	__builtin_arm_dsb(DSB_SY);
++	/* X1E PDC erratum: bank 0 reads here, writes via previous DRV bank 3. */
++	acer_pdc_prev[0x1c / 4] = acer_pdc_bank | ACER_PON_MASK;
++	__builtin_arm_dsb(DSB_SY);
++	if ((acer_pdc[0x10 / 4] & ACER_PON_MASK) && (acer_pon_write[ACER_SPMI_ENABLE] & 1u)) {
++		((volatile uint8_t *)x1e_gicd)[0x400 + ACER_PON_IRQ] = 0x80;
++		__builtin_arm_dsb(DSB_SY);
++		x1e_gicd[ACER_PON_SET] = ACER_PON_MASK;
++		__builtin_arm_dsb(DSB_SY);
++		if (x1e_gicd[ACER_PON_SET] & ACER_PON_MASK) {
++			return;
++		}
++	}
++	acer_pon_irq_restore();
++	acer_pon_line = 0;
++}
++
+ static void
+ x1e_s2idle_hw_setup(void)
+ {
+@@ -317,6 +440,12 @@
+ 	uint32_t panel = 0;
+ 	if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel != 0u) {
+ 		x1e_gicd = (volatile uint32_t *)ml_io_map(X1E_GICD_PHYS, 0x1000u);
++	}
++
++	if (panel == 2u) {
++		acer_pdc = (volatile uint32_t *)ml_io_map(0x0b220000ULL, 0x2000u);
++		acer_pdc_prev = (volatile uint32_t *)ml_io_map(0x0b210000ULL, 0x1000u);
++		acer_routes = (volatile uint64_t *)ml_io_map(X1E_GICD_PHYS + 0x6000u, 0x2000u);
+ 	}
+
+ 	x1e_gpio92 = (volatile uint32_t *)ml_io_map(X1E_TLMM_GPIO92_PHYS, 0x1000u);
+@@ -720,6 +849,12 @@
+
+ 	bool latch = acer_arm_latched_key();
+ 	acer_latch_status = latch ? 1u : 0u;
++	acer_pon_line = 0;
++	acer_irq_diag = 0;
++	x1e_sleep_last_irq = 1023u;
++	if (latch) {
++		acer_pon_irq_arm();
++	}
+ 	x1e_sleep_last_polls = 0ULL;
+ 	for (;;) {
+ 		int cur_lid = x1e_read_tlmm_io(x1e_gpio92);
+@@ -735,6 +870,10 @@
+
+ 		if (x1e_read_pwrkey() == 1) {
+ 			x1e_wait_pwrkey_release(ipi);
++			if (acer_pon_line && (__builtin_arm_rsr64(X1E_ICC_HPPIR1_EL1) & 0xffffffu) == ACER_PON_IRQ) {
++				x1e_sleep_last_irq = ACER_PON_IRQ;
++				return X1E_WAKE_IRQ;
++			}
+ 			return X1E_WAKE_POWER_KEY;
+ 		}
+ 		if (latch) {
+@@ -766,7 +905,8 @@
+
+ 		uint64_t next = poll_ticks;
+ 		if (latch && !acer_poll_explicit && (now - start_cnt) >= 2u * frq && !lid_open_debounce) {
+-			next = frq / 4u;
++			/* Retain input polling for the internal keyboard and lid. */
++			next = (acer_pon_line && !x1e_sleep_kbd_wake && lid_at_entry) ? frq * 2u : frq / 4u;
+ 		}
+ 		if (acer_pon_write && limit_ticks && next > limit_ticks - (now - start_cnt)) {
+ 			next = limit_ticks - (now - start_cnt);
+@@ -905,6 +1045,13 @@
+ 		}
+ 	}
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
++	if (acer_pon_line && reason == X1E_WAKE_IRQ && x1e_sleep_last_irq == ACER_PON_IRQ &&
++	    acer_latched_key() == 1) {
++		reason = X1E_WAKE_POWER_KEY;
++		acer_latch_status = 2;
++		acer_pon_line = 2;
++	}
++	acer_pon_irq_restore();
+ 	if (wifi_irq) {
+ 		x1e_gicd[X1E_WIFI_SET] = X1E_WIFI_MASK;
+ 		__builtin_arm_dsb(DSB_SY);
+@@ -1012,7 +1159,7 @@
+ 	}
+ 	int n = snprintf(buf, len,
+ 	    "enable=%d count=%u aborts=%u last_reason=%s(%d) last_ms=%llu total_ms=%llu last_irq=%u max_s=%u lid=%d pwrkey=%d kbd=%d tpad=%d"
+-	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu latch=%u cl=%u groups=%#x denied=%#x clrc=%d",
++	    " polls=%llu ret=%#x failed=%#x rc=%d primary_ms=%llu latch=%u cl=%u groups=%#x denied=%#x clrc=%d pon_irq=%u pon_diag=%x",
+ 	    x1e_sleep_enabled() ? 1 : 0,
+ 	    x1e_sleep_count, x1e_sleep_aborts,
+ 	    x1e_s2idle_reason_name(x1e_sleep_last_reason_val), x1e_sleep_last_reason_val,
+@@ -1024,7 +1171,7 @@
+ 	    os_atomic_load(&x1e_retention_failed, relaxed), os_atomic_load(&x1e_retention_rc, relaxed),
+ 	    (x1e_retention_ticks * 1000ULL) / __builtin_arm_rsr64("CNTFRQ_EL0"),
+ 	    acer_latch_status, acer_cluster_level, os_atomic_load(&acer_cluster_ok, relaxed),
+-	    os_atomic_load(&acer_cluster_failed, relaxed), os_atomic_load(&acer_cluster_rc, relaxed));
++	    os_atomic_load(&acer_cluster_failed, relaxed), os_atomic_load(&acer_cluster_rc, relaxed), acer_pon_line, acer_irq_diag);
+ 	if (n < 0) {
+ 		return 0u;
+ 	}

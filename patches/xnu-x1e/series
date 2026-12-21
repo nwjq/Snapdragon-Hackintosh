@@ -48,3 +48,4 @@
 0049-x1e-acer-pon-sleep.patch
 0050-x1e-quiet-boot.patch
 0051-x1e-mount-vm-by-role.patch
+0052-x1e-acer-pon-wake-irq.patch
