@@ -749,7 +749,7 @@
 +    auto standbyFill = [&](bool blank) {
 +        if (!fDpuMdp || !fDpuCtlLock) return;
 +        if (blank && (!fAcerRates || !fDpuVsyncActive || gX1EBrightnessRaw ||
-+                      fDpuVigIsUbwc || dpuHighHzState() == 1)) return;
++                      dpuHighHzState() == 1)) return;
 +        if (!blank && !fAcerBlank.active) return;
 +        struct IO {
 +            volatile uint32_t *mdp;

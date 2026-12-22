@@ -66,6 +66,29 @@ static void checkScaledBlank()
     }
 }
 
+static void checkCompressedBlank()
+{
+    Display d;
+    State s;
+    for (unsigned i = 0; i < 2; ++i) {
+        d.write(vig(i) + format, compressed);
+        d.write(vig(i) + opMode, 0x80000001);
+    }
+    assert(s.change(d, true) && s.active);
+    for (unsigned i = 0; i < 2; ++i)
+        assert(d.read(vig(i) + format) == (linear | solid) && d.read(vig(i) + opMode) == 0x80000000);
+    // One pipe untouched, the other already showing a new linear frame.
+    d.write(vig(1) + format, linear);
+    assert(s.change(d, false) && !s.active);
+    assert(d.read(vig(0) + format) == compressed && d.read(vig(0) + opMode) == 0x80000001);
+    assert(d.read(vig(1) + format) == linear && d.read(vig(1) + opMode) == 0x80000000);
+    // The next blank starts from linear pipes and must not bring compression back.
+    d.write(vig(0) + format, linear);
+    d.write(vig(0) + opMode, 0x80000000);
+    assert(s.change(d, true) && s.change(d, false));
+    assert(d.read(vig(0) + format) == linear && d.read(vig(0) + opMode) == 0x80000000);
+}
+
 static void checkTiming()
 {
     Timing t;
@@ -99,6 +122,7 @@ int main()
 {
     checkTiming();
     checkScaledBlank();
+    checkCompressedBlank();
     WakeLight light;
     assert(!light.defer(0, 1, 0, 221)); // initial boot
     light.off(10000);

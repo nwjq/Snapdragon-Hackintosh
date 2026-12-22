@@ -7,7 +7,8 @@
 // desktop. SSPP offsets and SRC_FORMAT bit from drm/msm/dpu_hw_sspp.c.
 namespace acer_blank {
 constexpr uint32_t ctlFlush = 0x15018, pipes = 3, solid = 1u << 22;
-constexpr uint32_t format = 0x30, color = 0x3c;
+constexpr uint32_t format = 0x30, opMode = 0x38, color = 0x3c;
+constexpr uint32_t linear = 0x237ff, compressed = 0x800237ff, decode = 1; // SSPP_SRC_OP_MODE BWC_DEC_EN
 constexpr uint32_t vig(unsigned n) { return 0x4000 + 0x2000 * n; }
 
 // A short sleep can show the lock wallpaper dissolving into the desktop.
@@ -97,6 +98,7 @@ struct Timing {
 struct State {
     bool active = false;
     uint32_t saved[2] = {};
+    bool ubwc[2] = {};
     // The solid generator has no desktop pixels. A smaller source with
     // QSEED still upscaling can starve INTF_5 when the backlight goes off.
     static constexpr uint32_t geometry[] = {0, 8, 0x108, 0x118, 0x128, 0xa04};
@@ -142,13 +144,16 @@ struct State {
             if (io.read(ctlFlush)) return false;
             for (unsigned i = 0; i < 2; ++i) {
                 const auto fmt = io.read(vig(i) + format);
-                if (fmt != 0x237ff && fmt != 0x236ff) return false;
+                if (fmt != linear && fmt != 0x236ff && fmt != compressed) return false;
                 saved[i] = io.read(vig(i) + color);
+                ubwc[i] = fmt == compressed;
             }
             for (unsigned i = 0; i < 2; ++i) {
                 solidGeometry(io, i, true);
                 io.write(vig(i) + color, 0xff000000);
-                io.write(vig(i) + format, io.read(vig(i) + format) | solid);
+                // The colour generator does not read memory. Leave the decoder out of it.
+                if (ubwc[i]) io.write(vig(i) + opMode, io.read(vig(i) + opMode) & ~decode);
+                io.write(vig(i) + format, (ubwc[i] ? linear : io.read(vig(i) + format)) | solid);
             }
             if (flush(io) && (io.read(vig(0) + format) & io.read(vig(1) + format) & solid)) {
                 active = true;
@@ -160,7 +165,13 @@ struct State {
         // Undo only our bit. A later flip may have selected a new format.
         for (unsigned i = 0; i < 2; ++i) {
             solidGeometry(io, i, false);
-            io.write(vig(i) + format, io.read(vig(i) + format) & ~solid);
+            const auto fmt = io.read(vig(i) + format);
+            if (ubwc[i] && (fmt & solid)) {
+                io.write(vig(i) + opMode, io.read(vig(i) + opMode) | decode);
+                io.write(vig(i) + format, compressed);
+            } else {
+                io.write(vig(i) + format, fmt & ~solid);
+            }
             io.write(vig(i) + color, saved[i]);
         }
         if (!flush(io) || ((io.read(vig(0) + format) | io.read(vig(1) + format)) & solid)) {
