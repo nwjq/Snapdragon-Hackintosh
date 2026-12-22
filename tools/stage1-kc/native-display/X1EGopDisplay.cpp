@@ -3426,6 +3426,8 @@ static void x1eBattPublishIoreg()
     }
 }
 
+#include "X1EUsbPhyPower.h"
+
 static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint64_t now)
 {
     using namespace x1e_batt;
@@ -3585,6 +3587,7 @@ static void x1eBattPollStepLocked()
                 }
                 if (panMode >= 2 && !gX1EUcsiDeferred && tp->enableSent)
                     x1eUcsiPollLocked(tp->ucsi, panMode == 3, now);
+                if (panMode == 3 && !gX1EUcsiDeferred) x1e_usb_phy::update(tp->ucsi);
             }
         }
     }
