@@ -13,6 +13,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <libkern/c++/OSNumber.h>
 #include <stdint.h>
 
@@ -54,6 +55,7 @@ struct X1EPlatformShared {
     uint32_t vpuMxcFloor;
     IOLock *rpmhLock;
     volatile uint32_t memoryVoteEpoch; // bumped by whoever else writes the SH0/MC0 votes, the CPU governor votes again
+    volatile uint32_t gpuGovernorIdle; // set while the GPU governor waits on it with the GPU asleep, input and work wake it
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
@@ -139,6 +141,8 @@ static inline void x1eNoteUserInteraction()
         return;
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&s->lastUserInputAbs, now, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&s->gpuGovernorIdle, __ATOMIC_SEQ_CST))
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&s->gpuGovernorIdle)));
     void (*wakeFn)(void) = __atomic_load_n(&s->wakeCpuGovFn, __ATOMIC_ACQUIRE);
     if (wakeFn) {
         uint64_t prevWake = __atomic_load_n(&s->lastGovWakeAbs, __ATOMIC_RELAXED);

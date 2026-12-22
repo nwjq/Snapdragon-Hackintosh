@@ -1425,7 +1425,9 @@ static bool wakeFromSlumberLocked()
     }
 
     __asm__ volatile("dsb sy" ::: "memory");
-    __atomic_store_n(&gCp.slumbering, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCp.slumbering, false, __ATOMIC_SEQ_CST);
+    if (X1EPlatformShared *shared = x1ePlatformShared())   // the governor looks rarely while the GPU sleeps
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&shared->gpuGovernorIdle)));
     updateSharedStatus();
 
     const uint64_t tWakeEnd = readCntvctEl0();

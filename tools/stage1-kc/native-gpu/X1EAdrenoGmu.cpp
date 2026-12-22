@@ -1217,6 +1217,24 @@ static bool voteGpuOpp(uint32_t oppIdx, uint32_t minBwIdx = 0u)
     return true;
 }
 
+// With the GPU asleep nothing changes by itself. Submitted work and input wake this thread, and wake it at once.
+static void sleepDcvsIdle()
+{
+    X1EPlatformShared *shared = x1ePlatformShared();
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(shared ? 50u : 10u, NSEC_PER_MSEC, &deadline);
+    volatile uint32_t *idle = shared ? &shared->gpuGovernorIdle : &gGmu.dcvsWaitToken;
+    const uint64_t input = shared ? __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_SEQ_CST) : 0ULL;
+    assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(idle)), THREAD_UNINT, deadline);
+    if (shared) {
+        __atomic_store_n(idle, 1u, __ATOMIC_SEQ_CST);
+        if (!x1eGpuIsSlumbering() || __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_SEQ_CST) != input)
+            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(idle)));
+    }
+    thread_block(THREAD_CONTINUE_NULL);
+    if (shared) __atomic_store_n(idle, 0u, __ATOMIC_SEQ_CST);
+}
+
 static void sleepDcvsSliceMs(uint32_t ms)
 {
     uint64_t deadline = 0;
@@ -1228,6 +1246,8 @@ static void sleepDcvsSliceMs(uint32_t ms)
 
 static void wakeupDcvsThread()
 {
+    if (X1EPlatformShared *shared = x1ePlatformShared())
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&shared->gpuGovernorIdle)));
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gGmu.dcvsWaitToken)));
 }
 
@@ -1304,7 +1324,10 @@ static void gpuDcvsThread(void *, wait_result_t)
     dcvsState.idleSinceNs = startNs;
 
     for (;;) {
-        sleepDcvsSliceMs(10u); // P-2: 10 ms period aligned with 90 Hz (11.11 ms) frame budget
+        if (x1eGpuIsSlumbering())
+            sleepDcvsIdle();
+        else
+            sleepDcvsSliceMs(10u); // P-2: 10 ms period aligned with 90 Hz (11.11 ms) frame budget
 
         const bool isSleeping = __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE);
         const bool isSlumbering = x1eGpuIsSlumbering();
