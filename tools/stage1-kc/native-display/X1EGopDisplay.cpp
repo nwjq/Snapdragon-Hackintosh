@@ -4752,7 +4752,8 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
 
     if (gX1ELidPollCall) {
         uint64_t dl = 0;
-        clock_interval_to_deadline(50u, kMillisecondScale, &dl);
+        // Fast only while a new position settles.
+        clock_interval_to_deadline(gX1ELidCandStreak ? 50u : 200u, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ELidPollCall, dl);
     }
 }
