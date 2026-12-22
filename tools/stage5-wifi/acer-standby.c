@@ -5,6 +5,7 @@
 #include "ath12k-src/mac.h"
 #include "ath12k-src/pci.h"
 #include "ath12k-src/mhi.h"
+#include "cfg80211/rdev-ops.h"
 
 // The radio's WoW acknowledgement does not suspend the PCIe transport.
 // Use the driver's confirmed state bit, as both MHI helpers return void.
@@ -124,4 +125,37 @@ int nw_acer_wifi_standby(int enter)
     int rc = ar ? acer_station_pm(ar, enter) : -ENODEV;
     wiphy_unlock(phy);
     return rc;
+}
+
+// Let the radio doze between beacons while the link is quiet. Linux distributions build with
+// CONFIG_CFG80211_DEFAULT_PS, this stack does not. And mac80211 reports the change through vif_cfg_changed, where ath12k
+// does not look at BSS_CHANGED_PS, so its own handler never runs. Tell the firmware here, with the values of that handler.
+int nw_acer_wifi_power_save(int on)
+{
+    struct net_device *dev = nw_cfg80211_primary();
+    if (!dev || !dev->ieee80211_ptr) return -ENODEV;
+    struct wireless_dev *wdev = dev->ieee80211_ptr;
+    struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
+    struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wdev->wiphy);
+    if (!rdev->ops->set_power_mgmt || !hw || !hw->priv) return -EOPNOTSUPP;
+    wiphy_lock(wdev->wiphy);
+    int rc = rdev_set_power_mgmt(rdev, dev, on, wdev->ps_timeout);
+    if (!rc) wdev->ps = on;
+    struct ath12k *ar = ath12k_ah_to_ar(hw->priv, 0);
+    int stations = 0;
+    if (ar && acer_radio_ready(ar) && ar->ab->hw_params->supports_sta_ps) {
+        struct ath12k_link_vif *vif;
+        list_for_each_entry(vif, &ar->arvifs, list) {
+            if (!vif->is_up || vif->ahvif->vdev_type != WMI_VDEV_TYPE_STA ||
+                vif->ahvif->vdev_subtype != WMI_VDEV_SUBTYPE_NONE) continue;
+            if (on) rc = ath12k_wmi_set_sta_ps_param(ar, vif->vdev_id, WMI_STA_PS_PARAM_INACTIVITY_TIME, 100);
+            if (!rc) rc = ath12k_wmi_pdev_set_ps_mode(ar, vif->vdev_id,
+                                                     on ? WMI_STA_PS_MODE_ENABLED : WMI_STA_PS_MODE_DISABLED);
+            if (rc) break;
+            vif->ahvif->ps = on;
+            ++stations;
+        }
+    }
+    wiphy_unlock(wdev->wiphy);
+    return rc ? rc : stations;
 }

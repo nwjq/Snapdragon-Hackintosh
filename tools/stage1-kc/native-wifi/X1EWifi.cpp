@@ -42,6 +42,7 @@ extern "C" {
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
 int nw_acer_wifi_standby(int enter);
+int nw_acer_wifi_power_save(int on);
 }
 #include <sys/errno.h>
 #include <sys/kern_control.h>
@@ -1273,6 +1274,21 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     IOSimpleLockUnlock(gStatsLock);
     return SYSCTL_OUT(req, copy, n);
 }
+// Doze between beacons while the link is quiet. The worker applies a change.
+volatile uint32_t gPowerSave = 1;
+uint32_t gPowerSaveSet = 0;
+int wifiPowerSaveSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(__atomic_load_n(&gPowerSave, __ATOMIC_ACQUIRE));
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 0 && value != 1) return EINVAL;
+    __atomic_store_n(&gPowerSave, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    wifiWake();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+                  wifiPowerSaveSysctl, "I", "Wi-Fi power save, the radio dozes between beacons");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
                   nullptr, 0, statsSysctl, "", "X1E W10: Wi-Fi IRQ, worker, DMA, buffer & ring telemetry");
 
@@ -1386,6 +1402,7 @@ void bsdServicesStart()
     sysctl_register_oid(&sysctl__debug_x1e_wifi_supplicant);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_plist);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_ps);
     x1e_wifi_awdl_register_sysctl();
     const uint8_t *d;
     size_t n;
@@ -1395,7 +1412,7 @@ void bsdServicesStart()
 }
 
 // SFA14-11 firmware configures both ends of PCIe4 but leaves ASPM off.
-// Only the standby worker changes Link Control, after the radio has parked.
+// Changed by the worker thread only: when the station state changes, or by standby after the radio has parked.
 struct AcerStandbyLink {
     uint32_t root = 0, card = 0;
     bool changed = false;
@@ -1413,7 +1430,7 @@ struct AcerStandbyLink {
             ((ep >> 15) & 7) > limit) return;
         root = gDbi.r32(0x80) & 0xffff;
         card = gCfg.r32(0x80) & 0xffff;
-        if ((root | card) & 3) return;
+        if (((root | card) & 1) || (root & card & 2)) return;
 
         // Enable L1 upstream first. Keep the upper W1C status bits clear.
         gDbi.w32(0x80, root | 2);
@@ -1552,7 +1569,9 @@ void worker(void *, wait_result_t)
         static const uint8_t kInitAwdlSeed[6] = {0x02u, 0x58u, 0x31u, 0x45u, 0x00u, 0x01u};
         x1e_wifi_awdl_start(kInitAwdlSeed);
     }
-    uint32_t panel = 0;
+    uint32_t panel = 0, linkSleep = 1;
+    PE_parse_boot_argn("x1e-wifi-aspm", &linkSleep, sizeof(linkSleep));
+    PE_parse_boot_argn("x1e-wifi-ps", const_cast<uint32_t *>(&gPowerSave), sizeof(gPowerSave));
     if (PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2)
         (void)registerPrioritySleepWakeInterest(wifiPowerMessage, nullptr, nullptr);
     joinLoad();
@@ -1595,6 +1614,20 @@ void worker(void *, wait_result_t)
         if (st.state != lastState) {
             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
             lastState = st.state;
+            // Let the idle link enter L1 while running, as Linux ath12k does once the firmware runs. The driver clears the
+            // card's side when it starts the firmware, so look again whenever the station moves on.
+            if (linkSleep) {
+                AcerStandbyLink link;
+                link.enter();
+                if (link.changed) xlog("PCIe4 L1 while running: on\n");
+            }
+            gPowerSaveSet = ~0u; // the interface may be a new one
+        }
+        const uint32_t powerSave = __atomic_load_n(&gPowerSave, __ATOMIC_ACQUIRE);
+        if (gPowerSaveSet != powerSave) {
+            gPowerSaveSet = powerSave;
+            const int rc = nw_acer_wifi_power_save(static_cast<int>(powerSave));
+            xlog("power save %u -> %d\n", powerSave, rc);
         }
         if (gEthAttached && !gEthAddressSet && (st.mac[0] | st.mac[1] | st.mac[2] | st.mac[3] | st.mac[4] | st.mac[5])) {
             gEth.address(st.mac);
