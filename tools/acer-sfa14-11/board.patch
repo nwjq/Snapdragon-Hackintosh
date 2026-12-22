@@ -2769,7 +2769,7 @@
          const uint64_t first = OSReadLittleInt64(e, 32);
          const uint64_t last = OSReadLittleInt64(e, 40);
 -        if (first >= kSafeGapFirst && last <= kSafeGapLast && last > first && write_range_count_ < 2) {
-+        if (((is_apfs && first == kSafeGapFirst && last == 1965828095ULL) ||
++        if (((is_apfs && first == kSafeGapFirst && last <= 1965828095ULL) ||
 +             (is_isc && first == kLogRingFirstLba - 500 * 2048 && last == kSafeGapLast)) && write_range_count_ < 2) {
              write_ranges_[write_range_count_].first_lba = first;
              write_ranges_[write_range_count_].last_lba = last;
