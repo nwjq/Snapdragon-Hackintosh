@@ -1941,12 +1941,13 @@
  static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
  static constexpr uint32_t kAppsSmmuBytes = 0x100000u; // 1 MiB (qcom,x1e80100-smmu-500)
  
-@@ -95,9 +104,16 @@
+@@ -95,9 +104,17 @@ struct XhciTrb {
  };
  static_assert(sizeof(XhciTrb) == 16, "XhciTrb must be 16 bytes");
  
 +#include "AcerUsbIr.h"
 +#include "AcerUsbResume.h"
++#include "AcerUsbIdle.h"
 +
 +#define ACER_UVC_KERNEL
 +#include "AcerUvc.h"
@@ -2122,7 +2123,7 @@
                  }
              } else {
                  IOLog("[x1e-usb-probe] Address Device failed: cc=%u\n", (ev.status >> 24) & 0xffu);
-@@ -297,9 +356,16 @@
+@@ -297,10 +357,17 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
      // Halt cleanly before handing over to AppleUSBXHCI
      mmioWrite32(base, capLen + 0x00u, 0u);
      for (int i = 0; i < 50 && !(mmioRead32(base, capLen + 0x04u) & 1u); i++) IOSleep(1);
@@ -2135,12 +2136,13 @@
 +    else IOLog("[x1e-usb-probe] controller still active, retaining DMA pool\n");
      map->release();
  }
-+
-+#include "AcerUvcSession.h"
  
++#include "AcerUvcSession.h"
++
  static uint64_t gXhciReads64 = 0;
  static uint64_t gXhciWrites64 = 0;
-@@ -322,6 +388,45 @@
+ static uint32_t gPortScWrLogCount = 0;
+@@ -322,6 +389,93 @@ static bool waitFlag(volatile uint32_t *flag, uint32_t ms)
      thread_block(THREAD_CONTINUE_NULL);
      return __atomic_exchange_n(flag, 0u, __ATOMIC_ACQ_REL) != 0u;
  }
@@ -2159,6 +2161,54 @@
 +    const auto *shared = x1ePlatformShared();
 +    return shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE);
 +}
++
++// Suspends the camera's port while nobody uses the camera, see AcerUsbIdle.h.
++struct CameraPort {
++    volatile uint32_t *reg;
++    uint32_t read() { return *reg; }
++    void write(uint32_t value) { *reg = value; __asm__ volatile("dsb sy" ::: "memory"); }
++    uint64_t now() { return usbClockMs(); }
++    void wait(unsigned ms) { if (ml_at_interrupt_context() || !preemption_enabled()) IODelay(ms * 1000u); else IOSleep(ms); }
++};
++static acer_usb::IdlePort cameraIdle;
++
++// Endpoints of the camera that run, by device context index. ~0 if unknown.
++static uint32_t cameraEndpoints(volatile uint32_t *base)
++{
++    const uint64_t dcbaa = (uint64_t(base[0x54 / 4]) << 32 | base[0x50 / 4]) & ~63ULL;
++    const uint32_t stride = base[4] & 4u ? 64u : 32u;
++    uint32_t running = 0;
++    if (!dcbaa) return ~0u;
++    for (uint32_t slot = 1; slot <= (base[0x58 / 4] & 0xffu); ++slot) {
++        auto *entry = cameraTrb(dcbaa + (slot & ~1u) * 8u);
++        if (!entry) return ~0u;
++        const uint64_t device = reinterpret_cast<volatile uint64_t *>(entry)[slot & 1u];
++        if (!device) continue;
++        for (uint32_t dci = 1; dci < 32u; ++dci) {
++            auto *context = cameraTrb((device & ~63ULL) + dci * stride);
++            if (!context) return ~0u;
++            if ((*reinterpret_cast<volatile uint32_t *>(context) & 7u) == 1u) running |= 1u << dci;
++        }
++    }
++    return running;
++}
++static uint32_t cameraIdleOn = 1;
++
++static int cameraIdleSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int value = static_cast<int>(cameraIdleOn);
++    const int error = sysctl_handle_int(oidp, &value, 0, req);
++    if (error || !req->newptr) return error;
++    if (value != 0 && value != 1) return EINVAL;
++    __atomic_store_n(&cameraIdleOn, static_cast<uint32_t>(value), __ATOMIC_RELAXED);
++    if (!value && acerIR.start) {
++        CameraPort port{reinterpret_cast<volatile uint32_t *>(acerIR.start + 0x420u)};
++        cameraIdle.use(port);
++    }
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, cameraIdleSysctl, "I", "Suspend the camera's USB port while it is not used");
 +
 +// The two high-speed root ports enter U3 just before the host requests a
 +// descriptor. Let the guardian complete its two-phase resume outside the
@@ -2215,7 +2265,7 @@
          if (!md) continue;
          IOMemoryMap *m = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
          md->release();
-@@ -350,56 +457,68 @@
+@@ -350,56 +506,76 @@ static void usbU3GuardianThread(void *, wait_result_t)
          maps[i] = m;
          bases[i] = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
          capLens[i] = mmioRead32(bases[i], 0x00u) & 0xffu;
@@ -2264,17 +2314,24 @@
 -                                  kControllers[i].name, mmioRead32(base, p1Off));
 -                        }
 -                    }
--                }
--            } else if ((p1 & 3u) == 3u && p1Pls == 3u) {
--                uint32_t wr15 = (p1 & 0x0E000200u) | (1u << 16) | (15u << 5); // LWS=1, PLS=15 (Resume)
--                mmioWrite32(base, p1Off, wr15);
--                usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
 +            // Multiport DWC3 orders both USB2 ports before both USB3 ports.
 +            const uint32_t lanes=kControllers[i].phys==0x0a400000ULL ? 2u : 1u;
 +            if(lanes==2u && (mmioRead32(base,4u)>>24)!=4u) continue;
 +            for(uint32_t lane=0;lane<lanes;lane++) {
 +            // Port 1 (USB2): suspended long enough, then Resume (PLS=15), then U0
 +            const uint32_t p1Off = capLens[i] + 0x400u + 16u*lane;
++            if (kControllers[i].phys == 0x0A200000ULL) {
++                CameraPort port{base + p1Off / 4u};
++                if (cameraIdle.tick(port, acerUsbSleeping(), __atomic_load_n(&cameraIdleOn, __ATOMIC_RELAXED),
++                                    !(cameraEndpoints(base) & ~2u))) {
++                    usb2Resume[i][lane] = {};
++                    continue;
+                 }
+-            } else if ((p1 & 3u) == 3u && p1Pls == 3u) {
+-                uint32_t wr15 = (p1 & 0x0E000200u) | (1u << 16) | (15u << 5); // LWS=1, PLS=15 (Resume)
+-                mmioWrite32(base, p1Off, wr15);
+-                usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
++            }
 +            const uint32_t p1 = mmioRead32(base, p1Off);
 +            const auto action = usb2Resume[i][lane].step(p1, usbClockMs(), acerUsbSleeping());
 +            if (action != acer_usb::Resume::None) {
@@ -2452,7 +2509,40 @@
                data[0], data[1], data[2], result);
      }
  
-@@ -1280,11 +1455,19 @@
+@@ -1031,6 +1263,32 @@ public:
+ static_assert(sizeof(IOUSBHostDevice) == 336u, "USB host device layout");
+ OSDefineMetaClassAndStructors(X1EUsbTouchDevice, IOUSBHostDevice)
+ 
++// The built-in camera without its status endpoint, so that its port can be suspended, see AcerUsbIdle.h.
++class AcerCameraDevice : public IOUSBHostDevice {
++    OSDeclareDefaultStructors(AcerCameraDevice)
++
++public:
++    static IOUSBHostDevice *create(AppleUSBXHCI *controller, unsigned int speed, unsigned short address)
++    {
++        auto *device = OSTypeAlloc(AcerCameraDevice);
++        if (device && !device->initWithController(reinterpret_cast<AppleUSBHostController *>(controller), speed, address))
++            OSSafeReleaseNULL(device);
++        return device;
++    }
++
++    IOReturn deviceRequest(IOService *client, StandardUSB::DeviceRequest &request, void *buffer,
++                           uint32_t &transferred, uint32_t timeout) override
++    {
++        const IOReturn status = IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout);
++        if (!status && client == this && buffer && request.bmRequestType == 0x80 && request.bRequest == 6 &&
++            request.wValue >> 8 == 2 && transferred <= request.wLength &&
++            acer_usb::hideStatus(static_cast<uint8_t *>(buffer), transferred))
++            IOLog("[x1e-usb] camera status endpoint hidden\n");
++        return status;
++    }
++};
++OSDefineMetaClassAndStructors(AcerCameraDevice, IOUSBHostDevice)
++
+ class X1EUsbTouchNative : public IOHIDDevice {
+     OSDeclareDefaultStructors(X1EUsbTouchNative)
+ 
+@@ -1280,11 +1538,22 @@ class X1EUsbXhci : public AppleUSBXHCI {
      OSDeclareDefaultStructors(X1EUsbXhci)
  
  public:
@@ -2464,6 +2554,9 @@
 +
      IOUSBHostDevice *opaque299_226219(unsigned int speed, unsigned short address, unsigned int flags) override
      {
++        if (acerIR.controller == this) {
++            if (auto *device = AcerCameraDevice::create(this, speed, address)) return device;
++        }
          const auto *shared = x1ePlatformShared();
          const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
 -        if (speed == 1 && mode && hasDisplayHub()) {
@@ -2505,7 +2598,7 @@
          uint32_t lo = r[offset / 4u];
          uint32_t hi = r[(offset + 4u) / 4u];
          uint64_t val = (uint64_t)lo | ((uint64_t)hi << 32);
-@@ -1335,15 +1536,34 @@
+@@ -1335,15 +1622,39 @@ public:
      // Slot 420: intercept 32-bit register writes to prevent DWC3 U3 suspend dead-end
      void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
      {
@@ -2523,6 +2616,11 @@
 +            if (regOff > acerIR.doorbell && regOff <= acerIR.doorbell + 256)
 +                cameraDoorbell(reinterpret_cast<volatile uint32_t *>(acerIR.start),
 +                               (regOff - acerIR.doorbell) / 4u, value & 0xffu);
++            if (regOff == 0x20u || regOff == 0x420u ||
++                (regOff > acerIR.doorbell && regOff <= acerIR.doorbell + 256)) {
++                CameraPort port{reinterpret_cast<volatile uint32_t *>(acerIR.start + 0x420u)};
++                cameraIdle.use(port);
++            }
 +            if (regOff == 0x420 && (value & 16u)) ++acerIR.resets;
 +        }
          bool isPortSc = (regOff == 0x420u || regOff == 0x430u);
@@ -2607,17 +2705,25 @@
  void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
  {
      X1EUsbManager *self = static_cast<X1EUsbManager *>(arg);
-@@ -1408,6 +1677,10 @@
-         }
+@@ -1398,6 +1758,7 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
+         registered = true;
+         sysctl_register_oid(&sysctl__debug_x1e_usb_irq);
+         sysctl_register_oid(&sysctl__debug_x1e_usb_poll_ms);
++        sysctl_register_oid(&sysctl__debug_x1e_camera_idle);
+     }
+     for (int i = 0; i < 3; i++) {
+         IOSleep(delaysSec[i] * 1000u);
+@@ -1409,6 +1770,10 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
  #endif
          self->logUsbDiagnostics(tags[i]);
-+    }
+     }
 +    for (unsigned s=60;s<=180;s+=30) {
 +        if(s!=60) IOSleep(30000);
 +        acerDesktopState(s);
-     }
++    }
      self->release();
  }
+ 
 @@ -1419,6 +1692,7 @@
  
      // 1. Live xHCI controller state (USBCMD, USBSTS, DCBAAP, PORTSC)
@@ -2696,7 +2802,7 @@
              validMask[idx] = true;
              connectedMask[idx] = hasConnectedPort;
              validSids[validCount++] = desc.smmuSid;
-@@ -1678,9 +1982,24 @@
+@@ -1678,7 +2074,22 @@ bool X1EUsbManager::start(IOService *provider)
  
      // Pass 2: enable Stage-1 Write-Back Inner-Shareable identity SMMU context for all halted USB controllers
      if (enableHost && enableSmmu && validCount > 0) {
@@ -2711,17 +2817,15 @@
 +                    else runRawXhciProbe(kControllers[i], this, camera == 3);
 +                }
 +        }
-     }
- 
++    }
++
 +    if (probeCamera) {
 +        acerCameraEnabled = false;
 +        for (unsigned i = 0; i < kControllerCount; ++i)
 +            if (skipCamera(kControllers[i])) validMask[i] = false;
-+    }
-+
+     }
+ 
      // Pass 2.5: optional raw xHCI probe (default off now that hardware+SMMU are verified)
-     uint32_t runProbe = 0;
-     PE_parse_boot_argn("x1e-usb-probe", &runProbe, sizeof(runProbe));
 @@ -1693,7 +2012,7 @@
          }
      }
