@@ -155,4 +155,41 @@ struct GpuBudget {
         return cap < maxOpp ? cap : maxOpp;
     }
 };
+
+// Memory clock in MHz, one of the operating points of the chip. The CPU gets the full clock while a cluster really
+// computes at a high clock, frames on screen get enough for the compositor, and a quiet machine keeps what the panel needs.
+inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t maxU[3], bool boost, bool frames,
+                          bool video, bool npu)
+{
+    const bool save = mode == saver;
+    uint32_t want = 547;
+    auto atLeast = [&](uint32_t v) { if (want < v) want = v; };
+    if (frames) atLeast(save ? 768 : 1555);
+    if (boost) atLeast(save ? 1555 : 2092);
+    if (video) atLeast(save ? 2092 : 2736);
+    if (npu) atLeast(4224);
+    for (unsigned c = 0; c < 3; ++c) {
+        // A core at its lowest clocks cannot use more, and short housekeeping bursts land there all the time.
+        if (maxU[c] < 45 || mhz[c] < 1200) continue;
+        atLeast(mhz[c] >= 2200 ? (save ? 2736 : 4224) : (save ? 1555 : 2736));
+    }
+    return want;
+}
+
+// Raise at once, fall only after the demand has stayed low.
+struct MemoryHold {
+    uint32_t mhz = 0;
+    uint64_t lowNs = 0;
+    uint32_t step(uint32_t want, uint64_t elapsedNs)
+    {
+        if (want >= mhz) {
+            mhz = want;
+            lowNs = 0;
+        } else if ((lowNs += elapsedNs) >= 50000000ULL) {
+            mhz = want;
+            lowNs = 0;
+        }
+        return mhz;
+    }
+};
 } // namespace x1e_power

@@ -2121,6 +2121,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | 
             nullptr, 0, x1eInputBoostSysctl, "I",
             "X1E S1: HID/cursor 250ms input boost for gov=3 (0=off, 1=on)");
 
+#include "X1EMemoryVote.h"
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
@@ -2276,6 +2277,16 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             if (anyChange && gX1ECpuFreqReady) {
                 (void)x1eCpuFreqSetClusterLevels(nextL, false);
             }
+            {
+                static x1e_power::MemoryHold hold;
+                const uint32_t mhz[3] = { kX1EOppKhz[nextL[0]] / 1000u, kX1EOppKhz[nextL[1]] / 1000u,
+                                          kX1EOppKhz[nextL[2]] / 1000u };
+                const uint32_t want = x1e_power::memoryMhz(mode, mhz, maxU, inputBoost || animBoost, uiActive,
+                    shared && __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED),
+                    shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED));
+                const uint32_t fixed = __atomic_load_n(&x1e_memory_vote::gFixedMhz, __ATOMIC_RELAXED);
+                x1e_memory_vote::set(fixed ? fixed : hold.step(want, elapsedNs));
+            }
         } else if (okSample) {
             gX1EPerCpuInit = true;
         }
@@ -2318,6 +2329,7 @@ static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     if (err || !req->newptr) return err;
     if (val < 0 || val > 3) return EINVAL;
     __atomic_store_n(&gX1ECpuFreqGov, val, __ATOMIC_RELEASE);
+    if (val != 3) x1e_memory_vote::set(4224u); // only the per-cluster governor follows the load
     if (val == 2) {
         (void)x1eCpuFreqSetAllClustersKhz(gX1ECpuMaxKhz);
     }
@@ -4863,6 +4875,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_power);
     sysctl_register_oid(&sysctl__debug_x1e_power_ring);
     sysctl_register_oid(&sysctl__debug_x1e_power_secs);
+    sysctl_register_oid(&sysctl__debug_x1e_memory_mhz);
 #if X1E_POWER_LAB
     sysctl_register_oid(&sysctl__debug_x1e_lab);
 #endif

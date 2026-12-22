@@ -125,4 +125,22 @@ int main()
             assert(previous == (m == saver ? 8u : 12u));
         }
     }
+    const uint32_t slow[3] = {710, 710, 710}, fast[3] = {710, 3417, 710}, none[3] = {}, one[3] = {0, 80, 0};
+    assert(memoryMhz(normal, slow, none, false, false, false, false) == 547);
+    assert(memoryMhz(normal, fast, one, false, false, false, false) == 4224);
+    const uint32_t mid[3] = {710, 1440, 710};
+    assert(memoryMhz(normal, slow, one, false, false, false, false) == 547);
+    assert(memoryMhz(normal, mid, one, false, false, false, false) == 2736);
+    assert(memoryMhz(normal, slow, none, false, true, false, false) == 1555);
+    assert(memoryMhz(normal, slow, none, true, true, false, false) == 2092);
+    assert(memoryMhz(saver, slow, none, false, false, false, true) == 4224);
+    for (unsigned bits = 0; bits < 32; ++bits) // the saver never asks for more
+        assert(memoryMhz(saver, bits & 16 ? fast : slow, one, bits & 1, bits & 2, bits & 4, bits & 8) <=
+               memoryMhz(normal, bits & 16 ? fast : slow, one, bits & 1, bits & 2, bits & 4, bits & 8));
+    MemoryHold hold;
+    assert(hold.step(547, 0) == 547 && hold.step(4224, 8 * ms) == 4224);
+    for (int i = 0; i < 3; ++i) assert(hold.step(547, 16 * ms) == 4224);
+    assert(hold.step(4224, 16 * ms) == 4224);
+    for (int i = 0; i < 3; ++i) assert(hold.step(547, 16 * ms) == 4224);
+    assert(hold.step(547, 16 * ms) == 547);
 }

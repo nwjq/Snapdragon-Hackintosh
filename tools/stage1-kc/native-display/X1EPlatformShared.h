@@ -53,6 +53,7 @@ struct X1EPlatformShared {
     // Protected by rpmhLock. Occupies the old padding before the pointer.
     uint32_t vpuMxcFloor;
     IOLock *rpmhLock;
+    volatile uint32_t memoryVoteEpoch; // bumped by whoever else writes the SH0/MC0 votes, the CPU governor votes again
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

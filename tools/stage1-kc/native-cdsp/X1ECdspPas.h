@@ -479,6 +479,10 @@ static void voteBusAndXo(bool enable)
         if (gXo.address)  { addrs[cnt] = gXo.address;  vals[cnt++] = 0u; }
     }
     if (cnt > 0u) (void)rpmhSendLocked(addrs, vals, cnt);
+    // The full memory clock is for loading. The CPU governor owns the vote and takes over from here.
+    if (enable)
+        if (X1EPlatformShared *shared = x1ePlatformShared())
+            __atomic_fetch_add(&shared->memoryVoteEpoch, 1u, __ATOMIC_ACQ_REL);
 }
 
 static inline void voteNspPerf(bool enable, uint32_t level)
