@@ -8,16 +8,23 @@
 
 目标（12 月 22 日用户收紧，原为 5 W 和 7 W）：静止 3 W 以内，看网页、打字、滚动等轻负载平均 5 W 以内，风扇不转。不得只因难做而放宽。
 
-外部对照：
+标定：同芯片机器在 Windows 下的轻度使用。下面前四行出自 Tom's Hardware 的同一套测试（150 尼特，网页、视频流、OpenGL 混合），功耗按电池容量除以续航折算，假设电量全部用完。
 
-| 机器与系统 | 场景 | 功耗 |
-|---|---|---|
-| [Swift 14 AI，Windows](https://www.tomshardware.com/uk/laptops/ultrabooks-ultraportables/acer-swift-14-ai-review) | 网页、OpenGL、视频混合，150 尼特，17 小时 32 分 | 约 4.3 W（折算） |
-| [Swift Go 14 AI（X Plus），Windows](https://www.notebookcheck.net/Acer-Swift-Go-14-AI-laptop-review-24-hour-runtime-for-the-MacBook-Air-competitor-with-Snapdragon.928808.0.html) | 网页，150 尼特，21.9 小时 | 约 3.4 W（折算） |
-| 同上 | 静止最低 / 平均 | 3.7 / 6.5 W（实测） |
-| [Surface Laptop 7，Linux](https://github.com/qBitnaut/omarchy-dragon-sl7) | 静止 | 2.9 W（作者自报） |
+| 机器 | 系统 | 电池 / 续航 | 平均功耗 |
+|---|---|---|---|
+| [Surface Laptop 13.8](https://www.tomshardware.com/laptops/snapdragon-x-elite-laptops-last-15-hours-on-our-battery-test-but-intel-systems-not-that-far-behind) | Windows | 54 Wh / 15:37 | 3.5 W |
+| [HP OmniBook X，X1E-78-100](https://www.tomshardware.com/laptops/ultrabooks-ultraportables/hp-omnibook-x-review) | Windows | 59 Wh / 16:18 | 3.6 W |
+| [宏碁 Swift 14 AI，X1E-78-100](https://www.tomshardware.com/uk/laptops/ultrabooks-ultraportables/acer-swift-14-ai-review) | Windows | 75 Wh / 17:32 | 4.3 W |
+| [MacBook Pro 14 M3](https://www.tomshardware.com/laptops/snapdragon-x-elite-laptops-last-15-hours-on-our-battery-test-but-intel-systems-not-that-far-behind) | macOS | 70 Wh / 17:16 | 4.1 W |
+| [Swift Go 14 AI，X Plus](https://www.notebookcheck.net/Acer-Swift-Go-14-AI-laptop-review-24-hour-runtime-for-the-MacBook-Air-competitor-with-Snapdragon.928808.0.html) | Windows | 静止最低 / 平均，实测 | 3.7 / 6.5 W |
+| [Surface Laptop 7](https://github.com/qBitnaut/omarchy-dragon-sl7) | Linux | 静止，作者自报 | 2.9 W |
+| 本机，Ubuntu 26.04 / 7.3，未调优 | Linux | 文字控制台静止，同一张固件功耗表 | 9.0–10.1 W |
 
-折算值为 75 Wh 除以续航，假设电量全部用完。各家亮度和测法不同，只作参考。据此判断：轻负载 5 W 在硬件能力之内；静止 3 W 接近已知最好成绩，macOS 上尚无先例。
+没有找到 SFA14-11 本身的公开续航。Windows 能做到的，macOS 按同样的水平要求。
+
+验收：
+- 轻负载用同一口径，亮度约 150 尼特，网页滚动、打字、视频流混合至少 30 分钟，平均不超过 5 W。
+- 静止用最低亮度、无线连着、停充，至少 60 个样本，中位数不超过 3 W。
 
 1. 先研究再动手。通读骁龙平板（一加、小米）、联想上游、同芯片 Linux 的源码和报告，弄清它们怎么做 CPU 空闲与调度、GPU 调频与休眠、内存和总线降频、供电、屏幕刷新、外设休眠。逐项对照宏碁，列出缺了什么、预计影响多大，附来源。
 2. 做功耗账本。静止和轻负载分别拆到 CPU、GPU、内存总线、屏幕、无线、存储、USB、音频等，找出持续占用 CPU 的后台任务和频繁唤醒的来源，包括我们自己装的服务、驱动轮询和控制台。
