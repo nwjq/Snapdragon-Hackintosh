@@ -27,6 +27,7 @@ CLANG = os.environ.get("CLANG", "clang-23")
 AWDL_UNIT = "src/nw_awdl_bridge.c"
 MAINLINE_UNIT = "src/nw_mainline.c"
 WMI_UNIT = "ath12k:wmi.c"
+MAC_UNIT = "ath12k:mac.c"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 STANDBY = Path(__file__).with_name("acer-standby.c")
 
@@ -137,14 +138,34 @@ def wake_scan_source(source):
     return text + '\n' + STANDBY.read_text()
 
 
+def station_dtim_source(source):
+    # With power save on and no DTIM policy the WCN7850 firmware wakes only once per listen interval, five beacons, so a
+    # packet for this machine waits about 300 ms. Linux selects the policy "stick" (3) when the station link comes up. That
+    # brings it to 67 to 100 ms. A policy set later, on a link that is already up, has no effect.
+    text = source.read_text()
+    anchor = "\tarvif->is_up = true;\n\tarvif->rekey_data.enable_offload = false;\n"
+    if text.count(anchor) != 1:
+        raise ValueError("unexpected ath12k station association")
+    return text.replace(anchor, anchor + """
+	if (ar->ab->hw_params->supports_sta_ps && ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
+	    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE) {
+		ret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id, WMI_VDEV_PARAM_DTIM_POLICY, 3);
+		if (ret)
+			ath12k_warn(ar->ab, "failed to set the DTIM policy of vdev %d: %d\\n", arvif->vdev_id, ret);
+	}
+""")
+
+
 def compile_one(j):
     source, dest, extra = j
     unit = [str(source)]
     contents = None
-    if source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / "out/ath12k-src/wmi.c"):
+    if source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / "out/ath12k-src/wmi.c", SRC / "out/ath12k-src/mac.c"):
         try:
             if source == SRC / MAINLINE_UNIT:
                 contents = wake_scan_source(source)
+            elif source == SRC / "out/ath12k-src/mac.c":
+                contents = station_dtim_source(source)
             else:
                 contents = patched_bridge(source) if source == SRC / AWDL_UNIT else scan_priority_source(source)
         except ValueError as error:
@@ -260,7 +281,7 @@ def build(incremental):
     objects = [str(dest) for _, dest, _ in jobs]
     if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
         if all(dest.is_file() or source == SRC / AWDL_UNIT for source, dest, _ in jobs):
-            return refresh_unit(AWDL_UNIT) or refresh_unit(WMI_UNIT) or refresh_unit(MAINLINE_UNIT)
+            return refresh_unit(AWDL_UNIT) or refresh_unit(WMI_UNIT) or refresh_unit(MAC_UNIT) or refresh_unit(MAINLINE_UNIT)
     patch_bhie_hooks()
     patch_reg_freq_range()
     patch_dp_peer_id_zero()

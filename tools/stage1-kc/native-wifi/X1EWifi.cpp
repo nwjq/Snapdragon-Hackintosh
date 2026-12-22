@@ -1276,8 +1276,9 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 // Doze between beacons while the link is quiet. The worker applies a change. Off by default: this firmware powers the chip
 // down between beacons and then misses the broadcasts that follow one, 30 to 45 of 50, so other machines cannot find this
-// one. The DTIM policy, the listen interval and the early wake settings did not help. Without the power-down nothing is
-// saved. Linux took station power save for this chip back as well (a7716c9d922d).
+// one. The DTIM policy shortens the delay of packets for this machine but does not bring the broadcasts back, nor do the
+// listen interval and the early wake settings. Without the power-down nothing is saved. Linux took station power save for
+// this chip back as well (a7716c9d922d).
 volatile uint32_t gPowerSave = 0;
 uint32_t gPowerSaveSet = 0;
 int wifiPowerSaveSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
