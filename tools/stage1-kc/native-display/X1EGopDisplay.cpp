@@ -50,6 +50,7 @@
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
 #include "X1EPowerPolicy.h"
+#include "X1EIdleRefresh.h"
 #include "X1EActivity.h"
 #include "X1EIomfbSwapCompat.h"
 #include "../native-audio/X1EAudioEngine.h"
@@ -845,6 +846,8 @@ private:
     bool dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due);
 public:
     bool panelPhase(uint32_t *us, uint32_t *lines = nullptr, uint32_t to = 0);
+    void panelActive();          // before a new frame, a cursor move or anything that expects the normal timing
+    void panelStill_gated();
     IOReturn slewPanelPhase(uint32_t us);
 private:
     void keepPanelPhase_gated();
@@ -1007,6 +1010,31 @@ static void x1ePanelSlew(thread_call_param_t, thread_call_param_t)
     if (result != kIOReturnSuccess && result != kIOReturnAborted && result != kIOReturnBusy)
         gX1EPanelSlewFailures++;
 }
+static x1e_display::IdleRefresh gX1EIdleRefresh;
+static int gX1EIdleRefreshOn = 0;   // on with acer-120hz=1, boot-arg x1e-idle-refresh, sysctl debug.x1e_idle_refresh
+static uint64_t x1eUptimeMs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+static int x1eIdleRefreshSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = gX1EIdleRefreshOn ? 1 + static_cast<int>(gX1EIdleRefresh.slow()) : 0;   // 2: at half rate now
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (value != 0 && value != 1)
+        return EINVAL;
+    __atomic_store_n(&gX1EIdleRefreshOn, value, __ATOMIC_SEQ_CST);
+    if (!value && gX1EDisplay)
+        gX1EDisplay->panelActive();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_idle_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eIdleRefreshSysctl, "I", "Halve the panel rate while the picture is still (0 off, 1 on; reads 2 while halved)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_idle_refresh_count, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gX1EIdleRefresh.entries, 0, sysctl_handle_int, "IU", "Times the panel rate was halved");
 static int x1ePanelPhaseSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     XnuDisplay *display = gX1EDisplay;
@@ -1544,6 +1572,12 @@ static int x1eEdpAuxSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
         auto r700 = x1e_edp_aux::dpcdRead(base, 0x0700u, d700, 8, x1eAuxDelayUs);
         auto r720 = x1e_edp_aux::dpcdRead(base, 0x0720u, d720, 8, x1eAuxDelayUs);
         auto r734 = x1e_edp_aux::dpcdRead(base, 0x0734u, d734, 4, x1eAuxDelayUs);
+        uint8_t d70[8] = {}, d07[1] = {}, d2e[2] = {};   // PSR and PSR2, MSA ignored, ALPM
+        auto r70 = x1e_edp_aux::dpcdRead(base, 0x0070u, d70, 8, x1eAuxDelayUs);
+        auto r07 = x1e_edp_aux::dpcdRead(base, 0x0007u, d07, 1, x1eAuxDelayUs);
+        auto r2e = x1e_edp_aux::dpcdRead(base, 0x002eu, d2e, 2, x1eAuxDelayUs);
+        IOLog("XnuDisplay: eDP power caps r70(%d)=%02x%02x%02x%02x%02x%02x%02x%02x r07(%d)=%02x r2e(%d)=%02x%02x\n", r70.rc,
+              d70[0], d70[1], d70[2], d70[3], d70[4], d70[5], d70[6], d70[7], r07.rc, d07[0], r2e.rc, d2e[0], d2e[1]);
         x1eEdpInitLocked(base);
         edpMap->release();
         char buf[384];
@@ -4881,6 +4915,11 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_swapwait_release);
     sysctl_register_oid(&sysctl__debug_x1e_relbuf_info);
     sysctl_register_oid(&sysctl__debug_x1e_panel_phase_us);
+    uint32_t acer120 = 0;
+    gX1EIdleRefreshOn = PE_parse_boot_argn("acer-120hz", &acer120, sizeof(acer120)) && acer120 == 1u;
+    PE_parse_boot_argn("x1e-idle-refresh", &gX1EIdleRefreshOn, sizeof(gX1EIdleRefreshOn));
+    sysctl_register_oid(&sysctl__debug_x1e_idle_refresh);
+    sysctl_register_oid(&sysctl__debug_x1e_idle_refresh_count);
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_period);
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_publish);
     sysctl_register_oid(&sysctl__debug_x1e_power_mode);
@@ -5352,6 +5391,8 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_swapwait_release);
             sysctl_unregister_oid(&sysctl__debug_x1e_relbuf_info);
             sysctl_unregister_oid(&sysctl__debug_x1e_panel_phase_us);
+            sysctl_unregister_oid(&sysctl__debug_x1e_idle_refresh);
+            sysctl_unregister_oid(&sysctl__debug_x1e_idle_refresh_count);
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_period);
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_publish);
             sysctl_unregister_oid(&sysctl__debug_x1e_power_mode);
@@ -5794,7 +5835,14 @@ void XnuDisplay::scheduleNextVBL()
     uint64_t locked = 0, panelPeriod = period;
     if (fDpuMilliHz)
         nanoseconds_to_absolutetime(1000000000000ULL / fDpuMilliHz, &panelPeriod);
-    if (period && (!fVBLDue || now >= fVBLDue) && dpuNextVBL(now, panelPeriod, &locked)) {
+    if (!fPanel && period && gX1EIdleRefresh.slow() && fDpuMdp && fDpuVTotal) {
+        // Half rate: one tick a scan, at the same place after the latch.
+        const uint32_t scan = 2u * fDpuVTotal, line = fDpuMdp[(fDpuIntfOff + 0xb0u) / 4u] % scan; // LINE_COUNT
+        uint32_t lines = scan - line + 16u;
+        if (lines < scan / 4u)
+            lines += scan;
+        fVBLDue = now + panelPeriod * lines / fDpuVTotal;
+    } else if (period && (!fVBLDue || now >= fVBLDue) && dpuNextVBL(now, panelPeriod, &locked)) {
         fVBLDue = locked;   // the panel's own blanking, so the grid never drifts against the scanout
     } else if (!period) {
         fVBLDue = now;
@@ -6006,6 +6054,7 @@ void XnuDisplay::vblTick(uint64_t hwTs)
         }
     }
     display->scheduleNextVBL();
+    display->panelStill_gated();
     if (due2s) {
         if (gX1EVblLog) {
             const uint32_t *g = display->fGapTicks, *p = display->fPhase2ms;
@@ -6245,6 +6294,7 @@ IOReturn XnuDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsign
         logged = true;
         IOLog("XnuDisplay: swap_submit() called (client=%p)\n", client);
     }
+    panelActive();
     if (rec)
     {
 #ifdef X1E_IOMFB_26C60
@@ -6848,6 +6898,7 @@ void XnuDisplay::blitSwCursorLocked()
 
 IOReturn XnuDisplay::moveCursor(bool image)
 {
+    panelActive();
     int32_t x = fCursorX + fCursorOffsetX, y = fCursorY + fCursorOffsetY;
     if (!fGpu.ready()) {
         if (fScanoutLock) {
@@ -8812,6 +8863,8 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
             cy = 880;
         }
     }
+    if (cx != fCursorLastCx || cy != fCursorLastCy)
+        panelActive();
     fCursorLastCx = cx;
     fCursorLastCy = cy;
     int32_t x0 = cx < 0 ? 0 : cx;
@@ -10025,6 +10078,7 @@ IOReturn XnuDisplay::slewPanelPhase(uint32_t us)
         return kIOReturnNotReady;
     if (!OSCompareAndSwap(0, 1, &gX1EPanelSlewing))
         return kIOReturnBusy;
+    panelActive();
     const uint32_t intf = (fDpuIntfOff - 0x34000u) >> 12, reg = (fDpuIntfOff + kIntfVsyncPeriodF0) / 4u;
     const uint32_t hper = fDpuMdp[(fDpuIntfOff + kIntfHsyncCtl) / 4u] >> 16, normal = fDpuMdp[reg];
     IOReturn result = hper && normal == hper * fDpuVTotal ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -10074,8 +10128,46 @@ IOReturn XnuDisplay::slewPanelPhase(uint32_t us)
 // A rate switch and a stopped timing engine both need the normal timing back. The slew sees them coming and ends in a few frames.
 void XnuDisplay::waitPanelSlew()
 {
+    panelActive();
     for (unsigned i = 0; i < 300u && __atomic_load_n(&gX1EPanelSlewing, __ATOMIC_ACQUIRE); i++)
         IOSleep(1);
+}
+
+struct X1EPanelPeriod {
+    IOLock *ctl;
+    volatile uint32_t *mdp;
+    uint32_t intf, lines;
+    bool ready;
+    void lock() { IOLockLock(ctl); }
+    void unlock() { IOLockUnlock(ctl); }
+    bool allowed() const { return ready && !__atomic_load_n(&gX1EPanelSlewing, __ATOMIC_SEQ_CST); }
+    void period(unsigned scans)
+    {
+        const uint32_t line = mdp[(intf + kIntfHsyncCtl) / 4u] >> 16;
+        mdp[(intf + kIntfVsyncPeriodF0) / 4u] = line * lines * scans;
+        mdp[(0x15000u + 0x110u) / 4u] = 1u << ((intf - 0x34000u) >> 12);
+        __asm__ volatile("dsb sy" ::: "memory");
+        mdp[(0x15000u + 0x18u) / 4u] = 1u << 31;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+};
+
+void XnuDisplay::panelActive()
+{
+    if (fPanel || !fDpuCtlLock || !fDpuMdp || fDpuIntfOff < 0x34000u)
+        return;
+    X1EPanelPeriod hw{fDpuCtlLock, fDpuMdp, fDpuIntfOff, fDpuVTotal, true};
+    gX1EIdleRefresh.active(hw, x1eUptimeMs());
+}
+
+// Every tick. Only at 120 Hz: half of it is a rate the panel has as a mode of its own.
+void XnuDisplay::panelStill_gated()
+{
+    if (fPanel || !__atomic_load_n(&gX1EIdleRefreshOn, __ATOMIC_SEQ_CST) || !fDpuCtlLock || !fDpuVsyncActive || !fDpuMdp ||
+        fDpuIntfOff < 0x34000u || !fDisplayOn || fRefreshHz != 120u || fLatchPending || fPendingCopy || fRefreshLeft)
+        return;
+    X1EPanelPeriod hw{fDpuCtlLock, fDpuMdp, fDpuIntfOff, fDpuVTotal, !dpuRateSwitching()};
+    (void)gX1EIdleRefresh.still(hw, x1eUptimeMs());
 }
 
 // Once a second. Both clocks come from one crystal, so this acts after boot, wake and a rate switch, and then rests.
@@ -10084,6 +10176,8 @@ void XnuDisplay::keepPanelPhase_gated()
     const int want = gX1EPanelPhaseUs;
     uint32_t at = 0;
     if (want < 0 || fRefreshHz != 120u || gX1EPanelSlewFailures >= 3u || gX1EPanelSlewing || dpuRateSwitching() || !panelPhase(&at))
+        return;
+    if (gX1EIdleRefresh.slow())   // every second latch is where it was
         return;
     const uint32_t period = 1000000u / fRefreshHz, off = (at + period - static_cast<uint32_t>(want)) % period;
     if (off < 150u || off > period - 150u)
