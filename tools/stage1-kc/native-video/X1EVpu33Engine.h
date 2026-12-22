@@ -245,6 +245,7 @@ struct EngineState {
     bool     fwBooted  = false;
     bool     sysReady  = false;
     bool     systemSuspended = false;
+    bool     idleOff = false; /* suspended for lack of sessions, the next open powers it up again */
     uint32_t hdrId     = 1u;
     uint32_t pktId     = 1u;
     uint32_t nextSid   = 0x100u;
@@ -1851,9 +1852,25 @@ static int enableSwOnAndSysInitLocked()
     return rc;
 }
 
+/* A board that can switch the block off between sessions installs both, they run under gVpu.lock.
+ * gIdleResume returns 0 once the block is up again. */
+static int (*gIdleResume)(EngineState &) = nullptr;
+static void (*gIdleNote)() = nullptr;
+static volatile uint32_t gVideoIdleMs = 3000u; /* 0 keeps the block on after the last session */
+
+static inline void noteIdleLocked()
+{
+    if (gIdleNote) gIdleNote();
+}
+
+static bool stillSuspendedLocked()
+{
+    return gVpu.systemSuspended && !(gVpu.idleOff && gIdleResume && gIdleResume(gVpu) == 0);
+}
+
 static int ensureReadyLocked()
 {
-    if (gVpu.systemSuspended) return -16;
+    if (stillSuspendedLocked()) return -16;
     if (gVpu.sysReady) return 0;
     if (!bringUpClocksWithFallback()) {
         setFail(5, -5, "clocks/GDSCs bring-up failed");
@@ -2671,7 +2688,7 @@ static inline int handleSysctlCtrl(int32_t cmd)
     initLock();
     IOLockLock(gVpu.lock);
     int rc = 0;
-    if (gVpu.systemSuspended) {
+    if (cmd ? stillSuspendedLocked() : gVpu.systemSuspended) {
         rc = -16;
     } else if (cmd == 1) {
         rc = runReadOnlyProbeLocked();
@@ -2734,6 +2751,7 @@ static inline int handleSysctlCtrl(int32_t cmd)
     } else {
         rc = -22;
     }
+    noteIdleLocked();
     IOLockUnlock(gVpu.lock);
     return rc;
 }
@@ -2761,7 +2779,7 @@ static inline void formatStatus(char *buf, size_t cap)
 static inline bool isReady()
 {
     EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
-    return p && p->sysReady;
+    return p && (p->sysReady || p->idleOff);
 }
 
 static inline int apiOpenSession(uint32_t width, uint32_t height, uint32_t fps,
@@ -2772,6 +2790,7 @@ static inline int apiOpenSession(uint32_t width, uint32_t height, uint32_t fps,
     initLock();
     IOLockLock(gVpu.lock);
     int rc = openSessionLocked(width, height, fps, bitrate, qpInit, qpMin, qpMax, gopFrames, isHevc, outSlot);
+    noteIdleLocked();
     IOLockUnlock(gVpu.lock);
     return rc;
 }
@@ -2781,6 +2800,7 @@ static inline void apiCloseSession(uint32_t slot)
     initLock();
     IOLockLock(gVpu.lock);
     closeSessionLocked(slot);
+    noteIdleLocked();
     IOLockUnlock(gVpu.lock);
 }
 

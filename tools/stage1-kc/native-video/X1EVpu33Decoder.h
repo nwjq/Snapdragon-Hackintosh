@@ -1233,6 +1233,7 @@ static inline int apiDecOpen(const DecOpenCfg &cfg, uint32_t &outSlot)
     initLock();
     IOLockLock(gVpu.lock);
     int rc = decOpenLocked(cfg, outSlot);
+    noteIdleLocked();
     IOLockUnlock(gVpu.lock);
     return rc;
 }
@@ -1297,6 +1298,7 @@ static inline void apiDecClose(uint32_t slot)
     initLock();
     IOLockLock(gVpu.lock);
     decCloseLocked(slot);
+    noteIdleLocked();
     IOLockUnlock(gVpu.lock);
 }
 

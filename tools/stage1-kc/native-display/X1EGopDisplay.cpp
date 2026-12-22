@@ -4319,6 +4319,19 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eVpuCtrlSysctl, "I",
             "X1E 5.39: VPU33 control (0=close sessions, 1=RO probe, 2=boot+SYS_INIT, 3=HEVC selftest, 4=AVC selftest, 20-22=dec selftest)");
 
+static int x1eVideoIdleSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = (int)__atomic_load_n(&x1e_vpu33::gVideoIdleMs, __ATOMIC_RELAXED);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || value > 600000) return EINVAL;
+    __atomic_store_n(&x1e_vpu33::gVideoIdleMs, (uint32_t)value, __ATOMIC_RELAXED);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_video_idle_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eVideoIdleSysctl, "I",
+            "VPU33 power-off delay after the last session, on boards that support it (0=never)");
+
 static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4931,6 +4944,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_armio_compat);
     sysctl_register_oid(&sysctl__debug_x1e_vpu_status);
     sysctl_register_oid(&sysctl__debug_x1e_vpu_ctrl);
+    sysctl_register_oid(&sysctl__debug_x1e_video_idle_ms);
     sysctl_register_oid(&sysctl__debug_x1e_typec_status);
     sysctl_register_oid(&sysctl__debug_x1e_typec_log);
     sysctl_register_oid(&sysctl__debug_x1e_typec_pan);

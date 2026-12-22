@@ -80,7 +80,7 @@ static int restore(EngineState &engine)
     engine.fwBooted = engine.sysReady = true;
     engine.lastErr = 0;
     engine.stage = 20;
-    engine.systemSuspended = false;
+    engine.systemSuspended = engine.idleOff = false;
     strlcpy(engine.detail, "READY after wake", sizeof(engine.detail));
     stats.phase = Stats::Running;
     if (stats.exits != stats.entries) ++stats.exits; // Exclude partial entry rollbacks.
@@ -119,16 +119,81 @@ static int suspend(EngineState &engine)
     ++stats.entries;
     return 0;
 }
+
+// Between sessions the block uses the same path. The next open pays for the restore.
+static thread_call_t idleCall;
+static unsigned resumeMs;
+
+static bool systemSleeping()
+{
+    auto *shared = x1ePlatformShared();
+    return shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE);
+}
+
+static void idleArm()
+{
+    const uint32_t ms = __atomic_load_n(&gVideoIdleMs, __ATOMIC_RELAXED);
+    if (!idleCall || !ms) return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(idleCall, deadline);
+}
+
+static void idleOff(thread_call_param_t, thread_call_param_t)
+{
+    auto *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
+    if (!p || !p->lock || systemSleeping()) return;
+    if (!IOLockTryLock(p->lock)) {
+        idleArm();
+        return;
+    }
+    // An open session arms this again when it closes.
+    if (stats.phase == Stats::Running && __atomic_load_n(&gVideoIdleMs, __ATOMIC_RELAXED)) {
+        stats.skip = nullptr;
+        stats.result = suspend(*p);
+        if (stats.result) ++stats.errors;
+        if (stats.phase == Stats::Off) {
+            strlcpy(p->detail, "OFF until the next session", sizeof(p->detail));
+            p->idleOff = true;
+        }
+    }
+    IOLockUnlock(p->lock);
+}
+
+// Both run under the engine lock.
+static void idleNote()
+{
+    if (!idleCall && gX1EDisplay && gX1EDisplay->getProperty("AcerPanel"))
+        idleCall = thread_call_allocate(idleOff, nullptr);
+    idleArm();
+}
+
+static int idleResume(EngineState &engine)
+{
+    if (systemSleeping()) return -16;
+    uint64_t start = 0, end = 0, ns = 0;
+    clock_get_uptime(&start);
+    const int rc = restore(engine);
+    clock_get_uptime(&end);
+    absolutetime_to_nanoseconds(end - start, &ns);
+    resumeMs = static_cast<unsigned>(ns / 1000000u);
+    if (rc) ++stats.errors;
+    return rc;
+}
+
+static const bool idleHooks = (gIdleResume = idleResume, gIdleNote = idleNote, true);
 }
 
 static void acerVideoStandby(bool enter)
 {
     auto &s = acer_video::stats;
     using Stats = acer_video::Stats;
+    if (enter && acer_video::idleCall) thread_call_cancel_wait(acer_video::idleCall);
     if (enter != (s.phase == Stats::Running)) return;
     if (enter && (!gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel") || !x1e_sleep_enabled())) return;
     auto *p = __atomic_load_n(&x1e_vpu33::gVpuPtr, __ATOMIC_ACQUIRE);
     if (!p || !p->lock) return;
+    if (!enter && p->idleOff) return; // still nobody to decode for
     s.skip = nullptr;
     if (enter) {
         s.ctrl = s.wfi = s.codec = s.controller = 0;
@@ -144,13 +209,14 @@ static void acerVideoStandby(bool enter)
         s.result = acer_video::restore(*p);
         IOLockUnlock(p->lock);
     }
+    if (!enter) acer_video::idleArm();
     if (s.skip) ++s.busy;
     if (s.result) ++s.errors;
     if (!gX1EDisplay) return;
     char buf[200];
     snprintf(buf, sizeof(buf),
-             "pending=%u entries=%u exits=%u busy=%u errors=%u rc=%d skip=%s ctrl=%#x wfi=%#x codec=%#x controller=%#x",
+             "pending=%u entries=%u exits=%u busy=%u errors=%u rc=%d skip=%s ctrl=%#x wfi=%#x codec=%#x controller=%#x resumeMs=%u",
              s.phase != Stats::Running, s.entries, s.exits, s.busy, s.errors, s.result,
-             s.skip ? s.skip : "-", s.ctrl, s.wfi, s.codec, s.controller);
+             s.skip ? s.skip : "-", s.ctrl, s.wfi, s.codec, s.controller, acer_video::resumeMs);
     gX1EDisplay->setProperty("AcerVideoSleep", buf);
 }

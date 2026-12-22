@@ -14,7 +14,7 @@ Session *gDecSess[kMaxDecSessions];
 struct EngineState {
     Session sess[kMaxSessions];
     X1EHfiQueueCtx qctx;
-    bool sysReady, fwAuthed, fwBooted, ctrlInited, ucMapped, clocksUp, systemSuspended;
+    bool sysReady, fwAuthed, fwBooted, ctrlInited, ucMapped, clocksUp, systemSuspended, idleOff;
     int sysErrCode, stage, lastErr;
     unsigned hdrId, pktId, mvs0Mhz;
     char detail[64];
@@ -46,6 +46,9 @@ bool bringUpClocksWithFallback() {
     return engine.clocksUp = fail != 'c';
 }
 int triggerCtrlInitLocked() { steps += 'i'; return fail == 'i' ? -110 : 0; }
+int (*gIdleResume)(EngineState &);
+void (*gIdleNote)();
+unsigned gVideoIdleMs = 3000;
 }
 
 using namespace x1e_vpu33;
@@ -66,10 +69,83 @@ struct Display {
 bool IOLockTryLock(bool *p) { if (*p) return false; *p = true; return true; }
 void IOLockLock(bool *p) { assert(!*p && engine.systemSuspended); *p = true; }
 void IOLockUnlock(bool *p) { assert(*p); *p = false; }
+struct Shared { unsigned systemSleeping; } shared;
+Shared *x1ePlatformShared() { return &shared; }
+using thread_call_param_t = void *;
+using thread_call_t = void (*)(void *, void *);
+enum { kMillisecondScale };
+unsigned armed;
+thread_call_t thread_call_allocate(thread_call_t f, void *) { return f; }
+void thread_call_enter_delayed(thread_call_t, uint64_t) { ++armed; }
+void thread_call_cancel_wait(thread_call_t) { armed = 0; }
+void clock_interval_to_deadline(unsigned, int, uint64_t *t) { *t = 1; }
+void clock_get_uptime(uint64_t *t) { *t = 1; }
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 #include "AcerVideoSleep.h"
+
+static void testIdle()
+{
+    auto &s = acer_video::stats;
+    X1EHfiQueueTable q = {};
+    Session dec = {};
+    bool held = false;
+    auto fresh = [&] {
+        engine = {};
+        engine.lock = &held;
+        engine.qctx.base_va = reinterpret_cast<uint8_t *>(&q);
+        engine.sysReady = engine.fwAuthed = engine.fwBooted = engine.ctrlInited = true;
+        engine.ucMapped = engine.clocksUp = true;
+        engine.vpu = {X1E_VPU_CTRL_IDLE_MSG | 1, 1, true};
+        s = {};
+        steps.clear();
+        fail = 0;
+        gDecSess[1] = &dec;
+        gIdleNote();
+        assert(armed);
+        armed = 0;
+    };
+    fresh();
+    dec.active = true;
+    acer_video::idleOff(nullptr, nullptr);
+    assert(!engine.idleOff && !armed && steps.empty()); // a playing video is left alone
+    dec.active = false;
+    held = true;
+    acer_video::idleOff(nullptr, nullptr);
+    assert(armed && steps.empty());
+    held = false;
+    shared.systemSleeping = 1;
+    acer_video::idleOff(nullptr, nullptr);
+    assert(steps.empty());
+    shared.systemSleeping = 0;
+    acer_video::idleOff(nullptr, nullptr);
+    assert(engine.idleOff && engine.systemSuspended && steps == "pso" && !held);
+    acer_video::idleOff(nullptr, nullptr);
+    acerVideoStandby(true);  // system sleep and wake leave it off
+    acerVideoStandby(false);
+    assert(engine.idleOff && steps == "pso");
+    shared.systemSleeping = 1;
+    assert(gIdleResume(engine) && steps == "pso");
+    shared.systemSleeping = 0;
+    fail = 'i';
+    assert(gIdleResume(engine) && engine.idleOff && s.errors == 1);
+    fail = 0;
+    assert(!gIdleResume(engine) && !engine.idleOff && engine.sysReady && !engine.systemSuspended);
+    assert(steps == "psocrii" && s.exits == 1);
+    fresh();
+    fail = 'o'; // could not switch off: back in service at once
+    acer_video::idleOff(nullptr, nullptr);
+    assert(!engine.idleOff && engine.sysReady && s.errors == 1 && steps == "psocri");
+    fresh();
+    gVideoIdleMs = 0;
+    acer_video::idleOff(nullptr, nullptr);
+    gIdleNote();
+    assert(!armed && steps.empty());
+    gVideoIdleMs = 3000;
+}
 
 int main()
 {
+    testIdle();
     auto &s = acer_video::stats;
     for (char scenario : std::string("0abdefghklmnqpsocri")) {
         X1EHfiQueueTable q = {};
