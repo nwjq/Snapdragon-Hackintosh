@@ -86,6 +86,7 @@ int main()
         }
     }
     for (unsigned i = 0; i < presetCount; ++i) {
+        assert(presetIndex(presets[i].w, presets[i].h) == i && fetchSize(presets[i]) == (presets[i].h << 16 | presets[i].w / 2));
         const auto area = copyArea(i, largest);
         assert(area.w == presets[i].w && area.h == presets[i].h);
         assert((area.h - 1) * largest.stride() + area.stride() <= largest.h * largest.stride());
@@ -138,6 +139,13 @@ int main()
     mdp[0x4014/4] = mdp[0x6014/4] = 0x10000000;
     mdp[0x4024/4] = mdp[0x6024/4] = 16384;
     reject();
+    // Leaving a frame drawn for a smaller timing: only the flip that also brings a wider frame may do it.
+    mdp[0x4024/4] = mdp[0x6024/4] = 9216;
+    reject();
+    assert(!configure(mdp.data(), largest, largest.stride(), true, cursor, cursor, true, true));
+    assert(mdp[0x4000/4] == fetchSize(largest) && mdp[0x4014/4] == 0x10000000);
+    mdp[0x4024/4] = mdp[0x6024/4] = 9088;
+    assert(configure(mdp.data(), largest, largest.stride(), true, cursor, cursor, true, true));
     // A compressed frame starts at the slot base with its metadata.
     mdp[0x4024/4] = mdp[0x6024/4] = 14592;
     for (auto pipe : {0x4000, 0x6000}) {

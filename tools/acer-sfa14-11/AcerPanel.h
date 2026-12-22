@@ -18,6 +18,15 @@ constexpr Canvas native{width, height}, hidpi{3024, 1890};
 constexpr Canvas presets[] = {hidpi, {3600, 2250}, {2704, 1690}, {2288, 1430}};
 constexpr unsigned presetCount = sizeof(presets) / sizeof(presets[0]);
 constexpr Canvas largest = presets[1];
+constexpr Canvas smallest = presets[3];
+// The timing a frame was drawn for, presetCount if none has its size.
+constexpr unsigned presetIndex(uint64_t w, uint64_t h) {
+    for (unsigned i = 0; i < presetCount; ++i)
+        if (presets[i].w == w && presets[i].h == h) return i;
+    return presetCount;
+}
+// SSPP_SRC_SIZE of one VIG, which fetches half of the canvas.
+constexpr uint32_t fetchSize(Canvas c) { return (c.h << 16) | (c.w / 2); }
 constexpr unsigned base = 0xe4800000;
 constexpr uint32_t ubwcFormat = 0x800237ff; // SSPP_SRC_FORMAT, UBWC BGRA8
 // Only the fixed-size, unscaled workspace can contain unused rows and columns.
@@ -49,7 +58,7 @@ constexpr Canvas canvasFor(unsigned logicalWidth) {
 constexpr bool validPresets() {
     for (auto c : presets)
         if ((c.w % 16) || (c.h % 2) || c.w * height != c.h * width ||
-            c.w > largest.w || c.h > largest.h || c.stride() * c.h > 0x21c0000) return false;
+            c.w > largest.w || c.h > largest.h || c.w < smallest.w || c.stride() * c.h > 0x21c0000) return false;
     return true;
 }
 static_assert(validPresets(), "unsupported GOP canvas");
@@ -79,11 +88,12 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned str
         const unsigned slot = compressed ? reg(0x401c) : addr;
         if (addr < 0x10000000 || addr >= 0x18000000 || (slot & 0x1ffffff) ||
             (compressed && (addr <= slot || addr - slot >= 0x1000000 || (addr & 0xfff))) ||
-            stride < largest.stride() || stride > (32u << 20) / largest.h)
+            // The caller of a staged change replaces address and pitch before the flush.
+            stride < (stageForFlip ? smallest : canvas).stride() || stride > (32u << 20) / largest.h)
             return "unexpected slot";
     }
     const bool scale = canvas.w != width;
-    const uint32_t src = (canvas.h << 16) | (canvas.w / 2);
+    const uint32_t src = fetchSize(canvas);
     // QSEED 3.3 RGB bilinear filter, 21 fractional bits. Identical phase
     // steps for both axes, one local origin for each half of the panel.
     const uint32_t step = static_cast<uint32_t>((uint64_t(canvas.w) << 21) / width);
