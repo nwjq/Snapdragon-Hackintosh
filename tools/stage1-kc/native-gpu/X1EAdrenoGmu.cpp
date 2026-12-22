@@ -93,6 +93,8 @@ static constexpr uint32_t kGmuGeneral10           = 0x1F9CFu;
 static constexpr uint32_t kGmuAoHostIntrClr       = 0x23B04u;
 static constexpr uint32_t kGmuAoHostIntrStatus    = 0x23B05u;
 static constexpr uint32_t kGmuAoHostIntrMask      = 0x23B06u;
+static constexpr uint32_t kGmuRsccControlReq      = 0x23B07u;
+static constexpr uint32_t kGmuRsccControlAck      = 0x23B08u;
 static constexpr uint32_t kGmuRbbmIntUnmaskedStat = 0x23B0Cu; // byte 0x8EC30
 static constexpr uint32_t kGmuAoGpuCxBusyMask     = 0x23B0Eu;
 static constexpr uint32_t kGmuAhbFenceCtrl        = 0x23B10u; // byte 0x8EC40
@@ -377,6 +379,7 @@ struct __attribute__((packed)) HfiBwTableMsg {
 // Retained global state so GMU SMMU tables and buffers stay pinned for boot lifetime
 struct GmuBringupState {
     MmioWin gpu, rscc, gmuCore, cxMisc, smmu, pdc, gpucc;
+    bool rscAsleep = false;
     volatile uint32_t *gpuccVa = nullptr;
     PageTableArena pt;
     GmuBuf icache, dummy, debug, log, hfi;
@@ -1681,6 +1684,48 @@ bool x1eAdrenoGmuBringup(volatile uint32_t *gpuccVa)
     return sendHfiStartupAndPowerGx(gpuccVa);
 }
 
+// The GPU has its own RPMh controller (RSC). Its CX, MX and DDR votes stand until it runs its sleep sequence, even with the CM3
+// halted and GX off, and one standing vote keeps the whole SoC out of CXSD. Same handshake as Linux a6xx_rpmh_stop/start.
+static bool gpuRscSleep()
+{
+    if (gGmu.rscAsleep) return true;
+    gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u);
+    bool ok = false;
+    for (unsigned i = 0; i < 1000u && !ok; i++) {
+        ok = (rd32(gGmu.rscc.va, kRsccStatus0Drv0 * 4u) & (1u << 16)) != 0u;
+        if (!ok) IODelay(10);
+    }
+    gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
+    // Asked to sleep: ask it to wake before the next boot even if the status never showed it.
+    gGmu.rscAsleep = true;
+    if (!ok)
+        IOLog("[x1e-gpu] GPU RSC sleep timeout: STATUS0=%#x\n", rd32(gGmu.rscc.va, kRsccStatus0Drv0 * 4u));
+    return ok;
+}
+
+static bool gpuRscWake()
+{
+    if (!gGmu.rscAsleep) return true;
+    gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u << 1);
+    bool ack = false, idle = false;
+    for (unsigned i = 0; i < 1000u && !ack; i++) {
+        ack = (gmuRd(gGmu.gmuCore.va, kGmuRsccControlAck) & (1u << 1)) != 0u;
+        if (!ack) IODelay(10);
+    }
+    for (unsigned i = 0; ack && i < 1000u && !idle; i++) {
+        idle = rd32(gGmu.rscc.va, kRsccSeqBusyDrv0 * 4u) == 0u;
+        if (!idle) IODelay(10);
+    }
+    gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
+    if (!ack || !idle) {
+        IOLog("[x1e-gpu] GPU RSC wake failed: ack=%d idle=%d STATUS0=%#x\n", ack, idle,
+              rd32(gGmu.rscc.va, kRsccStatus0Drv0 * 4u));
+        return false;
+    }
+    gGmu.rscAsleep = false;
+    return true;
+}
+
 bool x1eGmuPowerDownToSlumber()
 {
     if (!gGmu.gmuCore.va || !gGmu.rscc.va || !gGmu.gpuccVa)
@@ -1748,6 +1793,9 @@ bool x1eGmuPowerDownToSlumber()
         return false;
     }
 
+    // 7. Only now drop the GPU's own RPMh votes
+    (void)gpuRscSleep();
+
     __atomic_store_n(&gGmu.curOpp, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGmu.curBwIdx, 0u, __ATOMIC_RELEASE);
     return true;
@@ -1758,6 +1806,9 @@ bool x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback)
     if (outColdFallback)
         *outColdFallback = false;
     if (!gGmu.gpuccVa || !gGmu.gmuCore.va || !gGmu.cxMisc.va)
+        return false;
+
+    if (!gpuRscWake())
         return false;
 
     const bool tcmRetained = (rd32(gGmu.cxMisc.va, kCxMiscTcmRetCntl * 4u) & 1u) != 0u;
