@@ -4,9 +4,20 @@
 
 ## 主线：日常功耗，最重要
 
-现状：桌面静止整机 10.5 W，轻触操作十几瓦，省电档静止时无改善。
+现状（12 月 22 日，m242）：桌面静止约 6.2 W，条件是最低亮度、无线连着、插电停充。本期开始时为 10.5 W，当时亮度较高，两者不能直接相减。轻负载还没有按新口径测。
 
-目标：静止 5 W 以内，看网页、打字、滚动等轻负载平均 7 W 以内，风扇不转。先查同芯片 Linux、Windows 的公开实测来校准目标，不得只因难做而放宽。
+目标（12 月 22 日用户收紧，原为 5 W 和 7 W）：静止 3 W 以内，看网页、打字、滚动等轻负载平均 5 W 以内，风扇不转。不得只因难做而放宽。
+
+外部对照：
+
+| 机器与系统 | 场景 | 功耗 |
+|---|---|---|
+| [Swift 14 AI，Windows](https://www.tomshardware.com/uk/laptops/ultrabooks-ultraportables/acer-swift-14-ai-review) | 网页、OpenGL、视频混合，150 尼特，17 小时 32 分 | 约 4.3 W（折算） |
+| [Swift Go 14 AI（X Plus），Windows](https://www.notebookcheck.net/Acer-Swift-Go-14-AI-laptop-review-24-hour-runtime-for-the-MacBook-Air-competitor-with-Snapdragon.928808.0.html) | 网页，150 尼特，21.9 小时 | 约 3.4 W（折算） |
+| 同上 | 静止最低 / 平均 | 3.7 / 6.5 W（实测） |
+| [Surface Laptop 7，Linux](https://github.com/qBitnaut/omarchy-dragon-sl7) | 静止 | 2.9 W（作者自报） |
+
+折算值为 75 Wh 除以续航，假设电量全部用完。各家亮度和测法不同，只作参考。据此判断：轻负载 5 W 在硬件能力之内；静止 3 W 接近已知最好成绩，macOS 上尚无先例。
 
 1. 先研究再动手。通读骁龙平板（一加、小米）、联想上游、同芯片 Linux 的源码和报告，弄清它们怎么做 CPU 空闲与调度、GPU 调频与休眠、内存和总线降频、供电、屏幕刷新、外设休眠。逐项对照宏碁，列出缺了什么、预计影响多大，附来源。
 2. 做功耗账本。静止和轻负载分别拆到 CPU、GPU、内存总线、屏幕、无线、存储、USB、音频等，找出持续占用 CPU 的后台任务和频繁唤醒的来源，包括我们自己装的服务、驱动轮询和控制台。
