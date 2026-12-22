@@ -2122,6 +2122,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | 
             "X1E S1: HID/cursor 250ms input boost for gov=3 (0=off, 1=on)");
 
 #include "X1EMemoryVote.h"
+#include "X1EUnusedBlocks.h"
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
@@ -4963,6 +4964,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
             __atomic_store_n(&shared->wakeCpuGovFn, x1eWakeCpuGovAsync, __ATOMIC_RELEASE);
         }
     }
+    x1e_unused_blocks::powerOff();
     {
         uint32_t cfMode = 0;
         PE_parse_boot_argn("x1e-cpufreq", &cfMode, sizeof(cfMode));
