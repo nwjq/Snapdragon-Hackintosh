@@ -813,6 +813,7 @@ private:
     // 4.78 diag: the first bytes of the last swap that carried the cursor layer, and that cursor surface's size
     uint8_t fCursorSwapRaw[256] = {};
     uint32_t fCursorSurfW = 0, fCursorSurfH = 0;
+    uint32_t fDpuRateWinHalved = 0; // times the rate had been halved when the rate window started
     uint32_t fDpuIntfOff = 0;
     uint32_t fDpuVTotal = 0;        // total lines per frame (INTF_VSYNC_PERIOD_F0 / hsync period)
     uint32_t fDpuVStart = 0;        // first active line (INTF_DISPLAY_V_START_F0 / hsync period)
@@ -8308,7 +8309,12 @@ void XnuDisplay::updateG5RateAndUnderrun_gated()
 
     const uint32_t curFrame = fDpuMdp[(fDpuIntfOff + kIntfFrameCount) / 4u];
     const uint64_t nowNs = traceNowNs();
-    if (fDpuRateWinStartNs == 0ULL || curFrame <= fDpuRateWinStartFrame) {
+    // Scans of a still picture at half rate say nothing about the rate of the mode, and the ticks are predicted from it: they
+    // came at 60 Hz for up to ten seconds after such a window.
+    const uint32_t halved = fPanel ? 0u : gX1EIdleRefresh.entries;
+    const bool mixed = !fPanel && (gX1EIdleRefresh.slow() || halved != fDpuRateWinHalved);
+    if (fDpuRateWinStartNs == 0ULL || curFrame <= fDpuRateWinStartFrame || mixed) {
+        fDpuRateWinHalved = halved;
         fDpuRateWinStartNs = nowNs;
         fDpuRateWinStartFrame = curFrame;
         return;
