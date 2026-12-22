@@ -524,7 +524,7 @@ static inline void onGlinkRx(const uint8_t *data, uint32_t len)
 static AudioClocks gClocks;
 static struct {
     uint32_t request; // 1 = sleep, 2 = wake, 0 = no request
-    bool parked;
+    bool parked, idle;
     unsigned entries, exits, busy, errors, late;
     uint32_t released, pending, offMs, onMs;
 } gPm;
@@ -1552,6 +1552,12 @@ static bool runStepGraphsAndServe()
     return true;
 }
 
+static bool audioDemand()
+{
+    return __atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) || __atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE);
+}
+
 static void handleStandby()
 {
     const uint32_t cmd = __atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE);
@@ -1596,6 +1602,11 @@ static void handleStandby()
     // Keep all SoundWire and graph setup on hold until every clock is
     // back. A failed wake is retried at HasPoweredOn or on fresh demand.
     while (gPm.parked && !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
+        // Parked for silence: anything that wants audio takes the clocks back.
+        if (gPm.idle && audioDemand()) {
+            __atomic_store_n(&gPm.request, 2u, __ATOMIC_RELEASE);
+            break;
+        }
         IOLockSleep(gEng.lock, &gEng.rxHead, THREAD_UNINT);
         if (cmd == 2 && !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE))
@@ -1609,6 +1620,7 @@ static inline bool setAudioStandby(bool sleep, char *out, size_t cap)
     if (!gEng.lock || gEng.stage != 70) return false;
     IOLockLock(gEng.lock);
     const uint32_t cmd = sleep ? 1u : 2u;
+    gPm.idle = false; // the system decides from here
     if (gPm.parked != sleep || __atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gPm.request, cmd, __ATOMIC_RELEASE);
         IOLockWakeup(gEng.lock, &gEng.rxHead, false);
@@ -1734,7 +1746,19 @@ static void workerThread(void *, wait_result_t)
                     !__atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE) &&
                     !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
                     __atomic_add_fetch(&gEng.idleWaits, 1u, __ATOMIC_RELAXED);
-                    IOLockSleep(gEng.lock, &gEng.rxHead, THREAD_UNINT);
+                    // Held clocks keep CX and the crystal on for the whole SoC and wake the ADSP about 120 times a
+                    // second. Give them back after a few seconds of silence, through the same path as system sleep.
+                    if (gPm.errors > 3u) {
+                        IOLockSleep(gEng.lock, &gEng.rxHead, THREAD_UNINT);
+                    } else {
+                        uint64_t limit;
+                        clock_interval_to_deadline(5000u, kMillisecondScale, &limit);
+                        if (IOLockSleepDeadline(gEng.lock, &gEng.rxHead, limit, THREAD_UNINT) == THREAD_TIMED_OUT &&
+                            !audioDemand() && !__atomic_load_n(&gPm.request, __ATOMIC_ACQUIRE)) {
+                            gPm.idle = true;
+                            __atomic_store_n(&gPm.request, 1u, __ATOMIC_RELEASE);
+                        }
+                    }
                 }
                 IOLockUnlock(gEng.lock);
                 continue;
@@ -1757,7 +1781,8 @@ static inline void formatStatus(char *buf, size_t cap)
         "swr2(v=0x%x,l=0x%x,d=0x%x,n=%u,id0=0x%llx,id1=0x%llx) "
         "mh=0x%x gs=0x%x spk(ok=%u,run=%u,wr=%u/%u) mic(ok=%u,run=%u,rd=%u/%u,pk=%d,mn=%d,nz=%u) "
         "gpr(rx=%u,op=0x%x,st=0x%x) hal=%u dout=%d periodErr=%u pcmNZ=%u doutFail=%u/0x%x/0x%x/0x%x "
-        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x idleWaits=%u",
+        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x idleWaits=%u "
+        "park=%u/%u/%u ms=%u/%u",
         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
@@ -1778,7 +1803,7 @@ static inline void formatStatus(char *buf, size_t cap)
         __atomic_load_n(&gEng.ampState[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[3], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gEng.idleWaits, __ATOMIC_RELAXED));
+        __atomic_load_n(&gEng.idleWaits, __ATOMIC_RELAXED), gPm.entries, gPm.exits, gPm.errors, gPm.offMs, gPm.onMs);
 }
 
 static inline void startIfEnabled()
