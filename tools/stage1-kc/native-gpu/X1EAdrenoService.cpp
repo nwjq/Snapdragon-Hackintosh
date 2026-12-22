@@ -132,6 +132,8 @@ static IOReturn waitFrameHold(uint32_t mark, uint64_t timeoutNs)
     return ret;
 }
 
+static uint32_t gScanoutUbwcSize = 0u; // built-in panel's framebuffer, width << 16 | height
+
 static void unbindScanoutUbwcByHandle(uint64_t clientId, uint64_t boHandle)
 {
     if (!gScanoutUbwcLock || !clientId || !boHandle)
@@ -590,8 +592,10 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
             return kIOReturnSuccess;
         }
         if (functionName->isEqualTo("X1EGpuSetScanoutUbwc")) {
-            const bool en = (reinterpret_cast<uintptr_t>(param1) != 0);
-            x1eGpuSetScanoutUbwcEnabled(en);
+            const uint32_t size = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1));
+            if (size)
+                __atomic_store_n(&gScanoutUbwcSize, size, __ATOMIC_RELEASE);
+            x1eGpuSetScanoutUbwcEnabled(size != 0u);
             return kIOReturnSuccess;
         }
     }
@@ -1659,8 +1663,10 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                 static_cast<IOMemoryDescriptor *>(removedMd)->release();
             return kIOReturnSuccess;
         }
-        if (in->format != 0u)
+        if (in->format != 0u || in->width > 0xFFFFu || in->height > 0xFFFFu)
             return kIOReturnBadArgument;
+        if (((in->width << 16) | in->height) != __atomic_load_n(&gScanoutUbwcSize, __ATOMIC_ACQUIRE))
+            return kIOReturnUnsupported;
         IOMemoryDescriptor *md = nullptr;
         uint64_t boBytes = 0ULL;
         uint64_t firstPa = 0ULL;

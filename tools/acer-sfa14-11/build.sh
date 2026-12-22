@@ -58,6 +58,8 @@ clang++ -std=c++17 tools/stage1-kc/native-gpu/test_gpu_route2.cpp -o "$out/test-
 "$out/test-gpu-dcvs"
 clang++ -std=c++17 tools/stage1-kc/native-gpu/test_gpu_slumber.cpp -o "$out/test-gpu-slumber"
 "$out/test-gpu-slumber"
+clang++ -std=c++17 tools/stage1-kc/native-gpu/test_scanout_ubwc.cpp -o "$out/test-scanout-ubwc"
+"$out/test-scanout-ubwc"
 clang++ -std=c++17 tools/stage1-kc/native-gpu/test_frame_hold.cpp -o "$out/test-frame-hold"
 "$out/test-frame-hold"
 cp "$display/X1EDpuTiming.h" tools/acer-sfa14-11/{AcerDp,AcerBattery,AcerEc,AcerBlank,AcerEdpSleep,AcerVideoSleep,AcerDspSleep,AcerAdspStandby,AcerSplash}.h "$out/"

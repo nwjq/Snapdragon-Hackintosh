@@ -19,6 +19,7 @@ constexpr Canvas presets[] = {hidpi, {3600, 2250}, {2704, 1690}, {2288, 1430}};
 constexpr unsigned presetCount = sizeof(presets) / sizeof(presets[0]);
 constexpr Canvas largest = presets[1];
 constexpr unsigned base = 0xe4800000;
+constexpr uint32_t ubwcFormat = 0x800237ff; // SSPP_SRC_FORMAT, UBWC BGRA8
 // Only the fixed-size, unscaled workspace can contain unused rows and columns.
 constexpr Canvas copyArea(unsigned index, Canvas source) {
     return index < presetCount && source.w == largest.w && source.h == largest.h
@@ -68,12 +69,16 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned str
     if (!stride) stride = canvas.stride();
     if (stride < canvas.stride() || stride > largest.stride() || canvas.h > largest.h)
         return "invalid canvas";
-    // Preserve the live linear slot and its pitch across a viewport switch.
+    // Preserve the live slot, its format and its pitch across a viewport switch.
+    // A compressed frame keeps its metadata at the slot base, pixels after it.
+    const bool compressed = resize && flip && reg(0x4030) == ubwcFormat;
     unsigned addr = base;
     if (resize && flip && reg(0x4014) != base) {
         addr = reg(0x4014);
         stride = reg(0x4024);
-        if (addr < 0x10000000 || addr >= 0x18000000 || (addr & 0x1ffffff) ||
+        const unsigned slot = compressed ? reg(0x401c) : addr;
+        if (addr < 0x10000000 || addr >= 0x18000000 || (slot & 0x1ffffff) ||
+            (compressed && (addr <= slot || addr - slot >= 0x1000000 || (addr & 0xfff))) ||
             stride < largest.stride() || stride > (32u << 20) / largest.h)
             return "unexpected slot";
     }
@@ -100,7 +105,7 @@ inline const char *configure(volatile uint32_t *mdp, Canvas canvas, unsigned str
             saved[i][j] = reg(p + settings[j].offset);
         if (resize) {
             if (reg(p+12) != half || reg(p+16) != i*1280 || reg(p+20) != addr ||
-                reg(p+36) != stride || reg(p+48) != 0x237ff)
+                reg(p+36) != stride || reg(p+48) != (compressed ? ubwcFormat : 0x237ff))
                 return "unexpected canvas";
         } else if (reg(p) != 0x030b02a8 || reg(p+8) != i*680 || reg(p+12) != 0x05ba0500 ||
             reg(p+16) >> 16 != 67 || reg(p+20) != base || reg(p+36) != 5440 || reg(p+48) != 0x237ff)

@@ -138,6 +138,25 @@ int main()
     mdp[0x4014/4] = mdp[0x6014/4] = 0x10000000;
     mdp[0x4024/4] = mdp[0x6024/4] = 16384;
     reject();
+    // A compressed frame starts at the slot base with its metadata.
+    mdp[0x4024/4] = mdp[0x6024/4] = 14592;
+    for (auto pipe : {0x4000, 0x6000}) {
+        mdp[(pipe+20)/4] = 0x12025000;
+        mdp[(pipe+28)/4] = 0x12000000;
+        mdp[(pipe+48)/4] = ubwcFormat;
+    }
+    ticks = 0;
+    assert(!resize());
+    for (auto pipe : {0x4000, 0x6000})
+        assert(mdp[(pipe+20)/4] == 0x12025000 && mdp[(pipe+28)/4] == 0x12000000 &&
+               mdp[(pipe+36)/4] == 14592 && mdp[(pipe+48)/4] == ubwcFormat);
+    mdp[0x6030/4] = 0x237ff; // one pipe of each kind
+    reject();
+    mdp[0x6030/4] = ubwcFormat;
+    mdp[0x401c/4] = 0x12001000;
+    reject();
+    mdp[0x401c/4] = 0x14000000;
+    reject();
     mdp = initial;
     mdp[0x6014/4] = 0;
     const auto unknown = mdp;

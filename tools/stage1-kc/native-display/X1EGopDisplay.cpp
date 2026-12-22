@@ -5765,8 +5765,10 @@ void XnuDisplay::adrenoSetScanoutUbwc(bool enabled)
 {
     if (!fAdrenoSvc)
         return;
+    // The size keeps an external display's framebuffers linear: its pipes do not decode UBWC.
+    const uintptr_t size = (static_cast<uintptr_t>(fVideo.v_width) << 16) | (fVideo.v_height & 0xFFFFu);
     (void)fAdrenoSvc->callPlatformFunction("X1EGpuSetScanoutUbwc", false,
-                                           reinterpret_cast<void *>(static_cast<uintptr_t>(enabled ? 1u : 0u)),
+                                           reinterpret_cast<void *>(enabled ? size : 0u),
                                            nullptr, nullptr, nullptr);
 }
 

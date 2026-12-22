@@ -131,6 +131,73 @@ def streamline_submissions(text):
     return text
 
 
+def scanout_ubwc_panel_size(text):
+    """Compress WindowServer framebuffers of any panel size, and nothing else."""
+    text = replace_once(text, """            desc.width == 2944u && desc.height == 1840u &&
+            IOSurfaceGetWidth(iosurface) == 2944u && IOSurfaceGetHeight(iosurface) == 1840u &&
+            surfFourCC == 0x42475241u /* 'BGRA' */ &&
+""", """            desc.width >= 2048u && desc.width <= 4096u && desc.height >= 1200u && desc.height <= 4096u &&
+            IOSurfaceGetWidth(iosurface) == desc.width && IOSurfaceGetHeight(iosurface) == desc.height &&
+            (surfFourCC == 0x42475241u /* 'BGRA' */ || surfFourCC == 0x26424741u /* '&BGA' */) &&
+            // Screenshots and full-screen windows come in the same sizes, but the CPU
+            // or another process touches their linear pixels.
+            nm_v2_is_framebuffer_surface(iosurface) &&
+""")
+    # Each size check above bounds the layout; the kernel validates it and rejects
+    # any size other than the built-in panel's.
+    text = replace_once(text, """            const BOOL kernelUbwcOn = (nm_v2_device_scanout_ubwc_enabled(st->_dev) != 0u);
+""", """            const uint32_t scanW = (uint32_t)desc.width, scanH = (uint32_t)desc.height;
+            const BOOL kernelUbwcOn = (nm_v2_device_scanout_ubwc_enabled(st->_dev) != 0u);
+""")
+    text = replace_once(text, """nm_a740_compute_ubwc4_layout(2944u, 1840u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK &&
+                        ubwc.total_bo_bytes == 21757952ULL &&
+                        ubwc.pixel_offset == 0x16000ULL &&
+                        ubwc.pixel_pitch == 0x2E00u &&
+                        ubwc.flag_pitch == 0xC0u) {""", """nm_a740_compute_ubwc4_layout(scanW, scanH, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK &&
+                        ubwc.total_bo_bytes <= (32ULL << 20) &&
+                        ubwc.pixel_offset != 0ULL && (ubwc.pixel_offset & 0xFFFULL) == 0ULL) {""")
+    if text.count("NM_LAYOUT_UBWC_4, 2944u, 1840u, ubwc.pixel_pitch") != 2:
+        raise ValueError("Metal 源码版本不匹配，压缩扫描分配位置有变")
+    text = text.replace("NM_LAYOUT_UBWC_4, 2944u, 1840u, ubwc.pixel_pitch",
+                        "NM_LAYOUT_UBWC_4, scanW, scanH, ubwc.pixel_pitch")
+    text = replace_once(text, "surfId, 2944u, 1840u,", "surfId, scanW, scanH,")
+    text = replace_once(text, "nr->_width = 2944u;", "nr->_width = scanW;")
+    text = replace_once(text, "nr->_height = 1840u;", "nr->_height = scanH;")
+    text = replace_once(text, """if (r->_iosurfaceId == surfId) {
+                            r->_refCount""", """if (r->_iosurfaceId == surfId && r->_width == scanW && r->_height == scanH) {
+                            r->_refCount""")
+    text = replace_once(text, "fmt, 2944u, 1840u, sidecarRoot->_pixelStride",
+                        "fmt, scanW, scanH, sidecarRoot->_pixelStride")
+    # WindowServer reimports these surfaces every frame. Do not retry a refused size.
+    text = replace_once(text, """            NMV2ScanoutUbwcRoot *sidecarRoot = nil;
+""", """            static std::atomic<uint32_t> refusedSize{0u};
+            const uint32_t scanSize = (scanW << 16) | scanH;
+            NMV2ScanoutUbwcRoot *sidecarRoot = nil;
+""")
+    text = replace_once(text, "const BOOL canAllocSidecar = (sidecarRoot == nil) &&",
+                        "const BOOL canAllocSidecar = (sidecarRoot == nil) &&\n"
+                        "                    refusedSize.load(std::memory_order_relaxed) != scanSize &&")
+    text = replace_once(text, """                            } else {
+                                nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                                       rootInfo.token_kind, rootInfo.token_flags);
+""", """                            } else {
+                                refusedSize.store(scanSize, std::memory_order_relaxed);
+                                nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
+                                                       rootInfo.token_kind, rootInfo.token_flags);
+""")
+    marker = "static inline BOOL nm_v2_is_window_server_proc(void) {"
+    return replace_once(text, marker, """// CoreAnimation names the surfaces it swaps to a display.
+static BOOL nm_v2_is_framebuffer_surface(IOSurfaceRef surface) {
+    CFTypeRef name = IOSurfaceCopyValue(surface, kIOSurfaceName);
+    if (!name) return NO;
+    const BOOL match = CFEqual(name, CFSTR("CA Framebuffer"));
+    CFRelease(name);
+    return match;
+}
+
+""" + marker)
+
+
 def replace_once(source, marker, replacement):
     if source.count(marker) != 1:
         raise ValueError(f"Metal 源码版本不匹配，未找到唯一位置 {marker[:70]!r}")
@@ -645,6 +712,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = replace_once(text, marker, marker + """
 - (NSUInteger)maxComputeLocalMemorySizes { return kNMV2MaxComputeBufferSlots; }""")
     text = sandbox_cache_and_ro_pcm(text)
+    text = scanout_ubwc_panel_size(text)
     output.write_text(text)
 
 def sandbox_cache_and_ro_pcm(text):

@@ -41,22 +41,24 @@ inline bool validateScanoutUbwcGeom(uint32_t width, uint32_t height,
                                     uint32_t pixelOffset, uint32_t pixelStride,
                                     uint32_t metaStride, uint64_t boBytes)
 {
-    if (width < 64u || height < 16u || (width % 64u) != 0u || (height % 16u) != 0u)
+    // The picture itself need not fill the last macrotile column or row, the buffer has to.
+    if (width < 64u || height < 16u || width > 4096u || height > 4096u)
         return false;
+    const uint32_t alignedWidth = (width + 63u) & ~63u, alignedHeight = (height + 15u) & ~15u;
     if ((pixelOffset & 0xFFFu) != 0u || pixelOffset < 4096u)
         return false;
-    if (pixelStride < width * 4u || (pixelStride & 0x3Fu) != 0u || pixelStride > 0xFFFFu)
+    if (pixelStride < alignedWidth * 4u || (pixelStride & 0x3Fu) != 0u || pixelStride > 0xFFFFu)
         return false;
     if (metaStride < 64u || (metaStride & 0x3Fu) != 0u || metaStride > 0xFFFFu)
         return false;
 
-    const uint64_t flagHeight = ((static_cast<uint64_t>(height) / 4ULL) + 15ULL) & ~15ULL;
+    const uint64_t flagHeight = ((static_cast<uint64_t>(alignedHeight) / 4ULL) + 15ULL) & ~15ULL;
     const uint64_t flagMinBytes = (static_cast<uint64_t>(metaStride) * flagHeight + 4095ULL) & ~4095ULL;
     if (static_cast<uint64_t>(pixelOffset) < flagMinBytes)
         return false;
 
     const uint64_t needed = static_cast<uint64_t>(pixelOffset) +
-                            static_cast<uint64_t>(pixelStride) * static_cast<uint64_t>(height);
+                            static_cast<uint64_t>(pixelStride) * static_cast<uint64_t>(alignedHeight);
     static constexpr uint64_t kMaxSmmuSlotBytes = (32ULL << 20);
     if (boBytes < needed || boBytes > kMaxSmmuSlotBytes)
         return false;
