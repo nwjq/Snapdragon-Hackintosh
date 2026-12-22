@@ -42,6 +42,7 @@ KC_KERNEL="$WORK/kernel-x1e-kc${KCONF_SUFFIX}.macho"
 SEG_SH="$WORK/segaddrs${KCONF_SUFFIX}.sh"
 SEG_JSON="$WORK/segaddrs${KCONF_SUFFIX}.json"
 
+if [[ "${X1E_POWER_LAB:-0}" == 1 ]]; then export X1E_KEXT_DEFINES="$X1E_KEXT_DEFINES -DX1E_POWER_LAB=1"; fi
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   [[ -s "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache" ]] || {
     echo "Run tools/build-trustcache.py --ipsw <26C60 IPSW> --out $OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache first" >&2

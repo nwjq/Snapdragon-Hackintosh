@@ -48,6 +48,8 @@ clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
 cp tools/acer-sfa14-11/install-mode.sh tools/macos/x1e-powerlog.sh "$out/"
 cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcMode.h tools/acer-sfa14-11/AcerUvcSession.h tools/acer-sfa14-11/AcerUsbIr.h tools/acer-sfa14-11/AcerUsbResume.h "$out/"
 display=tools/stage1-kc/native-display
+clang++ -std=c++17 "$display/test_power_meter.cpp" -o "$out/test-power-meter"
+"$out/test-power-meter"
 clang++ -std=c++17 "$display/test_power_policy.cpp" -o "$out/test-power-policy"
 "$out/test-power-policy"
 clang++ -std=c++17 tools/stage1-kc/native-gpu/test_gpu_route2.cpp -o "$out/test-gpu-dcvs"

@@ -37,6 +37,7 @@
 #include "X1EDpu10Bit.h"
 #include "X1ECpuFreq.h"
 #include "X1EMemlat.h"
+#include "X1EPowerMeter.h"
 #include "X1ETsens.h"
 #include "X1EYogaEC.h"
 #include "X1EAdspSurvey.h"
@@ -2595,6 +2596,84 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ec_fan, CTLTYPE_INT | CTLFLAG_RD | CTLFL
             nullptr, 0, x1eEcFanSysctl, "I",
             "X1E Yoga Slim 7x EC Fan RPM via I2C5 0x76 (negative = error)");
 
+// Firmware power records, whole machine and per block, valid with the charger in.
+// Mapped on the first read. Nothing polls it.
+static volatile uint32_t *gX1EPowerMeterBase = nullptr;
+static uint32_t gX1EPowerMeterSeconds = 10u;
+
+static bool x1ePowerMeterMapLocked()
+{
+    if (gX1EPowerMeterBase) return true;
+    IODeviceMemory *mem = IODeviceMemory::withRange(x1e_power_meter::kPhys, x1e_power_meter::kSize);
+    if (!mem) return false;
+    IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+    mem->release();
+    if (!map) return false;
+    gX1EPowerMeterBase = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    return true;
+}
+
+static int x1ePowerMeterSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    using namespace x1e_power_meter;
+    if (!gX1EEcLock) return ENOMEM;
+    IOLockLock(gX1EEcLock);
+    const bool mapped = x1ePowerMeterMapLocked();
+    IOLockUnlock(gX1EEcLock);
+    if (!mapped) return ENOMEM;
+    auto load = [](uint32_t offset) { return gX1EPowerMeterBase[offset / 4u]; };
+    Average now, mean;
+    const bool haveNow = average(kFast, 5u, now, load);
+    const bool haveMean = average(kSlow, __atomic_load_n(&gX1EPowerMeterSeconds, __ATOMIC_RELAXED), mean, load);
+    char buf[320];
+    snprintf(buf, sizeof(buf),
+             "head=%u now=%u n=%u sys=%u cpu0=%u cpu1=%u cpu2=%u gpu=%u psu=%u usbc=%u rawHead=%u/%u",
+             mean.head, haveNow ? now.mw[Sys] : 0u, haveMean ? mean.samples : 0u,
+             mean.mw[Sys], mean.mw[Cpu0], mean.mw[Cpu1], mean.mw[Cpu2], mean.mw[Gpu], mean.mw[Psu], mean.mw[Usbc],
+             load(kFast.head), load(kSlow.head));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1ePowerMeterSysctl, "A",
+                  "X1E firmware power records in mW: now=last 0.5 s, the rest averaged over x1e_power_secs");
+
+// The one second ring as the firmware wrote it: head, then 128 records of 40 bytes.
+static int x1ePowerRingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    using namespace x1e_power_meter;
+    if (!gX1EEcLock) return ENOMEM;
+    IOLockLock(gX1EEcLock);
+    const bool mapped = x1ePowerMeterMapLocked();
+    IOLockUnlock(gX1EEcLock);
+    if (!mapped) return ENOMEM;
+    uint32_t line[kRecordBytes / 4u] = { gX1EPowerMeterBase[kSlow.head / 4u] };
+    int error = SYSCTL_OUT(req, line, sizeof(uint32_t));
+    for (uint32_t r = 0; !error && r < kSlow.capacity; ++r) {
+        for (uint32_t w = 0; w < kRecordBytes / 4u; ++w)
+            line[w] = gX1EPowerMeterBase[(kSlow.records + r * kRecordBytes) / 4u + w];
+        error = SYSCTL_OUT(req, line, sizeof(line));
+    }
+    return error;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_ring, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, x1ePowerRingSysctl, "S,ring", "X1E firmware power records, last 128 seconds");
+
+static int x1ePowerSecsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = (int)__atomic_load_n(&gX1EPowerMeterSeconds, __ATOMIC_RELAXED);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 1 || value > 120) return EINVAL;
+    __atomic_store_n(&gX1EPowerMeterSeconds, (uint32_t)value, __ATOMIC_RELAXED);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_secs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1ePowerSecsSysctl, "I", "Averaging window of debug.x1e_power in seconds (1..120)");
+
+#if X1E_POWER_LAB
+#include "X1EPowerLab.h"
+#endif
+
 static int gX1ESmemState = 0;
 static int x1eSmemProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4781,6 +4860,12 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
     if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
+    sysctl_register_oid(&sysctl__debug_x1e_power);
+    sysctl_register_oid(&sysctl__debug_x1e_power_ring);
+    sysctl_register_oid(&sysctl__debug_x1e_power_secs);
+#if X1E_POWER_LAB
+    sysctl_register_oid(&sysctl__debug_x1e_lab);
+#endif
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);
     sysctl_register_oid(&sysctl__debug_x1e_batt_limit);
