@@ -5766,6 +5766,14 @@ void XnuDisplay::scheduleNextVBL()
         fVBL->wakeAtTime(now + wd);
         return;
     }
+    if (fPanel && !__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE)) {
+        // No monitor there. A slow tick still finishes a swap left over from the last one; attaching one reschedules.
+        uint64_t slow = 0;
+        nanoseconds_to_absolutetime(100000000ULL, &slow);
+        fVBLDue = 0;
+        fVBL->wakeAtTime(now + slow);
+        return;
+    }
     uint64_t period = 0;
     const uint32_t hz = (fRefreshHz >= 30 && fRefreshHz <= 240) ? fRefreshHz : 60;
     nanoseconds_to_absolutetime((1000000000ULL + hz / 2) / hz, &period);
