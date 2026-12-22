@@ -423,10 +423,17 @@ static void glinkPollerThread(void *, wait_result_t)
 
         activeLoops = 0u;
         uint64_t dl = 0;
-        clock_interval_to_deadline(5u, NSEC_PER_MSEC, &dl);
+        // With the doorbell interrupt working the timeout is only a safety net.
+        const uint32_t seen = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
+        const bool irq = __atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0 &&
+                         __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&gCdspIrqTripped, __ATOMIC_ACQUIRE);
+        if (pumped) continue;
+        clock_interval_to_deadline(irq ? 1000u : 5u, NSEC_PER_MSEC, &dl);
         assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)),
                              THREAD_UNINT, dl);
-        if (__atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u ||
+        if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seen ||
+            __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u ||
             __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE)) {
             clear_wait(current_thread(), THREAD_AWAKENED);
         } else {
