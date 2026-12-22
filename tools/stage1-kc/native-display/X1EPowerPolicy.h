@@ -86,15 +86,16 @@ struct CpuBudget {
 
 // A busy core determines the latency budget. Keep spare clusters free
 // to idle even when the compositor is presenting at 120 Hz.
+// runUs is how long a core has been saturated, up to this sample.
+inline bool saturated(uint32_t peak) { return peak >= 85u; }
 inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current,
                          uint32_t peak, uint32_t sum, bool first, bool second,
-                         bool input, bool animation, bool frame)
+                         bool input, bool animation, bool frame, uint32_t runUs)
 {
     const bool eco = mode == saver;
     const uint32_t cap = eco ? 8u : 12u;
-    if (peak >= 85u || sum >= 240u)
+    if (sum >= 240u)
         return cap;
-    const bool interactive = input || animation;
     // Scale demand with the actual operating point. Re-evaluate the
     // busiest core independently on each 4-core frequency domain.
     const uint32_t margin = eco ? 135u : 160u;
@@ -102,22 +103,34 @@ inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current
     uint32_t level = 0;
     while (level < cap && khz[level] < need)
         ++level;
+    // Presenting at 120 Hz takes a few percent of one core. Holding it at a
+    // high clock costs over a watt and does not deliver frames any sooner.
     uint32_t floor = 0;
-    if (interactive && first) {
-        floor = eco ? (peak >= 55u ? 8u : 5u) : (peak >= 55u ? 12u : 8u);
-    } else if (interactive && second && (sum >= 12u || peak >= 8u)) {
-        floor = eco ? 4u : 6u;
-    } else if (frame && first) {
-        floor = eco ? 3u : 5u;
+    if (first && (input || animation))
+        floor = eco ? 2u : 3u;
+    else if (first ? frame : (second && (input || animation) && (sum >= 12u || peak >= 8u)))
+        floor = eco ? 1u : 2u;
+    // A saturated core hides its real demand. The work for one frame may well
+    // fill an 8 ms sample without being late, so climb in steps: launching an
+    // app reaches the highest clock within 24 ms, scrolling hardly ever does.
+    if (saturated(peak)) {
+        const uint32_t next = current + 2u > 3u ? current + 2u : 3u;
+        const uint32_t burst = runUs >= 23000u ? cap : runUs >= 15000u ? (eco ? 5u : 9u) : 0u;
+        if (floor < next) floor = next;
+        if (floor < burst) floor = burst;
     }
+    if (floor > cap) floor = cap;
     return level < floor ? floor : level;
 }
 
-inline uint32_t gpuFloor(uint32_t mode, uint32_t busyPct, bool input)
+// Frames of the desktop finish in time at 550 MHz, at 390 MHz every other
+// one misses its refresh. Everything above is up to the measured load.
+constexpr uint32_t gpuFloor = 3;
+
+// The same work keeps the GPU busy twice as long at half the clock.
+inline uint32_t gpuLoad(uint32_t busyPct, uint32_t mhz, uint32_t maxMhz)
 {
-    if (mode == saver)
-        return busyPct >= 40u ? 8u : input ? 6u : 4u;
-    return busyPct >= 40u ? 11u : busyPct >= 22u ? 9u : input ? 8u : 6u;
+    return maxMhz ? busyPct * mhz / maxMhz : busyPct;
 }
 
 // A 30 fps film can occupy a large fraction of one 10 ms tick while
@@ -156,8 +169,9 @@ struct GpuBudget {
     }
 };
 
-// Memory clock in MHz, one of the operating points of the chip. The CPU gets the full clock while a cluster really
-// computes at a high clock, frames on screen get enough for the compositor, and a quiet machine keeps what the panel needs.
+// Memory clock in MHz, one of the operating points of the chip. The CPU gets the full clock while a core computes without
+// a pause at a high clock, frames on screen get enough for the compositor, and a quiet machine keeps what the panel needs.
+// 2736 MHz takes 0.6 W more than 1555 MHz on an otherwise idle machine.
 inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t maxU[3], bool boost, bool frames,
                           bool video, bool npu)
 {
@@ -165,13 +179,15 @@ inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t m
     uint32_t want = 547;
     auto atLeast = [&](uint32_t v) { if (want < v) want = v; };
     if (frames) atLeast(save ? 768 : 1555);
-    if (boost) atLeast(save ? 1555 : 2092);
+    if (boost) atLeast(1555);
     if (video) atLeast(save ? 2092 : 2736);
     if (npu) atLeast(4224);
     for (unsigned c = 0; c < 3; ++c) {
         // A core at its lowest clocks cannot use more, and short housekeeping bursts land there all the time.
         if (maxU[c] < 45 || mhz[c] < 1200) continue;
-        atLeast(mhz[c] >= 2200 ? (save ? 2736 : 4224) : (save ? 1555 : 2736));
+        const bool fast = mhz[c] >= 2200;
+        if (saturated(maxU[c])) atLeast(fast ? (save ? 2736 : 4224) : (save ? 1555 : 2736));
+        else atLeast(fast ? (save ? 1555 : 2092) : (save ? 768 : 1555));
     }
     return want;
 }

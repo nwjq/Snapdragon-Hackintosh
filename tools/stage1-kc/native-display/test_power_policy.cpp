@@ -111,32 +111,41 @@ int main()
     for (unsigned m = normal; m <= saver; ++m) {
         for (unsigned i = 0; i <= 12; ++i) {
             // Only the active cluster needs the HID floor.
-            assert(cpuLevel(m,khz,i,0,0,false,true,true,true,true) == 0);
-            assert(cpuLevel(m,khz,i,0,0,true,false,false,false,false) == 0);
-            assert(cpuLevel(m,khz,i,5,10,true,false,true,false,true) >= 5);
+            assert(cpuLevel(m,khz,i,0,0,false,true,true,true,true,0) == 0);
+            assert(cpuLevel(m,khz,i,0,0,true,false,false,false,false,0) == 0);
+            assert(cpuLevel(m,khz,i,5,10,true,false,true,false,true,0) == (m == saver ? 2u : 3u));
+            // One full 8 ms sample moves up two points, only the third in a row gets the highest clock.
+            const uint32_t top = m == saver ? 8 : 12, middle = m == saver ? 5 : 9;
+            const uint32_t once = cpuLevel(m,khz,i,100,100,true,false,true,true,true,8200);
+            assert(once >= (i + 2 > 3 ? (i + 2 < top ? i + 2 : top) : 3) && (i > 3 || once <= 6));
+            assert(cpuLevel(m,khz,i,100,100,true,false,true,true,true,16400) >= middle);
+            assert(cpuLevel(m,khz,i,100,100,true,false,false,false,false,24600) == top);
+            assert(cpuLevel(m,khz,i,50,240,true,false,false,false,false,0) == top);
             unsigned previous = 0;
             for (unsigned u = 0; u <= 100; ++u) {
-                auto level = cpuLevel(m,khz,i,u,u,true,false,true,true,true);
+                auto level = cpuLevel(m,khz,i,u,u,true,false,true,true,true,saturated(u) * 8300);
                 assert(level >= previous && level <= (m == saver ? 8u : 12u));
                 previous = level;
-                assert(gpuFloor(saver,u,true) <= gpuFloor(normal,u,true));
-                assert(gpuFloor(saver,u,false) <= 8);
             }
-            assert(previous == (m == saver ? 8u : 12u));
         }
     }
-    const uint32_t slow[3] = {710, 710, 710}, fast[3] = {710, 3417, 710}, none[3] = {}, one[3] = {0, 80, 0};
+    const uint32_t slow[3] = {710, 710, 710}, fast[3] = {710, 3417, 710}, none[3] = {}, one[3] = {0, 80, 0}, full[3] = {0, 90, 0};
     assert(memoryMhz(normal, slow, none, false, false, false, false) == 547);
-    assert(memoryMhz(normal, fast, one, false, false, false, false) == 4224);
+    assert(memoryMhz(normal, fast, one, false, false, false, false) == 2092);
+    assert(memoryMhz(normal, fast, full, false, false, false, false) == 4224);
     const uint32_t mid[3] = {710, 1440, 710};
     assert(memoryMhz(normal, slow, one, false, false, false, false) == 547);
-    assert(memoryMhz(normal, mid, one, false, false, false, false) == 2736);
+    assert(memoryMhz(normal, mid, one, false, false, false, false) == 1555);
+    assert(memoryMhz(normal, mid, full, false, false, false, false) == 2736);
     assert(memoryMhz(normal, slow, none, false, true, false, false) == 1555);
-    assert(memoryMhz(normal, slow, none, true, true, false, false) == 2092);
+    assert(memoryMhz(normal, slow, none, true, true, false, false) == 1555);
     assert(memoryMhz(saver, slow, none, false, false, false, true) == 4224);
-    for (unsigned bits = 0; bits < 32; ++bits) // the saver never asks for more
-        assert(memoryMhz(saver, bits & 16 ? fast : slow, one, bits & 1, bits & 2, bits & 4, bits & 8) <=
-               memoryMhz(normal, bits & 16 ? fast : slow, one, bits & 1, bits & 2, bits & 4, bits & 8));
+    for (unsigned bits = 0; bits < 64; ++bits) { // the saver never asks for more
+        const uint32_t *clock = bits & 16 ? fast : slow, *used = bits & 32 ? full : one;
+        assert(memoryMhz(saver, clock, used, bits & 1, bits & 2, bits & 4, bits & 8) <=
+               memoryMhz(normal, clock, used, bits & 1, bits & 2, bits & 4, bits & 8));
+    }
+    assert(gpuLoad(50, 550, 1250) == 22 && gpuLoad(50, 1250, 1250) == 50 && gpuLoad(50, 550, 0) == 50);
     MemoryHold hold;
     assert(hold.step(547, 0) == 547 && hold.step(4224, 8 * ms) == 4224);
     for (int i = 0; i < 3; ++i) assert(hold.step(547, 16 * ms) == 4224);

@@ -135,6 +135,27 @@ static void testDcvsPolicyBounds()
     s.ringBusy = false;
     auto idle = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, p11, st, s);
     assert(!idle.swapFloorActive && idle.wantOpp == p11.minOpp);
+
+    // Following the average: samples that alternate around a moderate load stay at the floor, real work gets the highest clock
+    // within three samples, and cheap frames get back down soon.
+    p11.gradual = true;
+    p11.swapFloorOpp = 3;
+    auto step = [&](uint64_t busy) {
+        s.nowNs += s.dtNs;
+        s.busyNs = busy;
+        const auto opp = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, p11, st, s).wantOpp;
+        if (opp != st.curOpp) st.downCount = 0;
+        return st.curOpp = opp;
+    };
+    st = {};
+    st.curOpp = 3;
+    s.swapDelta = 1;
+    for (unsigned i = 0; i < 64; ++i) assert(step(i % 4 ? 2500000 : 9000000) == 3);
+    step(s.dtNs);
+    step(s.dtNs);
+    assert(step(s.dtNs) == 11);
+    unsigned samples = 0;
+    while (step(1000000) > 3) assert(++samples <= 20);
 }
 
 int main()

@@ -2228,7 +2228,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     }
     const bool animBoost = animation.active;
     static uint32_t quietTicks = 0u;
-    bool quiet = false;
+    bool quiet = false, climbing = false;
 
     if (gov == 3) {
         uint32_t maxU[3] = { 0u, 0u, 0u };
@@ -2290,13 +2290,18 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                     top2Cluster = d;
             }
 
+            static uint32_t saturatedUs[3];
             uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
             bool anyChange = false;
             for (uint32_t d = 0; d < 3u; ++d) {
                 uint32_t curL = gX1EClusterHwLvl[d];
+                const uint64_t fullUs = saturatedUs[d] + elapsedNs / 1000u;
+                saturatedUs[d] = !x1e_power::saturated(maxU[d]) ? 0u : fullUs < 1000000u ? static_cast<uint32_t>(fullUs) : 1000000u;
+                climbing |= mode && saturatedUs[d];
                 uint32_t wantL = mode ?
                     x1e_power::cpuLevel(mode, kX1EOppKhz, curL, maxU[d], sumU[d],
-                                        d == top1Cluster, d == top2Cluster, inputBoost, animBoost, uiActive) :
+                                        d == top1Cluster, d == top2Cluster, inputBoost, animBoost, uiActive,
+                                        saturatedUs[d]) :
                     x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                         inputBoost, animBoost, top1Cluster, top2Cluster);
                 uint32_t cap = budget.limit(mode, d == top1Cluster, inputBoost);
@@ -2368,7 +2373,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
         uint64_t dl = 0;
-        uint32_t ms = (gov == 3) ? ((inputBoost || animBoost) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
+        uint32_t ms = (gov == 3) ? ((inputBoost || animBoost || climbing) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
         // A quiet machine does not need 60 looks per second. Input wakes the governor
         // at once (x1eWakeCpuGovAsync), other load is seen within one longer tick.
         const uint32_t quietMs = __atomic_load_n(&gX1ECpuGovQuietMs, __ATOMIC_RELAXED);

@@ -25,6 +25,7 @@ struct X1EDcvsParams {
     uint64_t swapHoldNs;   // keep swap floor active for this long after last swap (e.g. 120 ms)
     uint64_t idleFloorNs;  // drop to minOpp after this long without work (e.g. 80 ms)
     uint64_t wakeBoostNs;  // wake boost window (e.g. 50 ms)
+    bool     gradual = false; // follow the average load in steps instead of the busiest sample
 };
 
 struct X1EDcvsState {
@@ -37,6 +38,7 @@ struct X1EDcvsState {
     uint64_t lastSwapNs;
     uint64_t wakeEndNs;
     bool     hasLastSwap;
+    uint64_t averageNs = 0; // busy time per sample, over about four of them
 };
 
 struct X1EDcvsSample {
@@ -125,13 +127,18 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
     const bool active = (busyNs * 100ULL >= s.dtNs) || s.ringBusy || (s.swapDelta > 0ULL);
 
     const uint32_t curMHz = mhzTable[cur];
-    const uint64_t needMHz = (busyNs * static_cast<uint64_t>(curMHz) * 100ULL) /
+    // Frames beat with the sampling period, so a steady 40 % load has samples of 20 and of 90 %. Compositing also waits for
+    // memory most of the time: 2.3 times the clock takes a sixth off it. Only a load that stays is worth a higher clock.
+    st.averageNs = st.averageNs ? (st.averageNs * 3ULL + busyNs) / 4ULL : busyNs / 2ULL;
+    const uint64_t loadNs = rawParams.gradual ? st.averageNs : busyNs;
+    if (rawParams.gradual && targetPct < 65u) targetPct = 65u;
+    const uint64_t needMHz = (loadNs * static_cast<uint64_t>(curMHz) * 100ULL) /
                              (s.dtNs * static_cast<uint64_t>(targetPct));
     st.runNs = (busyNs * 100ULL >= s.dtNs * 95ULL) ? (st.runNs + s.dtNs) : 0ULL;
 
     uint32_t want = cur;
     bool rested = false;
-    if (busyNs * 100ULL > s.dtNs * 85ULL || st.runNs >= 50000000ULL) {
+    if (loadNs * 100ULL > s.dtNs * 85ULL || st.runNs >= (rawParams.gradual ? 30000000ULL : 50000000ULL)) {
         want = maxOpp;
     } else {
         const uint32_t upOpp = oppForMHz(mhzTable, oppCount, (needMHz * 11ULL) / 10ULL, minOpp, maxOpp);
@@ -141,8 +148,13 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
             if (cur > minOpp) {
                 const uint32_t lowerMHz = mhzTable[cur - 1u];
                 if (needMHz * 10ULL <= static_cast<uint64_t>(lowerMHz) * 8ULL) {
-                    if (++st.downCount >= 4u + st.holdAfterUp)
+                    if (++st.downCount >= 4u + st.holdAfterUp) {
                         want = cur - 1u;
+                        if (rawParams.gradual) {
+                            const uint32_t fit = oppForMHz(mhzTable, oppCount, needMHz * 5ULL / 4ULL, minOpp, maxOpp);
+                            if (fit < want) want = fit + 3u < cur ? cur - 3u : fit;
+                        }
+                    }
                 } else {
                     st.downCount = 0u;
                 }

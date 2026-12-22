@@ -1436,10 +1436,12 @@ static void gpuDcvsThread(void *, wait_result_t)
         }
         const bool animActive = (rtAnimOpp > 0 && swapAnimStreak >= 3u &&
                                  (!shared || __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u));
-        if ((inputActive || animActive) && ddrFloor != 0)
-            minBwIdx = mode ? (saver ? 6u : 7u) : 8u;
+        // The balanced modes vote for the memory clock on their own (x1e_power::memoryMhz). There each GPU clock asks for the
+        // bandwidth of its table entry: frames of the desktop are as smooth with it, and half the memory clock.
+        if ((inputActive || animActive) && ddrFloor != 0 && !mode)
+            minBwIdx = 8u;
         if (ddrFloor != 0 &&
-            (cpuBw ||
+            ((cpuBw && !mode) ||
              video || (shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED)) ||
              cur >= 9u)) {
             if (minBwIdx < 8u)
@@ -1524,13 +1526,15 @@ static void gpuDcvsThread(void *, wait_result_t)
         x1e_dcvs::X1EDcvsParams params = {
             minOpp,
             effMaxOpp,
-            wakeOpp,
+            mode ? x1e_power::gpuFloor : wakeOpp,
             static_cast<uint32_t>(rtTarget),
-            static_cast<uint32_t>(rtSwapOpp),
+            // Just enough for frames in the balanced modes, the measured load asks for the rest.
+            mode ? x1e_power::gpuFloor : static_cast<uint32_t>(rtSwapOpp),
             static_cast<uint32_t>(rtLock),
             120000000ULL, // 120 ms swap hold
             80000000ULL,  // 80 ms idle floor
-            50000000ULL   // 50 ms wake boost
+            50000000ULL,  // 50 ms wake boost
+            mode != 0u
         };
         x1e_dcvs::X1EDcvsSample sample = {
             nowNs,
@@ -1550,21 +1554,23 @@ static void gpuDcvsThread(void *, wait_result_t)
         // Under preempt=3, all non-WindowServer UI apps share Ring 1 with compute workloads.
         // Only trigger full compute boost on real compute bursts (>=4 submits/10ms) or heavy GPU busy (>=55%),
         // preventing light animated desktop apps from pinning 1250 MHz and starving CPU multi-core power budget.
-        const bool realComputeBurst = (computeDelta >= 4ULL && (!mode || sampleBusyPct >= 25u)) ||
-                                      (computeDelta > 0ULL && sampleBusyPct >= 55u);
+        // A browser submits often enough to look like one, so compare what the work would take at the highest clock.
+        const uint32_t loadPct = mode ? x1e_power::gpuLoad(sampleBusyPct, oppMHz[dcvsState.curOpp], oppMHz[effMaxOpp]) : sampleBusyPct;
+        const bool realComputeBurst = (computeDelta >= 4ULL && (!mode || loadPct >= 25u)) ||
+                                      (computeDelta > 0ULL && loadPct >= 55u);
         if (realComputeBurst) {
             lastComputeNs = nowNs;
             hasLastCompute = true;
         }
         if (cBoost > 0 && rtLock == 0 &&
-            (realComputeBurst || (hasLastCompute && nowNs >= lastComputeNs && (nowNs - lastComputeNs) <= 80000000ULL && sampleBusyPct >= 45u))) {
+            (realComputeBurst || (hasLastCompute && nowNs >= lastComputeNs && (nowNs - lastComputeNs) <= 80000000ULL && loadPct >= 45u))) {
             const uint32_t floorOpp = x1e_dcvs::clampOpp(static_cast<uint32_t>(cBoost), minOpp, effMaxOpp);
             if (want < floorOpp)
                 want = floorOpp;
             dcvsState.downCount = 0u;
         }
         if (mode && (inputActive || animActive) && rtLock == 0) {
-            uint32_t floor = x1e_power::gpuFloor(mode, sampleBusyPct, inputActive);
+            uint32_t floor = x1e_power::gpuFloor;
             if (!inputActive && floor > static_cast<uint32_t>(rtAnimOpp))
                 floor = static_cast<uint32_t>(rtAnimOpp);
             if (want < floor) {
@@ -1589,7 +1595,7 @@ static void gpuDcvsThread(void *, wait_result_t)
                 dcvsState.downCount = 0u;
             }
         }
-        if (ddrFloor != 0 && sampleBusyPct >= 55u && minBwIdx < 8u)
+        if (ddrFloor != 0 && !mode && sampleBusyPct >= 55u && minBwIdx < 8u)
             minBwIdx = 8u;
 
         const uint32_t cap = gpuBudget.limit(mode, inputActive || rtLock || displayOff,
