@@ -987,9 +987,11 @@ fi
 if [[ -n "${X1E_CAMERA_LINUX:-}" ]]; then
   EXTRA_NATIVE+=("$CAMERA_OUT/X1ECamera.json")
 fi
+# DWC3 connects one interrupter to the GIC, see the script.
+DVM_DIR="$DVM" python3 -B "$ROOT/tools/stage1-kc/usb_route_ir0.py" "$KC27_BIN" "$WORK/apple-kc-usb.bin"
 SEGADDRS_JSON="$SEG_JSON" DVM_DIR="$DVM" \
   python3 "$ROOT/tools/stage1-kc/kc_build_x1e.py" \
-  "$KC27_BIN" "$KC_KERNEL" "$KC_OUT" \
+  "$WORK/apple-kc-usb.bin" "$KC_KERNEL" "$KC_OUT" \
   --keep "${KEEP_KEXTS[@]}" "${EXTRA_DI[@]}" \
   --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" "$BT_OUT/X1EBluetooth.json" "${EXTRA_NATIVE[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
 

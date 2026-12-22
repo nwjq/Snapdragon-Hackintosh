@@ -8,9 +8,9 @@
 //      register state, halts any UEFI-running xHCI cleanly, and publishes an
 //      X1EUsbXhciNub for each live Host-mode controller.
 //   2. X1EUsbXhciNub provides the 32 KiB xHCI MMIO window (deviceMemory[0]) and a
-//      polled-interrupt source (1 ms kernel thread calling the registered primary
-//      handler with interrupts disabled) so AppleUSBXHCI runs without needing GIC
-//      SPI routing first.
+//      interrupt source: the controller's GIC line wakes a kernel thread that calls the
+//      registered primary handler with interrupts disabled. Without the line
+//      (x1e-usb-irq=0, or a storm) the thread polls every millisecond.
 //   3. X1EUsbXhci subclasses AppleUSBXHCI with zero added fields and 3 virtual
 //      overrides (desired power = 3, split 32-bit read64, hi-before-lo write64
 //      for DWC3's write-64-hi-lo-quirk).
@@ -19,9 +19,7 @@
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDInterface.h>
 #include <kern/clock.h>
-#if X1E_USB_TOUCH_TEST
 #include <sys/sysctl.h>
-#endif
 #include "X1EUsbTouch.h"
 #include "X1EUsbXhciABI.h"
 #include "../native-display/X1EPlatformShared.h"
@@ -39,6 +37,9 @@
 extern "C" {
 #include <kern/thread.h>
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 }
 
 namespace {
@@ -48,12 +49,13 @@ struct X1EDwc3Desc {
     IOPhysicalAddress phys;
     uint32_t busNum;
     uint16_t smmuSid;
+    uint16_t spi; // x1e80100.dtsi dwc3 "interrupts"
 };
 
 static constexpr X1EDwc3Desc kControllers[] = {
-    { "usb-host0", 0x0A000000ULL, 1, 0x14A0u },
-    { "usb-host1", 0x0A600000ULL, 2, 0x1420u },
-    { "usb-host2", 0x0A800000ULL, 3, 0x1460u },
+    { "usb-host0", 0x0A000000ULL, 1, 0x14A0u, 353u },
+    { "usb-host1", 0x0A600000ULL, 2, 0x1420u, 355u },
+    { "usb-host2", 0x0A800000ULL, 3, 0x1460u, 357u },
 };
 
 static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
@@ -302,6 +304,24 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
 static uint64_t gXhciReads64 = 0;
 static uint64_t gXhciWrites64 = 0;
 static uint32_t gPortScWrLogCount = 0;
+
+// The guardian below looks every 5 ms while a root port is changing state, and rarely otherwise.
+static volatile uint32_t gPortActivity = 0;
+static void portActivity()
+{
+    __atomic_store_n(&gPortActivity, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(event_t(&gPortActivity));
+}
+
+// Returns early on a wake. The flag is set before the wakeup, so one that lands between the check and the wait is not lost.
+static bool waitFlag(volatile uint32_t *flag, uint32_t ms)
+{
+    if (__atomic_exchange_n(flag, 0u, __ATOMIC_ACQ_REL)) return true;
+    assert_wait_timeout(event_t(flag), THREAD_UNINT, ms, NSEC_PER_MSEC);
+    if (__atomic_load_n(flag, __ATOMIC_ACQUIRE)) thread_wakeup(event_t(flag));
+    thread_block(THREAD_CONTINUE_NULL);
+    return __atomic_exchange_n(flag, 0u, __ATOMIC_ACQ_REL) != 0u;
+}
 static IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
 static uint32_t gSmmuBank = ~0u;
 static uint32_t gSmmuPages = 0;
@@ -318,6 +338,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
     uint32_t capLens[3] = { 0, 0, 0 };
     uint32_t usb2ResumeCountdown[3] = { 0, 0, 0 };
     uint32_t wakeLogs = 0;
+    uint32_t settling = 400;
 
     for (uint32_t i = 0; i < 3u; i++) {
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
@@ -380,7 +401,10 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 }
             }
         }
-        IOSleep(5);
+        if (waitFlag(&gPortActivity, settling ? 5u : 500u))
+            settling = 400; // about two seconds
+        else if (settling)
+            --settling;
     }
 }
 
@@ -570,6 +594,11 @@ public:
 private:
     static void pollThreadEntry(void *arg, wait_result_t);
     void pollLoop();
+    static void hostIrq(void *arg);
+    void kick()
+    {
+        if (!__atomic_exchange_n(&fKick, 1u, __ATOMIC_ACQ_REL)) thread_wakeup(event_t(&fKick));
+    }
 
     static constexpr int kMaxIrqSources = 4;
     struct IrqSlot {
@@ -583,7 +612,19 @@ private:
     volatile uint32_t fThreadRunning = 0;
     uint32_t fBusNum = 0;
     IOPhysicalAddress fPhys = 0;
+    uint16_t fSpi = 0;
+    volatile uint32_t *fBase = nullptr;
+    uint32_t fRuntime = 0, fInterrupters = 0;
+    volatile uint32_t fKick = 0, fIrqLive = 0;
+    uint32_t fEmpty = 0;
+
+public:
+    // Diagnostics: line interrupts, and events per interrupter that only the slow safety poll found.
+    uint32_t fIrqs = 0, fPasses = 0, fLate[3] = {}, fRaised[3] = {};
+    bool live() const { return __atomic_load_n(&fIrqLive, __ATOMIC_ACQUIRE) != 0u; }
 };
+static X1EUsbXhciNub *gNubs[8];
+static uint32_t gUsbSafetyPollMs = 1000;
 OSDefineMetaClassAndStructors(X1EUsbXhciNub, IOService)
 
 bool X1EUsbXhciNub::initWithController(const X1EDwc3Desc &desc)
@@ -592,6 +633,7 @@ bool X1EUsbXhciNub::initWithController(const X1EDwc3Desc &desc)
         return false;
     fBusNum = desc.busNum;
     fPhys = desc.phys;
+    fSpi = desc.spi;
     IODeviceMemory *mem = IODeviceMemory::withRange(desc.phys, kXhciWindowBytes);
     if (!mem)
         return false;
@@ -662,7 +704,7 @@ IOReturn X1EUsbXhciNub::registerInterrupt(int source, OSObject *target, IOInterr
             return kIOReturnNoResources;
         }
     }
-    IOLog("[x1e-usb] %s: interrupt %d registered (MSI 1 ms polled)\n", getName(), source);
+    IOLog("[x1e-usb] %s: interrupt %d registered (MSI)\n", getName(), source);
     return kIOReturnSuccess;
 }
 
@@ -682,6 +724,7 @@ IOReturn X1EUsbXhciNub::enableInterrupt(int source)
     if (source < 0 || source >= kMaxIrqSources || !fIrq[source].handler)
         return kIOReturnNoInterrupt;
     __atomic_store_n(&fIrq[source].enabled, 1u, __ATOMIC_RELEASE);
+    kick();
     return kIOReturnSuccess;
 }
 
@@ -701,6 +744,58 @@ void X1EUsbXhciNub::pollThreadEntry(void *arg, wait_result_t)
     self->release();
 }
 
+// Level line, all interrupters share it. Clearing IP drops it, ERDP.EHB keeps the event visible to the thread.
+void X1EUsbXhciNub::hostIrq(void *arg)
+{
+    X1EUsbXhciNub *self = static_cast<X1EUsbXhciNub *>(arg);
+    bool any = false;
+    for (uint32_t s = 0; s < self->fInterrupters; ++s) {
+        const uint32_t iman = self->fRuntime + 0x20u + s * 0x20u;
+        const uint32_t value = mmioRead32(self->fBase, iman);
+        if (!(value & 1u)) continue;
+        mmioWrite32(self->fBase, iman, value | 1u);
+        (void)mmioRead32(self->fBase, iman);
+        ++self->fRaised[s];
+        any = true;
+    }
+    ++self->fIrqs;
+    if (any) {
+        self->fEmpty = 0;
+    } else if (++self->fEmpty >= 1000u) {
+        // Nothing here can drop the line. Mask it and poll as before.
+        armcpu_spi_set_enabled(32u + self->fSpi, false);
+        __atomic_store_n(&self->fIrqLive, 0u, __ATOMIC_RELEASE);
+    }
+    self->kick();
+}
+
+static int usbIrqSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char buf[640];
+    int n = 0;
+    buf[0] = 0;
+    for (auto *nub : gNubs)
+        if (nub && n >= 0 && static_cast<size_t>(n) < sizeof(buf))
+            n += snprintf(buf + n, sizeof(buf) - n, "%s live=%u irq=%u pass=%u raised=%u/%u/%u late=%u/%u/%u; ",
+                          nub->getName(), nub->live() ? 1u : 0u, nub->fIrqs, nub->fPasses, nub->fRaised[0],
+                          nub->fRaised[1], nub->fRaised[2], nub->fLate[0], nub->fLate[1], nub->fLate[2]);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_irq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, usbIrqSysctl, "A", "USB host interrupts per controller");
+
+static int usbSafetySysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(gUsbSafetyPollMs);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 1 || value > 2000) return EINVAL;
+    gUsbSafetyPollMs = static_cast<uint32_t>(value);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_poll_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, usbSafetySysctl, "I", "Safety poll of a controller whose interrupt works, in ms");
+
 void X1EUsbXhciNub::pollLoop()
 {
     IOMemoryMap *map = nullptr;
@@ -716,6 +811,28 @@ void X1EUsbXhciNub::pollLoop()
             }
         }
     }
+    uint32_t useIrq = 1;
+    PE_parse_boot_argn("x1e-usb-irq", &useIrq, sizeof(useIrq));
+    if (useIrq && base && rtsOff && fSpi && !fBase) {
+        const uint32_t wired = (mmioRead32(base, 0x04u) >> 8) & 0x7ffu;
+        fRuntime = rtsOff;
+        fInterrupters = wired < 3u ? wired : 3u;
+        fBase = base;
+        retain(); // the line has no detach
+        __atomic_store_n(&fIrqLive, 1u, __ATOMIC_RELEASE);
+        uint32_t readback = 0;
+        uint64_t router = 0;
+        const IOReturn rc = armcpu_spi_attach(32u + fSpi, false, hostIrq, this, &readback, &router);
+        if (rc != kIOReturnSuccess) {
+            __atomic_store_n(&fIrqLive, 0u, __ATOMIC_RELEASE);
+            release();
+        }
+        IOLog("[x1e-usb] %s: SPI %u rc=%#x rb=%#x interrupters=%u\n", getName(), fSpi, rc, readback, fInterrupters);
+    }
+    const uint32_t opOff = base ? mmioRead32(base, 0x00u) & 0xffu : 0u;
+    const uint32_t portCount = base ? mmioRead32(base, 0x04u) >> 24 : 0u;
+    uint32_t seenPorts = 0;
+    bool woken = true;
 
     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
         for (int s = 0; s < 3; s++) {
@@ -734,6 +851,7 @@ void X1EUsbXhciNub::pollLoop()
                     }
                 }
                 if (fire) {
+                    if (!woken && s < 3) ++fLate[s];
                     IOInterruptAction fn = fIrq[s].handler;
                     OSObject *tgt = fIrq[s].target;
                     void *ref = fIrq[s].refCon;
@@ -745,10 +863,17 @@ void X1EUsbXhciNub::pollLoop()
                 }
             }
         }
-        IOSleep(1);
+        ++fPasses;
+        // USBSTS.PCD can stay set for good, so follow the ports themselves.
+        uint32_t ports = 0;
+        for (uint32_t p = 0; opOff && p < portCount; ++p)
+            ports = ports * 31u + (mmioRead32(base, opOff + 0x400u + 16u * p) & 0x1ebu); // CCS PED OCA PLS
+        if (ports != seenPorts) portActivity();
+        seenPorts = ports;
+        woken = waitFlag(&fKick, live() ? gUsbSafetyPollMs : 1u) || !live();
     }
 
-    if (map)
+    if (map && !fBase)
         map->release();
 }
 
@@ -1229,6 +1354,7 @@ public:
         volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
         r[offset / 4u] = value;
         __asm__ volatile("dsb sy" ::: "memory");
+        if (regOff >= 0x420u && regOff < 0x460u) portActivity();
     }
 
     // Slot 421: split 64-bit write (high half first: DWC3 write-64-hi-lo-quirk)
@@ -1267,6 +1393,12 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
     X1EUsbManager *self = static_cast<X1EUsbManager *>(arg);
     const uint32_t delaysSec[3] = { 8u, 17u, 35u };
     const char *tags[3] = { "t+8s", "t+25s", "t+60s" };
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        sysctl_register_oid(&sysctl__debug_x1e_usb_irq);
+        sysctl_register_oid(&sysctl__debug_x1e_usb_poll_ms);
+    }
     for (int i = 0; i < 3; i++) {
         IOSleep(delaysSec[i] * 1000u);
 #if X1E_USB_TOUCH_TEST
@@ -1577,6 +1709,8 @@ bool X1EUsbManager::start(IOService *provider)
         X1EUsbXhciNub *nub = OSTypeAlloc(X1EUsbXhciNub);
         if (nub && nub->initWithController(desc)) {
             if (nub->attach(IOService::getPlatform())) {
+                for (auto &slot : gNubs)
+                    if (!slot) { slot = nub; nub->retain(); break; }
                 nub->registerService();
                 published++;
                 IOLog("[x1e-usb] published %s (connected=%u)\n", desc.name, connectedMask[idx] ? 1u : 0u);
