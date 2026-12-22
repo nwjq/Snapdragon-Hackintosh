@@ -2123,6 +2123,20 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | 
 
 #include "X1EMemoryVote.h"
 #include "X1EUnusedBlocks.h"
+
+static uint32_t gX1ECpuGovQuietMs = 0u;
+static int x1eCpuGovQuietSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = (int)__atomic_load_n(&gX1ECpuGovQuietMs, __ATOMIC_RELAXED);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || value > 200) return EINVAL;
+    __atomic_store_n(&gX1ECpuGovQuietMs, (uint32_t)value, __ATOMIC_RELAXED);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_quiet_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eCpuGovQuietSysctl, "I", "CPU governor period on a quiet machine in ms (0=always 16)");
+
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
@@ -2178,6 +2192,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         animation = {};
     }
     const bool animBoost = animation.active;
+    static uint32_t quietTicks = 0u;
+    bool quiet = false;
 
     if (gov == 3) {
         uint32_t maxU[3] = { 0u, 0u, 0u };
@@ -2226,6 +2242,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
 
             uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
+            quiet = totalBusyPct < 60u; // of 1200, half a core
             budget.sample(totalBusyPct, elapsedNs, budgetTempMc);
             uint32_t busiestCluster = 0u;
             if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
@@ -2317,6 +2334,13 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
         uint64_t dl = 0;
         uint32_t ms = (gov == 3) ? ((inputBoost || animBoost) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
+        // A quiet machine does not need 60 looks per second. Input wakes the governor
+        // at once (x1eWakeCpuGovAsync), other load is seen within one longer tick.
+        const uint32_t quietMs = __atomic_load_n(&gX1ECpuGovQuietMs, __ATOMIC_RELAXED);
+        if (gov == 3 && quietMs > ms) {
+            quietTicks = (quiet && !inputBoost && !animBoost) ? quietTicks + 1u : 0u;
+            if (quietTicks >= 16u) ms = quietMs;
+        }
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ECpuGovCall, dl);
     }
@@ -4877,6 +4901,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
     sysctl_register_oid(&sysctl__debug_x1e_power);
+    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_quiet_ms);
     sysctl_register_oid(&sysctl__debug_x1e_power_ring);
     sysctl_register_oid(&sysctl__debug_x1e_power_secs);
     sysctl_register_oid(&sysctl__debug_x1e_memory_mhz);
