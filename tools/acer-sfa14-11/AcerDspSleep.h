@@ -161,9 +161,21 @@ static void acerAdspStandby(bool enter)
     if (line[0]) gX1EDisplay->setProperty("AcerAdspStandby", line);
 }
 
+// Sleep can lower the bus votes of the CPU subsystem (debug.x1e_sleep_rpmh_mask). The wake set then restores the votes of the
+// boot chain, and the governor votes only when its clock or the epoch changes. Repeat its last vote before anything needs it.
+static void acerMemoryVoteAgain()
+{
+    auto *shared = x1ePlatformShared();
+    const uint32_t mhz = __atomic_load_n(&x1e_memory_vote::gVotedMhz, __ATOMIC_RELAXED);
+    if (!shared || !mhz) return;
+    __atomic_fetch_add(&shared->memoryVoteEpoch, 1u, __ATOMIC_ACQ_REL);
+    x1e_memory_vote::set(mhz);
+}
+
 static void acerDspStandby(bool enter)
 {
     static acer_dsp::Sample adsp{}, cdsp{}, apss{};
+    if (!enter) acerMemoryVoteAgain();
     if (!gX1EBattSmemMap || !gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel")) return;
     acer_dsp::platformSleep(enter);
     QcomSmem smem{reinterpret_cast<volatile uint8_t *>(gX1EBattSmemMap->getVirtualAddress()),

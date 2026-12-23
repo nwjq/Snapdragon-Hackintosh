@@ -45,6 +45,7 @@ bool bringUpClocksWithFallback() {
     if (!engine.clocksUp) steps += 'c';
     return engine.clocksUp = fail != 'c';
 }
+bool voteRpmhVideoRails(bool on) { assert(on && *engine.lock); steps += 'v'; return true; }
 int triggerCtrlInitLocked() { steps += 'i'; return fail == 'i' ? -110 : 0; }
 int (*gIdleResume)(EngineState &);
 void (*gIdleNote)();
@@ -66,10 +67,10 @@ struct Display {
     bool getProperty(const char *) { return true; }
     void setProperty(const char *, const char *) { assert(!*engine.lock || fail == 'q'); }
 } display, *gX1EDisplay = &display;
-bool IOLockTryLock(bool *p) { if (*p) return false; *p = true; return true; }
-void IOLockLock(bool *p) { assert(!*p && engine.systemSuspended); *p = true; }
-void IOLockUnlock(bool *p) { assert(*p); *p = false; }
 struct Shared { unsigned systemSleeping; } shared;
+bool IOLockTryLock(bool *p) { if (*p) return false; *p = true; return true; }
+void IOLockLock(bool *p) { assert(!*p && (engine.systemSuspended || shared.systemSleeping)); *p = true; }
+void IOLockUnlock(bool *p) { assert(*p); *p = false; }
 Shared *x1ePlatformShared() { return &shared; }
 using thread_call_param_t = void *;
 using thread_call_t = void (*)(void *, void *);
@@ -135,6 +136,18 @@ static void testIdle()
     fail = 'o'; // could not switch off: back in service at once
     acer_video::idleOff(nullptr, nullptr);
     assert(!engine.idleOff && engine.sysReady && s.errors == 1 && steps == "psocri");
+    fresh();
+    dec.active = true; // a paused video keeps the block up, its bus vote is repeated once
+    acerVideoStandby(true);
+    shared.systemSleeping = 1;
+    acerVideoStandby(false);
+    assert(steps == "v" && !held);
+    engine.clocksUp = false;
+    acerVideoStandby(false);
+    shared.systemSleeping = 0;
+    acerVideoStandby(false);
+    assert(steps == "v" && !held);
+    dec.active = false;
     fresh();
     gVideoIdleMs = 0;
     acer_video::idleOff(nullptr, nullptr);

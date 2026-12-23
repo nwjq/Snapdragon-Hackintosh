@@ -181,6 +181,17 @@ static int idleResume(EngineState &engine)
     return rc;
 }
 
+// An open session keeps the block up through sleep, so restore() does not run and nobody repeats the MM1 vote.
+// The wake set of the RSC may have replaced it with the lower one of the boot chain.
+static void voteAgain()
+{
+    auto *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
+    if (!p || !p->lock) return;
+    IOLockLock(p->lock);
+    if (p->clocksUp) (void)voteRpmhVideoRails(true);
+    IOLockUnlock(p->lock);
+}
+
 static const bool idleHooks = (gIdleResume = idleResume, gIdleNote = idleNote, true);
 }
 
@@ -189,6 +200,7 @@ static void acerVideoStandby(bool enter)
     auto &s = acer_video::stats;
     using Stats = acer_video::Stats;
     if (enter && acer_video::idleCall) thread_call_cancel_wait(acer_video::idleCall);
+    if (!enter && s.phase == Stats::Running && acer_video::systemSleeping()) acer_video::voteAgain();
     if (enter != (s.phase == Stats::Running)) return;
     if (enter && (!gX1EDisplay || !gX1EDisplay->getProperty("AcerPanel") || !x1e_sleep_enabled())) return;
     auto *p = __atomic_load_n(&x1e_vpu33::gVpuPtr, __ATOMIC_ACQUIRE);
