@@ -46,7 +46,7 @@ clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/acer-sfa14-11/install-mode.sh tools/macos/x1e-powerlog.sh "$out/"
-cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcMode.h tools/acer-sfa14-11/AcerUvcSession.h tools/acer-sfa14-11/AcerUsbIr.h tools/acer-sfa14-11/AcerUsbResume.h tools/acer-sfa14-11/AcerUsbIdle.h tools/acer-sfa14-11/AcerUsbHub.h "$out/"
+cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa14-11/AcerUvc.h tools/acer-sfa14-11/AcerUvcMode.h tools/acer-sfa14-11/AcerUvcSession.h tools/acer-sfa14-11/AcerUsbIr.h tools/acer-sfa14-11/AcerUsbResume.h tools/acer-sfa14-11/AcerUsbIdle.h tools/acer-sfa14-11/AcerUsbHub.h tools/acer-sfa14-11/AcerUsbGate.h "$out/"
 display=tools/stage1-kc/native-display
 clang++ -std=c++17 -pthread "$display/test_idle_refresh.cpp" -o "$out/test-idle-refresh"
 "$out/test-idle-refresh"
@@ -118,6 +118,8 @@ clang++ -std=c++17 tools/acer-sfa14-11/test-usb-ir.cpp -o "$out/test-usb-ir"
 clang++ -std=c++17 tools/acer-sfa14-11/test-usb-resume.cpp -o "$out/test-usb-resume"
 clang++ -std=c++17 tools/acer-sfa14-11/test-usb-hub.cpp -o "$out/test-usb-hub"
 "$out/test-usb-hub"
+clang++ -std=c++17 -O2 tools/acer-sfa14-11/test-usb-gate.cpp -o "$out/test-usb-gate"
+"$out/test-usb-gate"
 clang++ -std=c++17 tools/acer-sfa14-11/test-usb-idle.cpp -o "$out/test-usb-idle"
 "$out/test-usb-idle"
 "$out/test-usb-resume"
