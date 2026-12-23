@@ -241,6 +241,8 @@ For the control, set `profile` to `26C60-control` and repeat both commands with 
 
 ## 7. Deploy and boot
 
+Deployment checks each entry before writing to the ESP. [DarwinBoot](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c) accepts up to 1,023 ASCII bytes including spaces. Run `python3 tools/check-bootargs-len.py` to check ahead of time. The `macos-dp` entry has only 14 bytes left. For APFS growth, append `x1e-apfs-grow=1` to `macos` for one boot and remove it afterward.
+
 ```bash
 sudo tools/deploy-esp.sh
 ```
