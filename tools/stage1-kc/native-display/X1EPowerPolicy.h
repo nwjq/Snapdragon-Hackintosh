@@ -98,7 +98,12 @@ inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current
         return cap;
     // Scale demand with the actual operating point. Re-evaluate the
     // busiest core independently on each 4-core frequency domain.
-    const uint32_t margin = eco ? 135u : 160u;
+    // Much of the time a busy core waits for memory, which a higher clock does
+    // not shorten: scrolling a page takes 15% more CPU time at 1.67 GHz than at
+    // 3.42 GHz. The share of a fast core says little about the clock it needs,
+    // so step down until the load is seen at a moderate clock. Work that does
+    // need more saturates the core there and climbs again below.
+    const uint32_t margin = eco ? 135u : khz[current] > 1500000u ? 110u : 135u;
     const uint64_t need = (uint64_t)khz[current] * peak * margin / 10000u;
     uint32_t level = 0;
     while (level < cap && khz[level] < need)

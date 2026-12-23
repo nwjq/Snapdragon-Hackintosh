@@ -129,6 +129,10 @@ int main()
             }
         }
     }
+    // A page scrolling at 3.42 GHz keeps one core 58% busy, at 1.67 GHz 64%, and settles at a moderate clock.
+    unsigned settled = 12;
+    for (unsigned i = 0; i < 12; ++i) settled = cpuLevel(normal,khz,settled,settled > 5 ? 58 : 64,80,true,false,true,true,true,0);
+    assert(settled <= 5);
     const uint32_t slow[3] = {710, 710, 710}, fast[3] = {710, 3417, 710}, none[3] = {}, one[3] = {0, 80, 0}, full[3] = {0, 90, 0};
     assert(memoryMhz(normal, slow, none, false, false, false, false) == 547);
     assert(memoryMhz(normal, fast, one, false, false, false, false) == 2092);
