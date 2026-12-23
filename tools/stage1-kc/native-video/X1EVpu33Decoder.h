@@ -1260,7 +1260,15 @@ static inline int apiDecPoll(uint32_t slot, DecFrameEvent &out, uint32_t timeout
 {
     initLock();
     IOLockLock(gVpu.lock);
-    int rc = decPollEventLocked(slot, out, timeoutMs);
+    // The lock is open while it waits, and the processor may rest: a 4K picture takes about 4 ms.
+    static uint8_t wait;
+    const uint64_t deadline = nowUs() + uint64_t(timeoutMs) * 1000ULL;
+    int rc;
+    while (!(rc = decPollEventLocked(slot, out, 0u)) && nowUs() < deadline) {
+        uint64_t until = 0;
+        clock_interval_to_deadline(200u, kMicrosecondScale, &until);
+        IOLockSleepDeadline(gVpu.lock, &wait, __OSAbsoluteTime(until), THREAD_UNINT);
+    }
     systemError = decSystemErrorLocked(rc);
     IOLockUnlock(gVpu.lock);
     return rc;

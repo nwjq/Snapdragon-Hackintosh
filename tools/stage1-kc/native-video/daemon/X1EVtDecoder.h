@@ -1248,7 +1248,7 @@ private:
                 // collect. decSubmit pumps pending firmware messages on resume.
                 if (frames.empty()) {
                     cv.wait(lk, [&] { return stopping || faulted || finishWanted || !frames.empty(); });
-                } else {
+                } else if (!haveSubmitted) {   // the poll has waited otherwise
                     cv.wait_for(lk, std::chrono::milliseconds(1));
                 }
             }
