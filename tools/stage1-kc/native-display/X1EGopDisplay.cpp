@@ -876,6 +876,7 @@ private:
         IOMemoryMap *map;
         uint64_t used;
     };
+    void panelFrame();           // a new frame
     static constexpr unsigned kSurfaceMaps = 4;
     SurfaceMap fSurfaceMaps[kSurfaceMaps];
     uint64_t fSurfaceMapClock;
@@ -1035,7 +1036,7 @@ static int x1eIdleRefreshSysctl(struct sysctl_oid *oidp, void *, int, struct sys
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_idle_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eIdleRefreshSysctl, "I", "Halve the panel rate while the picture is still (0 off, 1 on; reads 2 while halved)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_idle_refresh_count, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
-            &gX1EIdleRefresh.entries, 0, sysctl_handle_int, "IU", "Times the panel rate was halved");
+            &gX1EIdleRefresh.entries, 0, sysctl_handle_int, "IU", "Times the panel rate was lowered");
 static int x1ePanelPhaseSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     XnuDisplay *display = gX1EDisplay;
@@ -5844,12 +5845,10 @@ void XnuDisplay::scheduleNextVBL()
     if (fDpuMilliHz)
         nanoseconds_to_absolutetime(1000000000000ULL / fDpuMilliHz, &panelPeriod);
     if (!fPanel && period && gX1EIdleRefresh.slow() && fDpuMdp && fDpuVTotal) {
-        // Half rate: one tick a scan, at the same place after the latch.
-        const uint32_t scan = 2u * fDpuVTotal, line = fDpuMdp[(fDpuIntfOff + 0xb0u) / 4u] % scan; // LINE_COUNT
-        uint32_t lines = scan - line + 16u;
-        if (lines < scan / 4u)
-            lines += scan;
-        fVBLDue = now + panelPeriod * lines / fDpuVTotal;
+        // One tick a scan, at the same place after the latch. More while the picture changes.
+        const unsigned tenths = gX1EIdleRefresh.rate();
+        fVBLDue = now + panelPeriod * x1e_display::IdleRefresh::toTick(fDpuMdp[(fDpuIntfOff + 0xb0u) / 4u], fDpuVTotal,
+            tenths ? tenths : 10u, gX1EIdleRefresh.paced(x1eUptimeMs())) / fDpuVTotal; // LINE_COUNT
     } else if (period && (!fVBLDue || now >= fVBLDue) && dpuNextVBL(now, panelPeriod, &locked)) {
         fVBLDue = locked;   // the panel's own blanking, so the grid never drifts against the scanout
     } else if (!period) {
@@ -6302,7 +6301,7 @@ IOReturn XnuDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsign
         logged = true;
         IOLog("XnuDisplay: swap_submit() called (client=%p)\n", client);
     }
-    panelActive();
+    panelFrame();
     if (rec)
     {
 #ifdef X1E_IOMFB_26C60
@@ -10154,10 +10153,10 @@ struct X1EPanelPeriod {
     void lock() { IOLockLock(ctl); }
     void unlock() { IOLockUnlock(ctl); }
     bool allowed() const { return ready && !__atomic_load_n(&gX1EPanelSlewing, __ATOMIC_SEQ_CST); }
-    void period(unsigned scans)
+    void period(unsigned tenths)
     {
         const uint32_t line = mdp[(intf + kIntfHsyncCtl) / 4u] >> 16;
-        mdp[(intf + kIntfVsyncPeriodF0) / 4u] = line * lines * scans;
+        mdp[(intf + kIntfVsyncPeriodF0) / 4u] = line * (lines * tenths / 10u);
         mdp[(0x15000u + 0x110u) / 4u] = 1u << ((intf - 0x34000u) >> 12);
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[(0x15000u + 0x18u) / 4u] = 1u << 31;
@@ -10173,7 +10172,20 @@ void XnuDisplay::panelActive()
     gX1EIdleRefresh.active(hw, x1eUptimeMs());
 }
 
-// Every tick. Only at 120 Hz: half of it is a rate the panel has as a mode of its own.
+void XnuDisplay::panelFrame()
+{
+    if (fPanel || !fDpuCtlLock || !fDpuMdp || fDpuIntfOff < 0x34000u)
+        return;
+    X1EPanelPeriod hw{fDpuCtlLock, fDpuMdp, fDpuIntfOff, fDpuVTotal, true};
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const X1EPlatformShared *shared = x1ePlatformShared();
+    uint64_t input = 0;
+    absolutetime_to_nanoseconds(shared ? __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_RELAXED) : 0ULL, &input);
+    [[maybe_unused]] const uint64_t ticks = gX1EIdleRefresh.frame(hw, ns / 1000ULL, input && input + 160000000ULL > ns);
+}
+
+// Every tick. Only at 120 Hz: the slower rates are within the range the panel states.
 void XnuDisplay::panelStill_gated()
 {
     if (fPanel || !__atomic_load_n(&gX1EIdleRefreshOn, __ATOMIC_SEQ_CST) || !fDpuCtlLock || !fDpuVsyncActive || !fDpuMdp ||
@@ -10190,7 +10202,7 @@ void XnuDisplay::keepPanelPhase_gated()
     uint32_t at = 0;
     if (want < 0 || fRefreshHz != 120u || gX1EPanelSlewFailures >= 3u || gX1EPanelSlewing || dpuRateSwitching() || !panelPhase(&at))
         return;
-    if (gX1EIdleRefresh.slow())   // every second latch is where it was
+    if (gX1EIdleRefresh.slow())   // its latches are elsewhere
         return;
     const uint32_t period = 1000000u / fRefreshHz, off = (at + period - static_cast<uint32_t>(want)) % period;
     if (off < 150u || off > period - 150u)
