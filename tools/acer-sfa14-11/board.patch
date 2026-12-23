@@ -380,10 +380,11 @@
      const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
          !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
          gX1EDpConnectors.candidate() == link->portIndex &&
-@@ -4638,6 +4728,67 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+@@ -4885,6 +4985,68 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
      }
  }
  
++#include "AcerRetimer.h"
 +#include "AcerEc.h"
 +#include "AcerVideoSleep.h"
 +#include "AcerDspSleep.h"
@@ -635,13 +636,14 @@
      }
      __builtin_arm_dsb(0xf);
      unsigned useGpu = 0;   // bare-metal GOP scanout: no virtio-gpu
-@@ -5119,6 +5327,9 @@ bool XnuDisplay::start(IOService *provider)
+@@ -5383,6 +5604,10 @@ bool XnuDisplay::start(IOService *provider)
      // On bare-metal GOP scanout, omit CursorPlane so WindowServer composites the cursor into the main surface.
      if (useGpu)
          setProperty("CursorPlane", 1ULL, 32);
 +    // Superclass startup can create X1EBacklight synchronously. It must
 +    // see the PWM range before it publishes display parameters.
 +    acer_pwm::start(this);
++    acer_retimer::install();
      if (!IOMobileFramebufferLegacy::start(provider)) {
          IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
          stopCopies();

@@ -21,6 +21,9 @@ static bool needed(const x1e_batt::UcsiSession &ucsi, unsigned port)
     // Without a settled state of the connectors keep everything on.
     if (ucsi.step != x1e_batt::UcsiSession::Idle || !ucsi.numConn) return true;
     if (port >= ucsi.numConn) return false; // no connector, the display half works on its own
+    // A display counts even if the connector status lags behind the alternate mode.
+    const auto *pan = x1eTypecState();
+    if (pan && pan->ports[port].valid && pan->ports[port].mux >= 2u) return true;
     return ucsi.conn[port].connected && ucsi.conn[port].partnerType != kPartnerDfp;
 }
 
@@ -49,6 +52,7 @@ static void set(unsigned index, bool on)
         wr(kStart, rd(kStart) & ~kSerdesAndPcs);
         wr(kPower, rd(kPower) & ~1u);
     } else {
+        if (x1e_typec_dp::gRetimerPower) x1e_typec_dp::gRetimerPower(index, true);
         clocks(index, true);
         wr(kPower, rd(kPower) | 1u);
         wr(kReset, rd(kReset) & ~1u);
@@ -60,7 +64,10 @@ static void set(unsigned index, bool on)
         if (port.held) __atomic_load_n(&x1ePlatformShared()->usbSocketHoldFn, __ATOMIC_ACQUIRE)(index, 2);
     }
     port.off = !on;
-    if (!on) clocks(index, false);
+    if (!on) {
+        clocks(index, false);
+        if (x1e_typec_dp::gRetimerPower) x1e_typec_dp::gRetimerPower(index, false);
+    }
     IOLog("[x1e-power] USB-C %u SuperSpeed PHY %s%s\n", index, on ? "on" : "off", port.bad ? ", not ready" : "");
 }
 

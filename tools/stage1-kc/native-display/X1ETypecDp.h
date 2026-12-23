@@ -2493,6 +2493,9 @@ static inline int ctrlDiagLocked(Dp0State *st, const PanPortInfo &p0)
     return (dRc != 0 && d.gatedOff) ? dRc : 0;
 }
 
+// Boards that can cut the supplies of an unused retimer. Turning on waits until it answers.
+static void (*gRetimerPower)(uint32_t port, bool on) = nullptr;
+
 static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly, bool restore = false)
 {
     if (p0.fixed) {
@@ -2507,6 +2510,7 @@ static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readO
         snprintf(st->status, sizeof(st->status), "ctrl=2 err=no_pan (enable debug.x1e_typec_pan=1 first)");
         return EINVAL;
     }
+    if (!readOnly && gRetimerPower) gRetimerPower(st->portIndex, true);
     volatile uint8_t *gcc = nullptr;
     IOMemoryMap *mGcc = mapPhys(kGccPhysBase, kGccPhysSize, &gcc);
     if (!mGcc) {
