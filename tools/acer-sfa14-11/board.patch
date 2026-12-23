@@ -55,7 +55,7 @@
      uint32_t fTimingCount;
      uint32_t fTimingHz[kMaxTimings];
      // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
-@@ -467,9 +493,26 @@ private:
+@@ -469,9 +497,33 @@ private:
      void publishCursorDiag();
  public:
      void cursorKnobChanged();
@@ -82,6 +82,13 @@
 +        }, reinterpret_cast<void *>(static_cast<uintptr_t>(hz)));
 +    }
 +    int dpuHighHzState() const { return __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE); }
++    void runQueuedDpuHighHzSwitch()
++    {
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        const int next = __atomic_exchange_n(&fDpuHighHzNext, 0, __ATOMIC_SEQ_CST);
++        if (next && dpuHighHzState() != (next == 120 ? 2 : 0))
++            (void)triggerDpuHighHzSwitch(next == 120);
++    }
      void setDpuUbwcMode(int mode);
      int runDpu10BitSelfTest(int mode);
      IOReturn triggerTracePublish(int mode);
@@ -93,7 +100,7 @@
      bool fStripeB3A8 = false;
      bool fStripeStop = false;
      uint32_t fStripeGen = 0;
-@@ -816,12 +860,9 @@ private:
+@@ -818,12 +871,10 @@ private:
      uint32_t fDpuVStart = 0;        // first active line (INTF_DISPLAY_V_START_F0 / hsync period)
      uint32_t fDpuMilliHz = 0;       // panel refresh measured from INTF_FRAME_COUNT, in mHz
      IOLock *fDpuCtlLock = nullptr;  // leaf lock guarding CTL_0 (0x15000) writes
@@ -105,6 +112,7 @@
 -    thread_call_t fDpu90HzCall = nullptr;
 +    uint32_t fAcer120Hz = 0; // acer-120hz=1 enables manual switching only
 +    volatile int fDpuHighHzState = 0; // 0=60Hz, 1=switching, 2=120Hz active, -1=reverted/locked
++    volatile int fDpuHighHzNext = 0;  // rate asked for during a switch, 0 none
 +    thread_call_t fDpuHighHzCall = nullptr;
      IOCommandGate *fDpuRefreshGate = nullptr;
      uint32_t fDpuRateWinStartFrame = 0;
@@ -503,7 +511,7 @@
          uint32_t typecPan = 0;
          PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
          if (typecPan > 3u) typecPan = 2u;
-@@ -4918,14 +5094,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+@@ -5100,14 +5286,16 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
          IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
      }
      gX1ECursorSysctlsRegistered = true;
@@ -515,9 +523,12 @@
 +static void x1eDpuHighHzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
  {
      auto *display = static_cast<XnuDisplay *>(p0);
-     if (display)
+-    if (display)
 -        display->runDpu90HzSwitchAsync(reinterpret_cast<uintptr_t>(p1) != 0);
++    if (display) {
 +        display->runDpuHighHzSwitchAsync(reinterpret_cast<uintptr_t>(p1) != 0);
++        display->runQueuedDpuHighHzSwitch();
++    }
  }
  
  #include "X1EExternalDisplay.h"
@@ -1128,7 +1139,7 @@
  }
  
  // G5-1: Read-only dump of DPU INTF_5 and eDP controller (0x0AEA0000) timing/MSA registers (zero MMIO writes).
-@@ -7895,18 +8305,18 @@ void XnuDisplay::dumpDpuEdpTimingReadOnly()
+@@ -8099,18 +8522,25 @@ void XnuDisplay::dumpDpuEdpTimingReadOnly()
      setProperty("X1EG51TimingDump", prop);
  }
  
@@ -1139,10 +1150,19 @@
 +    if (!fAcer120Hz || !fDpuVsyncActive || !fDpuMdp || !fDpuHighHzCall)
          return false;
 -    int expected = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
-+    int expected = __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE);
-     if (expected == 1)
-         return false;
+-    if (expected == 1)
+-        return false;
 -    if (to90 && expected == -1)
++    int expected = __atomic_load_n(&fDpuHighHzState, __ATOMIC_SEQ_CST);
++    if (expected == 1) {
++        // WindowServer aborts when a mode is refused, so the running switch takes this one along when it is done.
++        __atomic_store_n(&fDpuHighHzNext, toHigh ? 120 : 60, __ATOMIC_SEQ_CST);
++        expected = __atomic_load_n(&fDpuHighHzState, __ATOMIC_SEQ_CST);
++        if (expected == 1 || !__atomic_exchange_n(&fDpuHighHzNext, 0, __ATOMIC_SEQ_CST))
++            return true;
++        if (expected == (toHigh ? 2 : 0))
++            return true;
++    }
 +    if (toHigh && expected == -1)
          return false; // locked at 60 Hz after auto-revert this boot
 -    if (!__atomic_compare_exchange_n(&fDpu90HzState, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -1680,7 +1700,7 @@
      uint32_t hz = fTimingHz[timingID - kTimingID];
      if (fPanel) {
          if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) return kIOReturnNotReady;
-@@ -10724,16 +11218,16 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
+@@ -10971,16 +11500,16 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
              const IOReturn result = switchExternalRate(hz);
              if (result != kIOReturnSuccess) return result;
          }
@@ -1696,7 +1716,7 @@
 +            return kIOReturnNotReady;
          }
 -        const bool needSwitch = (hz == 90u && curState != 2) || (hz == 60u && curState == 2);
-+        const bool needSwitch = (hz == 120u && curState != 2) || (hz == 60u && curState == 2);
++        const bool needSwitch = (hz == 120u && curState != 2) || (hz == 60u && curState >= 1);
          if (needSwitch) {
              IOLog("[x1e-g5-6] set_digital_out_mode(%u Hz, timing %u) triggering hardware switch\n", hz, timingID);
 -            triggerDpu90HzSwitch(hz == 90u);
