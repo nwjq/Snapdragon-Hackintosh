@@ -216,6 +216,22 @@ struct VideoRate {
         return true;
     }
 };
+// Clock of the video core in MHz, operating points of the chip. It puts through 5 pixels a clock. These leave it idle for two
+// thirds of the time, as Safari only sends a frame once it has the one before.
+struct VideoClock {
+    static constexpr uint32_t top = 481;
+    uint32_t mhz = top, sessions = 0, lower = 0;
+    // With each new value of VideoRate. A new stream starts at the top, and the clock falls after a second of less.
+    uint32_t step(uint32_t mpps, uint32_t open, bool encode)
+    {
+        const uint32_t want = encode || open != sessions || mpps > 550 ? top : mpps > 260 ? 366 : 192;
+        sessions = open;
+        if (want >= mhz) lower = 0;
+        else if (++lower < 2) return mhz;
+        lower = 0;
+        return mhz = want;
+    }
+};
 // What to provide for: nothing once no frame has come for a second, as with a paused video.
 inline uint32_t videoLoad(uint32_t sessions, uint32_t mpps, uint64_t sinceFrameNs)
 {

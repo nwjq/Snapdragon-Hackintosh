@@ -332,18 +332,23 @@ static inline void vpuSyncBwFloor(bool &flag, bool want)
     }
 }
 
+static void setCoreClock(uint32_t mhz);
+
 // With the engine's lock held.
-static inline void vpuNoteFrame(uint32_t width, uint32_t height)
+static inline void vpuNoteFrame(uint32_t width, uint32_t height, bool encode = false)
 {
     static x1e_power::VideoRate rate;
+    static x1e_power::VideoClock clock;
     X1EPlatformShared *shared = x1ePlatformShared();
     if (!shared) return;
     const uint64_t now = mach_absolute_time();
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(now, &ns);
     uint32_t mpps = 0;
-    if (rate.frame(ns, static_cast<uint64_t>(width) * height, &mpps))
+    if (rate.frame(ns, static_cast<uint64_t>(width) * height, &mpps)) {
         __atomic_store_n(&shared->videoMpps, mpps, __ATOMIC_RELAXED);
+        setCoreClock(clock.step(mpps, __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED), encode));
+    }
     __atomic_store_n(&shared->videoFrameAbs, now, __ATOMIC_RELAXED);
 }
 
@@ -974,6 +979,32 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
              gVpu.vcc.rd32(kVccMvs0cCbcr), gVpu.vcc.rd32(kVccMvs0Cbcr), rawMask);
     IOLog("[x1e-vpu33] %s\n", gVpu.detail);
     return true;
+}
+
+// Changes the running PLL without a pause for the decoder, as Linux does with this type (Lucid Evo): new divider, then latch.
+static void setCoreClock(uint32_t mhz)
+{
+    static bool refused;
+    if (refused || !gVpu.clocksUp || !gVpu.vcc.va || mhz == gVpu.mvs0Mhz) return;
+    const uint32_t hz = mhz >= 481u ? kMaxOppPllHz : mhz >= 366u ? kMidOppPllHz : kBootOppPllHz, xo = 19200000u;
+    const uint32_t mode = kVccPll0 + kPllMode, latch = 1u << 14, taken = 1u << 13, locked = 1u << 31;
+    gVpu.vcc.upd32(kVccPll0 + kPllLVal, 0xffffu, hz / xo);
+    gVpu.vcc.wr32(kVccPll0 + kPllAlpha, static_cast<uint32_t>((static_cast<uint64_t>(hz % xo) << 16) / xo));
+    gVpu.vcc.upd32(mode, latch, latch);
+    IODelay(1);
+    const uint32_t got = gVpu.vcc.rd32(mode);
+    gVpu.vcc.upd32(mode, latch, 0u);
+    bool ok = got & taken;
+    for (unsigned i = 0; ok && !(gVpu.vcc.rd32(mode) & locked); ++i) {
+        IODelay(1);
+        ok = i < 200u;
+    }
+    if (ok) {
+        gVpu.mvs0Mhz = mhz;
+    } else {
+        refused = true;
+        IOLog("[x1e-vpu33] clock change to %u MHz not taken, mode %#x. No more changes\n", mhz, got);
+    }
 }
 
 static bool bringUpClocksWithFallback()
@@ -2427,7 +2458,7 @@ static int encodeFrameLocked(uint32_t slot, const uint8_t *ySrc, uint32_t yStrid
     outPicType = picType;
     s.framesOut++;
     __atomic_add_fetch(&gVpu.encFrames, 1ULL, __ATOMIC_RELAXED);
-    vpuNoteFrame(s.width, 2u * s.height); // also read as references of the next
+    vpuNoteFrame(s.width, 2u * s.height, true); // also read as references of the next
     __atomic_add_fetch(&gVpu.encTotalUs, elapsedUs, __ATOMIC_RELAXED);
     gVpu.lastEncUs  = outUs;
     gVpu.lastEncSz  = dataSz;

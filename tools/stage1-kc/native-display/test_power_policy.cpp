@@ -153,6 +153,11 @@ int main()
                memoryMhz(normal, clock, used, bits & 1, bits & 2, bits & 4 ? 600 : 0, bits & 8));
     }
     assert(gpuLoad(50, 550, 1250) == 22 && gpuLoad(50, 1250, 1250) == 50 && gpuLoad(50, 550, 0) == 50);
+    VideoClock video; // a stream starts at the top, 1080p25 then goes to the lowest clock, 4K60 to the middle one, 4K120 stays
+    assert(video.step(52, 1, false) == 481 && video.step(52, 1, false) == 481 && video.step(52, 1, false) == 192);
+    assert(video.step(500, 1, false) == 366 && video.step(995, 1, false) == 481 && video.step(995, 1, false) == 481);
+    assert(video.step(500, 1, false) == 481 && video.step(500, 1, false) == 366 && video.step(52, 1, false) == 366);
+    assert(video.step(52, 1, false) == 192 && video.step(52, 2, false) == 481 && video.step(52, 2, true) == 481);
     MemoryHold hold;
     assert(hold.step(547, 0) == 547 && hold.step(4224, 8 * ms) == 4224);
     for (int i = 0; i < 3; ++i) assert(hold.step(547, 16 * ms) == 4224);
