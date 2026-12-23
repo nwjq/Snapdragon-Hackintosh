@@ -28,6 +28,7 @@ AWDL_UNIT = "src/nw_awdl_bridge.c"
 MAINLINE_UNIT = "src/nw_mainline.c"
 WMI_UNIT = "ath12k:wmi.c"
 MAC_UNIT = "ath12k:mac.c"
+GROUP_RX_UNIT = "ath12k:wifi7/dp_rx.c"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 STANDBY = Path(__file__).with_name("acer-standby.c")
 
@@ -156,16 +157,47 @@ def station_dtim_source(source):
 """)
 
 
+def group_peer_source(source):
+    # With power save on the WCN7850 reports most group frames with peer id 0. No peer is found, the frame counts as
+    # unprotected and mac80211 drops it, so ARP requests and Bonjour queries go missing. Fall back to the transmitter's
+    # address. Whether the frame is decrypted still comes from the hardware alone.
+    text = source.read_text()
+    old = "\tpeer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);\n\tif (peer) {\n\t\t/* resetting mcbc bit"
+    if text.count(old) != 1:
+        raise ValueError("unexpected ath12k group receive")
+    return text.replace(old, """	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
+	if (!peer && rxcb->is_mcbc && rx_info->decap_type == DP_RX_DECAP_TYPE_NATIVE_WIFI &&
+	    msdu->len >= sizeof(struct ieee80211_hdr_3addr)) {
+		struct ath12k_dp *dp = dp_pdev->dp;
+		struct ath12k_dp_link_peer *link_peer;
+
+		hdr = (struct ieee80211_hdr *)msdu->data;
+		spin_lock_bh(&dp->dp_lock);
+		link_peer = ath12k_dp_link_peer_find_by_addr(dp, hdr->addr2);
+		if (link_peer && link_peer->dp_peer) {
+			peer = link_peer->dp_peer;
+			rxcb->peer_id = link_peer->peer_id;
+			rx_info->peer_id = link_peer->peer_id;
+		}
+		spin_unlock_bh(&dp->dp_lock);
+	}
+	if (peer) {
+		/* resetting mcbc bit""")
+
+
 def compile_one(j):
     source, dest, extra = j
     unit = [str(source)]
     contents = None
-    if source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / "out/ath12k-src/wmi.c", SRC / "out/ath12k-src/mac.c"):
+    if source in (SRC / AWDL_UNIT, SRC / MAINLINE_UNIT, SRC / "out/ath12k-src/wmi.c", SRC / "out/ath12k-src/mac.c",
+                  SRC / "out/ath12k-src/wifi7/dp_rx.c"):
         try:
             if source == SRC / MAINLINE_UNIT:
                 contents = wake_scan_source(source)
             elif source == SRC / "out/ath12k-src/mac.c":
                 contents = station_dtim_source(source)
+            elif source == SRC / "out/ath12k-src/wifi7/dp_rx.c":
+                contents = group_peer_source(source)
             else:
                 contents = patched_bridge(source) if source == SRC / AWDL_UNIT else scan_priority_source(source)
         except ValueError as error:
@@ -281,7 +313,7 @@ def build(incremental):
     objects = [str(dest) for _, dest, _ in jobs]
     if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
         if all(dest.is_file() or source == SRC / AWDL_UNIT for source, dest, _ in jobs):
-            return refresh_unit(AWDL_UNIT) or refresh_unit(WMI_UNIT) or refresh_unit(MAC_UNIT) or refresh_unit(MAINLINE_UNIT)
+            return any(refresh_unit(unit) for unit in (AWDL_UNIT, WMI_UNIT, MAC_UNIT, GROUP_RX_UNIT, MAINLINE_UNIT))
     patch_bhie_hooks()
     patch_reg_freq_range()
     patch_dp_peer_id_zero()
