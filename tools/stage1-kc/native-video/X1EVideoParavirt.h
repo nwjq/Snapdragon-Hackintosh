@@ -1685,6 +1685,7 @@ public:
         /* WebKit's GPU profile opens this service only when the kernel reports a virtual device. Grant that one
          * process by signing identifier; web content stays sandboxed and the host client still needs admin. */
         setProperty("NativeSandboxGrantIdentity", "com.apple.WebKit.GPU");
+        setProperty("NativeSandboxGrantDeveloper", "EQHXZ8M8AV.com.google.Chrome.helper");   // Chrome's GPU process, not its renderers
         registerService(kIOServiceSynchronous);
         IOLog("X1EVideoParavirt: AppleVideoToolboxParavirtualizationDriver published\n");
         return true;
