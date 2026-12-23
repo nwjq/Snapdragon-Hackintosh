@@ -2777,7 +2777,7 @@
                data[0], data[1], data[2], result);
      }
  
-@@ -1031,6 +1471,150 @@ public:
+@@ -1031,6 +1471,165 @@ public:
  static_assert(sizeof(IOUSBHostDevice) == 336u, "USB host device layout");
  OSDefineMetaClassAndStructors(X1EUsbTouchDevice, IOUSBHostDevice)
  
@@ -2824,6 +2824,21 @@
 +
 +    static bool isHub(IOUSBHostDevice *device) { return usbProperty(device, "bDeviceClass") == 9u; }
 +
++    // A browser keeps every USB device open for WebUSB as long as it runs, without using any. A driver or an application
++    // that works with the reader opens one of its interfaces. Plain requests to the device wake the chip first.
++    static bool inUse(IOUSBHostDevice *device)
++    {
++        bool used = false;
++        OSIterator *it = device->getClientIterator();
++        while (OSObject *o = it ? it->getNextObject() : nullptr) {
++            auto *client = OSDynamicCast(IOService, o);
++            used |= client && client->metaCast("IOUSBHostInterface") && client->isOpen();
++        }
++        used |= !it || !it->isValid();
++        OSSafeReleaseNULL(it);
++        return used;
++    }
++
 +    // Only the hub itself (Genesys 05e3) and the fingerprint reader (3274:9003), which has no driver yet.
 +    bool unused()
 +    {
@@ -2835,7 +2850,7 @@
 +            if (device->isInactive()) return false;
 +            if (isHub(device) && root && (bench || usbProperty(device, "idVendor") == 0x05e3u)) { ++roots; continue; }
 +            if (bench) continue;
-+            if (usbProperty(device, "idVendor") != 0x3274u || usbProperty(device, "idProduct") != 0x9003u || device->isOpen())
++            if (usbProperty(device, "idVendor") != 0x3274u || usbProperty(device, "idProduct") != 0x9003u || inUse(device))
 +                return false;
 +        }
 +        return found.all && roots && found.location[0] >> 20 == 0x041u + lane;
@@ -2928,7 +2943,7 @@
  class X1EUsbTouchNative : public IOHIDDevice {
      OSDeclareDefaultStructors(X1EUsbTouchNative)
  
-@@ -1279,12 +1863,31 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_touch_test, CTLTYPE_INT | CTLFLAG_RW
+@@ -1279,12 +1878,31 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_touch_test, CTLTYPE_INT | CTLFLAG_RW
  class X1EUsbXhci : public AppleUSBXHCI {
      OSDeclareDefaultStructors(X1EUsbXhci)
  
@@ -2961,7 +2976,7 @@
              if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
          }
          return AppleUSBXHCI::opaque299_226219(speed, address, flags);
-@@ -1314,14 +1917,37 @@ public:
+@@ -1314,14 +1932,37 @@ public:
      // Slot 418: pass-through 32-bit read
      uint32_t regRead32(uint64_t base, uint32_t offset) override
      {
@@ -3000,7 +3015,7 @@
          uint32_t lo = r[offset / 4u];
          uint32_t hi = r[(offset + 4u) / 4u];
          uint64_t val = (uint64_t)lo | ((uint64_t)hi << 32);
-@@ -1335,15 +1961,40 @@ public:
+@@ -1335,15 +1976,40 @@ public:
      // Slot 420: intercept 32-bit register writes to prevent DWC3 U3 suspend dead-end
      void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
      {
@@ -3046,7 +3061,7 @@
                  value &= ~((1u << 16) | (0xfu << 5));
              }
              uint32_t n = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
-@@ -1360,7 +2011,32 @@ public:
+@@ -1360,7 +2026,32 @@ public:
      // Slot 421: split 64-bit write (high half first: DWC3 write-64-hi-lo-quirk)
      void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override
      {
@@ -3079,7 +3094,7 @@
          r[(offset + 4u) / 4u] = static_cast<uint32_t>(value >> 32);
          __asm__ volatile("dsb sy" ::: "memory");
          r[offset / 4u] = static_cast<uint32_t>(value & 0xffffffffu);
-@@ -1388,6 +2064,31 @@ private:
+@@ -1388,6 +2079,31 @@ private:
  };
  OSDefineMetaClassAndStructors(X1EUsbManager, IOService)
  
@@ -3111,7 +3126,7 @@
  void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
  {
      X1EUsbManager *self = static_cast<X1EUsbManager *>(arg);
-@@ -1396,8 +2097,13 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
+@@ -1396,8 +2112,13 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
      static bool registered = false;
      if (!registered) {
          registered = true;
@@ -3125,7 +3140,7 @@
      }
      for (int i = 0; i < 3; i++) {
          IOSleep(delaysSec[i] * 1000u);
-@@ -1409,6 +2115,10 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
+@@ -1409,6 +2130,10 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
  #endif
          self->logUsbDiagnostics(tags[i]);
      }
@@ -3136,7 +3151,7 @@
      self->release();
  }
  
-@@ -1419,6 +2129,9 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+@@ -1419,6 +2144,9 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
  
      // 1. Live xHCI controller state (USBCMD, USBSTS, DCBAAP, PORTSC)
      for (const auto &desc : kControllers) {
@@ -3146,7 +3161,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kXhciWindowBytes, kIODirectionInOut);
          if (!md) continue;
          IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
-@@ -1526,6 +2239,22 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
+@@ -1526,6 +2254,22 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                        pid ? pid->unsigned32BitValue() : 0u,
                        prod ? prod->getCStringNoCopy() : "?",
                        e->getName());
@@ -3169,7 +3184,7 @@
                  usbCount++;
              }
              it->release();
-@@ -1561,11 +2290,16 @@ bool X1EUsbManager::start(IOService *provider)
+@@ -1561,11 +2305,16 @@ bool X1EUsbManager::start(IOService *provider)
      if (!IOService::start(provider))
          return false;
  
@@ -3186,7 +3201,7 @@
          const char *classes[] = {"IOUSBHostDevice", "IOHIDDevice", "IOHIDEventService"};
          for (const char *name : classes) {
              if (auto *match = IOService::serviceMatching(name)) {
-@@ -1579,15 +2313,16 @@ bool X1EUsbManager::start(IOService *provider)
+@@ -1579,15 +2328,16 @@ bool X1EUsbManager::start(IOService *provider)
      PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
      IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
  
@@ -3206,7 +3221,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
          if (!md) {
              IOLog("[x1e-usb] %s @ %#llx: IOMemoryDescriptor failed\n", desc.name, (unsigned long long)desc.phys);
-@@ -1668,6 +2403,15 @@ bool X1EUsbManager::start(IOService *provider)
+@@ -1668,6 +2418,15 @@ bool X1EUsbManager::start(IOService *provider)
                  }
                  IOLog("[x1e-usb]   %s halted for handoff: sts=%#x\n", desc.name, mmioRead32(base, capLen + 0x04u));
              }
@@ -3222,7 +3237,7 @@
              validMask[idx] = true;
              connectedMask[idx] = hasConnectedPort;
              validSids[validCount++] = desc.smmuSid;
-@@ -1678,7 +2422,22 @@ bool X1EUsbManager::start(IOService *provider)
+@@ -1678,7 +2437,22 @@ bool X1EUsbManager::start(IOService *provider)
  
      // Pass 2: enable Stage-1 Write-Back Inner-Shareable identity SMMU context for all halted USB controllers
      if (enableHost && enableSmmu && validCount > 0) {
@@ -3246,7 +3261,7 @@
      }
  
      // Pass 2.5: optional raw xHCI probe (default off now that hardware+SMMU are verified)
-@@ -1693,11 +2452,13 @@ bool X1EUsbManager::start(IOService *provider)
+@@ -1693,11 +2467,13 @@ bool X1EUsbManager::start(IOService *provider)
          }
      }
  
