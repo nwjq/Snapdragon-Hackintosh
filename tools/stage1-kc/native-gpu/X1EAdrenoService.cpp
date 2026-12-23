@@ -540,12 +540,12 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param2)));
             return kIOReturnSuccess;
         }
-        if (functionName->isEqualTo("X1EGpuSurfaceFence")) {   // 4.51: param1 = firstPa, param2 = X1ESurfaceFenceReply*
+        if (functionName->isEqualTo("X1EGpuSurfaceFence")) {   // 4.51: param1 = firstPa, param2 = X1ESurfaceFenceReply*, param3 = 1 if not for a new drawing
             if (!param2) return kIOReturnBadArgument;
             // The display queries once per scanout, then waits on up to two
             // rings and a later submission. Fence waits aren't new frames.
             __atomic_fetch_add(&gScanQueries, 1ULL, __ATOMIC_RELAXED);
-            x1eGmuNotifySwap();
+            if (!param3) x1eGmuNotifySwap();
             auto *reply = static_cast<x1e_gpu::X1ESurfaceFenceReply *>(param2);
             if (gScanLock) {
                 IOSimpleLockLock(gScanLock);

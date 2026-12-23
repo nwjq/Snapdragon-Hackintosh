@@ -69,6 +69,8 @@ clang++ -std=c++17 tools/stage1-kc/native-video/test_dec_slots.cpp -o "$out/test
 "$out/test-dec-slots"
 clang++ -std=c++17 tools/stage1-kc/native-nvme/test_nvme_prp.cpp -o "$out/test-nvme-prp"
 "$out/test-nvme-prp"
+clang++ -std=c++17 "$display/test_dpu_video.cpp" -o "$out/test-dpu-video"
+"$out/test-dpu-video"
 clang -c tools/stage1-kc/native-video/X1EVpu33Hfi.c -o "$out/test-hfi.o"
 clang++ -std=c++17 tools/acer-sfa14-11/test-video-sleep.cpp "$out/test-hfi.o" -o "$out/test-video-sleep"
 "$out/test-video-sleep"

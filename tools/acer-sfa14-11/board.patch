@@ -940,14 +940,16 @@
          if (!fFrames++ && !fPanel)
              PE_initialize_console(nullptr, kPEDisableScreen);
          uint64_t now = mach_absolute_time(), gap = 0;
-@@ -7358,8 +7716,8 @@ void XnuDisplay::copyLoop()
+@@ -7448,8 +7816,10 @@ void XnuDisplay::copyLoop()
                  preUbwc.matched = false;
              }
          };
 -        if (preUbwc.matched && (!preUbwc.firstPa || preUbwc.width != fVideo.v_width ||
 -                               preUbwc.height != fVideo.v_height || !preUbwc.totalBytes ||
++        // Surface IDs are used again: a copy of another size is what the ID's former surface left.
 +        if (preUbwc.matched && (!preUbwc.firstPa || !acerFrame(preUbwc.width, preUbwc.height) ||
-+                               !preUbwc.totalBytes ||
++                               preUbwc.width != ioSurfaceWidth(surface) ||
++                               preUbwc.height != ioSurfaceHeight(surface) || !preUbwc.totalBytes ||
                                 preUbwc.totalBytes > kDpuSmmuSlotBytes))
              releasePreUbwc();
          if (fGpu.ready()) {
@@ -1139,7 +1141,7 @@
  }
  
  // G5-1: Read-only dump of DPU INTF_5 and eDP controller (0x0AEA0000) timing/MSA registers (zero MMIO writes).
-@@ -8099,18 +8522,25 @@ void XnuDisplay::dumpDpuEdpTimingReadOnly()
+@@ -8189,18 +8614,25 @@ void XnuDisplay::dumpDpuEdpTimingReadOnly()
      setProperty("X1EG51TimingDump", prop);
  }
  
@@ -1147,11 +1149,11 @@
 +bool XnuDisplay::triggerDpuHighHzSwitch(bool toHigh)
  {
 -    if (!fDpu90HzMode || !fDpuVsyncActive || !fDpuMdp || !fDpu90HzCall)
-+    if (!fAcer120Hz || !fDpuVsyncActive || !fDpuMdp || !fDpuHighHzCall)
-         return false;
+-        return false;
 -    int expected = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
 -    if (expected == 1)
--        return false;
++    if (!fAcer120Hz || !fDpuVsyncActive || !fDpuMdp || !fDpuHighHzCall)
+         return false;
 -    if (to90 && expected == -1)
 +    int expected = __atomic_load_n(&fDpuHighHzState, __ATOMIC_SEQ_CST);
 +    if (expected == 1) {
@@ -1437,9 +1439,9 @@
                  fDpuFlipFallbacks++;
                  return false;
              }
-@@ -9669,6 +10125,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
- 
+@@ -9980,6 +10455,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
      // Atomic hardware flip: update VIG_0 (left half) and VIG_1 (right half), then CTL_0 FLUSH.
+     if (fVideoNew) videoPrepare();
      if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
 +    if (!fPanel) acerStageViewportLocked(ioSurfaceWidth(surface), ioSurfaceHeight(surface), refresh);
      if (isUbwc) {
