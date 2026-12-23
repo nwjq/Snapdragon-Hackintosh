@@ -3144,7 +3144,9 @@ static void handleGuestPacket(const X1EVtHostPacketHeader *hdr, const uint8_t *p
                 oldDec = it->second;
                 gDecSessions.erase(it);
             }
-            if (gDecSessions.size() >= 2u) {
+            if (gDecSessions.size() >= X1E_VPU_DEC_SESSIONS) {
+                logMsg("+dec refused, %zu sessions open, cid=%u pid=%d codec=%s", gDecSessions.size(), hdr->client_id, hdr->pid,
+                       ccStr(codec).c_str());
                 WireBuilder w(h.type, kFlagReply, h.uuid, h.request);
                 w.s32(cc(",err"), kVtUnsupported);
                 gBridge.sendToGuest(hdr->client_id, w.buf.data(), uint32_t(w.buf.size()));

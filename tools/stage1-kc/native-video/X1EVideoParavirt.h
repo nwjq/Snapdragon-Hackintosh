@@ -1522,6 +1522,7 @@ public:
                 cfg.colorInfo   = req.color_info;
                 cfg.decodeOrder = (req.decode_order != 0u);
                 cfg.direct      = (req.decode_order & X1E_VPU_DEC_ORDER_DIRECT) != 0u;
+                static_assert(x1e_vpu33::kMaxDecSessions == X1E_VPU_DEC_SESSIONS);
                 uint32_t slot = 0;
                 const int vrc = x1e_vpu33::apiDecOpen(cfg, slot);
                 if (vrc == 0) {

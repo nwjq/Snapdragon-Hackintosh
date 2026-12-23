@@ -129,6 +129,7 @@ typedef struct X1EVtVpuDecSubmitReq {
     uint64_t token;
 } X1EVtVpuDecSubmitReq;
 
+#define X1E_VPU_DEC_SESSIONS     8u /* open at once, if their pictures fit (X1EDecSlots.h) */
 #define X1E_VPU_DEC_POLL_DROPPED (1u << 0)
 #define X1E_VPU_DEC_POLL_LAST    (1u << 1)
 #define X1E_VPU_DEC_POLL_TARGETS (1u << 2) /* with EAGAIN: the session decodes into the pictures given by DEC_ARM */

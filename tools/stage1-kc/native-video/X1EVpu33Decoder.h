@@ -18,6 +18,7 @@ static constexpr uint32_t kDecNumBs      = 2u;   /* 双输入槽流水线 ETB */
 static constexpr uint32_t kDecOutRingCap = 32u;  /* 待消费输出帧事件环 */
 static constexpr uint32_t kDecAuMaxBytes = 4u * 1024u * 1024u;
 static constexpr uint32_t kDecMinPlaces  = 8u;   /* of a direct session, for its caller to arm six at a time */
+static constexpr uint32_t kDecPlaces     = 12u;  /* with room: a picture that comes back is still mapped */
 
 enum class DecStage : uint32_t {
     Closed       = 0u,
@@ -105,7 +106,6 @@ struct DecSession {
     bool       active = false;
     bool       quarantined = false;
     bool       bwVoted = false;
-    bool       wholeWindow = false;
     bool       direct = false;
     uint32_t   armClock = 0;
     DecStage   stage = DecStage::Closed;
@@ -115,6 +115,7 @@ struct DecSession {
     uint32_t   inputSlotBytes = kDecAuMaxBytes;
 
     uint32_t   iovaBase = 0, iovaEnd = 0, iovaCur = 0;
+    DecSpan    span[2]{};       /* the second if the stream wants more pictures than was guessed at open */
     X1EHfiDecBufSizes sz0{}, sz1{};
     DecBufSlot bs[kDecNumBs]{};
     DecBufSlot persist{};
@@ -228,6 +229,32 @@ static inline uint32_t decStageFor(uint32_t w, uint32_t h)
 {
     const uint32_t mbs = ((w + 15u) / 16u) * ((h + 15u) / 16u);
     return (mbs < 80u * 45u && w < 1280u && h < 1280u) ? 1u : 2u;
+}
+
+static inline uint32_t decPages(uint32_t bytes) { return (bytes + 4095u) & ~4095u; }
+
+/* What is mapped once the first header is known. */
+static uint32_t decStreamBytes(uint32_t codec, const X1EHfiDecBufSizes &z, uint32_t pictures, uint32_t places)
+{
+    uint32_t bytes = pictures * decPages(z.dpb_bytes) + places * decPages(z.raw_bytes);
+    for (uint32_t i = 0; i < decScratchCount(codec); ++i) bytes += decPages(decScratchBytes(codec, z, i));
+    return bytes;
+}
+
+static bool decTakeRoom(DecSpan &span, uint32_t bytes)
+{
+    DecSpan used[2u * kMaxDecSessions];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
+        const DecSession *s = gDecSess[i];
+        if (!s || !(s->active || s->quarantined)) continue;
+        for (const DecSpan &u : s->span) if (u.end) used[count++] = u;
+    }
+    const uint32_t at = decFindRoom(used, count, bytes);
+    if (!at) return false;
+    span.base = at;
+    span.end = at + bytes;
+    return true;
 }
 
 static bool decMapSlot(DecSession &s, DecBufSlot &b, uint32_t type, uint32_t index, uint32_t port, uint32_t bytes)
@@ -729,6 +756,19 @@ static int decCompleteFirstPscLocked(DecSession &s)
     if (s.rawCount > kDecMaxN) s.rawCount = kDecMaxN;
     s.direct = s.cfg.direct && !s.cropX && !s.cropY;
 
+    const uint32_t places = s.direct ? kDecMinPlaces : s.rawCount;
+    const uint32_t least = decStreamBytes(s.cfg.codec, s.sz1, p.n, places);
+    if (least > s.iovaEnd - s.iovaCur) {
+        DecSpan &more = s.span[1];
+        if (!decTakeRoom(more, decStreamBytes(s.cfg.codec, s.sz1, p.n, places > kDecPlaces ? places : kDecPlaces)) && !decTakeRoom(more, least)) {
+            IOLog("[x1e-vpu33] DEC no room for %ux%u N=%u, %u MiB\n", pw, ph, p.n, least >> 20);
+            decSetFault(s, -12, "no room");
+            return -12;
+        }
+        s.iovaBase = s.iovaCur = more.base;
+        s.iovaEnd  = more.end;
+    }
+
     const uint32_t scCnt = decScratchCount(s.cfg.codec);
     for (uint32_t i = 0; i < scCnt; ++i) {
         if (!decMapSlot(s, s.scr1[i], decScratchType(s.cfg.codec, i), 1u, X1E_HFI_PORT_BITSTREAM,
@@ -955,22 +995,34 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     }
     if (!gVpu.msgScratch) return -12;
 
-    uint8_t used[kMaxDecSessions]{};
+    uint32_t slot = kMaxDecSessions;
     for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
         if (!gDecSess[i]) {
             gDecSess[i] = static_cast<DecSession *>(IOMalloc(sizeof(DecSession)));
             if (!gDecSess[i]) return -12;
             new (gDecSess[i]) DecSession();
         }
-        if (gDecSess[i]->active || gDecSess[i]->quarantined) used[i] = gDecSess[i]->wholeWindow ? 2u : 1u;
+        if (slot == kMaxDecSessions && !gDecSess[i]->active && !gDecSess[i]->quarantined) slot = i;
     }
-    DecPlace place{};
-    if (!decPlaceSession(used, cfg.codedW, cfg.codedH, place)) {
-        IOLog("[x1e-vpu33] DEC no window for %ux%u, used=%u%u%u%u\n",
-              cfg.codedW, cfg.codedH, used[0], used[1], used[2], used[3]);
+
+    const uint32_t initN = (cfg.codec == X1E_HFI_CODEC_DEC_AV1) ? 11u
+                         : (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? 9u : 4u;
+    const uint32_t guessN = initN < 8u ? 8u : initN;    /* the header tells */
+    X1EHfiDecBufSizes sz0{}, guess{};
+    if (!x1e_hfi_calc_dec_buf_sizes(cfg.codec, cfg.codedW, cfg.codedH, cfg.bitDepth, initN, &sz0) ||
+        !x1e_hfi_calc_dec_buf_sizes(cfg.codec, cfg.codedW, cfg.codedH, cfg.bitDepth, guessN, &guess))
+        return -22;
+    const uint32_t inputBytes = (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? sz0.bitstream_bytes
+                              : (cfg.codedW <= 1920u && cfg.codedH <= 1088u) ? kDecAuMaxBytes
+                              : sz0.bitstream_bytes;
+    const uint32_t first = kDecNumBs * decPages(inputBytes) + decPages(sz0.persist_bytes) + decStreamBytes(cfg.codec, sz0, 0u, 0u);
+    DecSpan span;
+    if (slot == kMaxDecSessions || (!decTakeRoom(span, first + decStreamBytes(cfg.codec, guess, guessN, kDecPlaces)) &&
+                                    !decTakeRoom(span, first + decStreamBytes(cfg.codec, guess, guessN, kDecMinPlaces)))) {
+        IOLog("[x1e-vpu33] DEC refused %ux%u %ubit, %s\n", cfg.codedW, cfg.codedH, cfg.bitDepth,
+              slot == kMaxDecSessions ? "too many sessions" : "no room");
         return -28;
     }
-    const uint32_t slot = place.slot;
 
     DecSession &s = *gDecSess[slot];
     s.~DecSession();
@@ -979,20 +1031,13 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     s.cfg      = cfg;
     s.activeW  = cfg.activeW;
     s.activeH  = cfg.activeH;
-    s.iovaBase = place.base;
-    s.iovaEnd  = place.end;
-    s.wholeWindow = uint64_t(cfg.codedW) * cfg.codedH > kDecHalfPixels;
-    s.iovaCur  = s.iovaBase;
+    s.span[0]  = span;
+    s.iovaBase = s.iovaCur = span.base;
+    s.iovaEnd  = span.end;
+    s.sz0      = sz0;
+    s.inputSlotBytes = inputBytes;
     s.sid      = gVpu.nextSid++;
     if (gVpu.nextSid == 0u) gVpu.nextSid = 0x100u;
-
-    const uint32_t initN = (cfg.codec == X1E_HFI_CODEC_DEC_AV1) ? 11u
-                         : (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? 9u : 4u;
-    if (!x1e_hfi_calc_dec_buf_sizes(cfg.codec, cfg.codedW, cfg.codedH, cfg.bitDepth, initN, &s.sz0))
-        return -22;
-    s.inputSlotBytes = (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? s.sz0.bitstream_bytes
-                     : (cfg.codedW <= 1920u && cfg.codedH <= 1088u) ? kDecAuMaxBytes
-                     : s.sz0.bitstream_bytes;
 
     for (uint32_t i = 0; i < kDecNumBs; ++i) {
         if (!decMapSlot(s, s.bs[i], X1E_HFI_BUF_BITSTREAM, i, X1E_HFI_PORT_BITSTREAM, s.inputSlotBytes)) {

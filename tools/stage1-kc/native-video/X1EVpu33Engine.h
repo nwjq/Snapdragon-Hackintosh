@@ -277,7 +277,7 @@ struct EngineState {
     EncSession sess[kMaxSessions]{};
 
     /* Per-session HFI RX mailboxes (prevents dropping packets across concurrent enc/dec) */
-    static constexpr uint32_t kMaxMailboxes = 8u;
+    static constexpr uint32_t kMaxMailboxes = 12u;
     static_assert(kMaxMailboxes >= kMaxSessions + kMaxDecSessions);
     static constexpr uint32_t kMboxCap      = 24u;
     struct HfiMailbox {
