@@ -247,27 +247,35 @@ static void write_npud_stats_file(void) {
 
     uint64_t model_to = (usr_to > total_to) ? usr_to : total_to;
     pthread_mutex_lock(&g_stats_file_mu);
-    FILE *fp = fopen("/var/run/x1e-npud.stats.tmp", "w");
-    if (fp) {
-        fprintf(fp,
-                "pid=%d listener_to=%llu model_to=%llu session_to=%llu job_to=%llu model_err=%llu "
-                "total_invokes=%llu exec_graphs=%llu active_clients=%u active_bufs=%u "
-                "perf_voted=%u perf_unvotes=%llu perf_revotes=%llu last_revote_us=%llu max_revote_us=%llu "
-                "skel_idles=%u skel_idle_errors=%u pm=%u sleeps=%u late=%u\n",
-                getpid(), (unsigned long long)lst_to, (unsigned long long)model_to,
-                (unsigned long long)usr_to, (unsigned long long)total_to,
-                (unsigned long long)total_err, (unsigned long long)total_inv,
-                (unsigned long long)total_eg, atomic_load(&g_active_clients),
-                atomic_load(&g_active_bufs), atomic_load(&g_perf_voted_stat),
-                (unsigned long long)atomic_load(&g_perf_unvotes),
-                (unsigned long long)atomic_load(&g_perf_revotes),
-                (unsigned long long)atomic_load(&g_last_revote_us),
-                (unsigned long long)atomic_load(&g_max_revote_us),
-                atomic_load(&g_skel_idles), atomic_load(&g_skel_idle_errors),
-                !!g_power_root, atomic_load(&g_sleep_requests), atomic_load(&g_sleep_timeouts));
-        fclose(fp);
-        chmod("/var/run/x1e-npud.stats.tmp", 0644);
-        rename("/var/run/x1e-npud.stats.tmp", "/var/run/x1e-npud.stats");
+    // While idle only the listener's timeouts count up. Writing that every two seconds keeps waking the drive.
+    static char written[1024];
+    char text[sizeof(written)];
+    snprintf(text, sizeof(text),
+            "pid=%d listener_to=%llu model_to=%llu session_to=%llu job_to=%llu model_err=%llu "
+            "total_invokes=%llu exec_graphs=%llu active_clients=%u active_bufs=%u "
+            "perf_voted=%u perf_unvotes=%llu perf_revotes=%llu last_revote_us=%llu max_revote_us=%llu "
+            "skel_idles=%u skel_idle_errors=%u pm=%u sleeps=%u late=%u\n",
+            getpid(), (unsigned long long)lst_to, (unsigned long long)model_to,
+            (unsigned long long)usr_to, (unsigned long long)total_to,
+            (unsigned long long)total_err, (unsigned long long)total_inv,
+            (unsigned long long)total_eg, atomic_load(&g_active_clients),
+            atomic_load(&g_active_bufs), atomic_load(&g_perf_voted_stat),
+            (unsigned long long)atomic_load(&g_perf_unvotes),
+            (unsigned long long)atomic_load(&g_perf_revotes),
+            (unsigned long long)atomic_load(&g_last_revote_us),
+            (unsigned long long)atomic_load(&g_max_revote_us),
+            atomic_load(&g_skel_idles), atomic_load(&g_skel_idle_errors),
+            !!g_power_root, atomic_load(&g_sleep_requests), atomic_load(&g_sleep_timeouts));
+    const char *rest = strstr(text, " model_to=");
+    if (!rest || strcmp(rest, written)) {
+        FILE *fp = fopen("/var/run/x1e-npud.stats.tmp", "w");
+        if (fp) {
+            fputs(text, fp);
+            fclose(fp);
+            chmod("/var/run/x1e-npud.stats.tmp", 0644);
+            if (!rename("/var/run/x1e-npud.stats.tmp", "/var/run/x1e-npud.stats"))
+                strlcpy(written, rest ? rest : "", sizeof(written));
+        }
     }
     pthread_mutex_unlock(&g_stats_file_mu);
 }

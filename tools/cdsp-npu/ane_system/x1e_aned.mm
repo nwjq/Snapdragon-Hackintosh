@@ -21,6 +21,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -1706,6 +1707,12 @@ static void write_memstats_snapshot(const char *tag) {
             }
         }
     }
+    // The memory size alone wobbles while idle. Writing that every three seconds keeps waking the drive.
+    static std::array<uint64_t, 9> written{};
+    const std::array<uint64_t, 9> state{active_progs, active_conns, cache_cnt, npu_prep_cnt, npu_tmpl_cnt, cpu_cnt, esp_cnt,
+                                        esp_sub_cnt, static_cast<uint64_t>(fd_cnt + 1)};
+    if (tag && !strcmp(tag, "tick") && state == written) return;
+    written = state;
     FILE *fp = fopen("/var/run/x1e-aned.memstats.tmp", "w");
     if (fp) {
         fprintf(fp,
