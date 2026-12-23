@@ -2,6 +2,7 @@
 #define ACER_EDP_TEST
 #include "AcerEdpSleep.h"
 #include <cassert>
+#include <cstring>
 
 using namespace acer_edp;
 
@@ -10,10 +11,52 @@ struct PanelIo {
     unsigned waits = 0, changes = 0, d0tries = 0;
     bool noIdle = false, noAck = false, badLanes = false, different = false;
     unsigned dropWake = 0;
+    // Panel supply. Without a known supply pin only the soft sleep is used.
+    bool hasSupply = false, fed = true, noHpd = false;
+    unsigned supplies = 0, failTrain = 0;
+    uint64_t clock = 1000, cutTime = 0, onTime = 0;
+    uint8_t regs[configBytes] = {0x14, 0x84, 0, 9, 9, 9, 9, 0x10, 1, 0, 1};
+    const uint8_t firmware[configBytes] = {0x14, 0x84, 0, 9, 9, 9, 9, 0x10, 1, 0, 1};
+    uint32_t lanes = 0x17777;
+
+    uint64_t now() const { return clock; }
+    bool supplied() const { return hasSupply && fed; }
+    bool answers() const { return fed && !noHpd && clock - onTime >= 120; }
+    // The early pulse seen on the real panel, before AUX works.
+    bool present() const { return answers() || (fed && !noHpd && clock - onTime >= 19 && clock - onTime < 30); }
+    void supply(bool on)
+    {
+        assert(hasSupply);
+        ++supplies;
+        if (on && !fed) { assert(clock - cutTime >= minOffMs); onTime = clock; }
+        if (!on && fed) cutTime = clock;
+        fed = on;
+        if (!on) { memset(regs, 0, sizeof(regs)); lanes = 0; pwr = 0; }
+    }
+    bool get(uint32_t a, uint8_t *d, unsigned n)
+    {
+        assert(a == linkConfig && n == configBytes);
+        memcpy(d, regs, n);
+        return fed;
+    }
+    bool put(uint32_t a, const uint8_t *d, unsigned n)
+    {
+        assert(a >= linkConfig && a + n <= linkConfig + configBytes);
+        if (!answers()) return false;
+        memcpy(regs + (a - linkConfig), d, n);
+        if (a != pattern || n != 5) return true;
+        // The sink locks only to the pattern the source is really sending,
+        // at the firmware's drive levels and link configuration.
+        const bool same = !memcmp(regs, firmware, 2) && !memcmp(regs + 3, firmware + 3, 8);
+        if (d[0] == 0x21) { assert(cmd == tps1); lanes = same && !failTrain ? 0x1111 : 0; if (failTrain) --failTrain; }
+        else { assert(d[0] == 0x23 && cmd == tps3); if (lanes == 0x1111) lanes = trained; }
+        return true;
+    }
 
     uint32_t read(uint32_t r)
     {
         if (r == hw) return 0x10040001;
+        if (r == ready && (cmd == tps1 || cmd == tps3)) return cmd << 3;
         if (r == ready) return cmd == sendVideo && pwr == d0;
         if (r == acer_edp::main) return ctrl;
         assert(r == intr);
@@ -36,6 +79,7 @@ struct PanelIo {
     void pause(unsigned ms)
     {
         waits += ms;
+        clock += ms;
         if (cmd == pushIdle && !noIdle) events |= idleSent;
     }
     uint32_t dpcd(uint32_t r, unsigned count)
@@ -45,11 +89,12 @@ struct PanelIo {
         if (r == power && count == 1) return pwr;
         assert(r == laneStatus && count == 3);
         if (badLanes) return UINT32_MAX;
-        return pwr == d0 ? 0x817777 : 0x800000;
+        return pwr == d0 ? 0x800000 | lanes : 0x800000;
     }
     bool setPower(uint8_t v)
     {
         ++changes;
+        if (hasSupply && !answers()) return false;
         if (v == d0 && ++d0tries <= dropWake) return false;
         pwr = v;
         return !(noAck && v == d3);
@@ -88,4 +133,26 @@ int main()
     assert(panel.errors == 1 && (retry.ctrl & enable) && retry.pwr == d0);
     retry.badLanes = false;
     assert(panel.wake(retry) && !panel.off);
+
+    // Cut the supply, then restore the forgotten link by training it again.
+    PanelIo cold;
+    cold.hasSupply = true;
+    Sleep c;
+    for (unsigned n = 1; n <= 5; ++n) {
+        assert(c.suspend(cold) && c.off && c.cut && !cold.fed && c.cuts == n);
+        cold.clock += n == 1 ? 0 : 100000;
+        assert(c.wake(cold) && !c.off && !c.cut && cold.fed && c.exits == n);
+        assert(!memcmp(cold.regs, cold.firmware, configBytes) && cold.cmd == sendVideo);
+        assert(cold.supplies == 2 * n && !c.errors && !c.retries && c.answerMs >= 120 && c.answerMs < 130);
+        assert(c.wakeMs < (n == 1 ? 700 : 200));
+    }
+    // One failed training: a full power cycle, honouring the off time again.
+    cold.failTrain = 1;
+    assert(c.suspend(cold) && c.wake(cold) && c.retries == 1 && !c.errors);
+    // No panel: give up after three cycles, stay retryable.
+    assert(c.suspend(cold));
+    cold.noHpd = true;
+    assert(!c.wake(cold) && c.off && c.cut && c.errors == 1);
+    cold.noHpd = false;
+    assert(c.wake(cold) && !c.off);
 }
