@@ -12,6 +12,7 @@
 #define TARGET_OS_OSX 1
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -163,6 +164,8 @@ void copy_trimmed(char *dst, size_t dst_cap, const uint8_t *src, size_t n) {
 }
 } // namespace
 
+#include "X1ENVMeAsync.h"
+
 class X1ENVMeBlock : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(X1ENVMeBlock)
 
@@ -199,8 +202,20 @@ public:
     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override;
     IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
                               IOStorageAttributes *attributes, IOStorageCompletion *completion) override;
+    IOReturn doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 count, IOStorageUnmapOptions options) override;
+    bool serializeProperties(OSSerialize *s) const override;
 
 private:
+    Mapping root_, card_;
+    X1ENVMeAsync async_;
+    bool async_on_ = false;
+    bool two_queues_ = false;
+    bool can_unmap_ = false;
+    uint64_t max_transfer_ = ~0ULL;
+    uint64_t copied_ = 0, unmapped_ = 0;
+    DMA unmap_list_;
+    IOLock *unmap_lock_ = nullptr;
+    void start_async();
     Mapping bar_;
     uint32_t dstrd_ = 0;
     uint32_t timeout_ms_ = 5000;
@@ -229,6 +244,7 @@ private:
     static void panicFlushLog(void);
     void setup_klog_ring();
     void flush_klog(bool panic_ctx);
+    bool write_klog(uint32_t begin, uint32_t end);
     IOWorkLoop *log_wl_ = nullptr;
     IOTimerEventSource *log_timer_ = nullptr;
     uint8_t *klog_page_ = nullptr;
@@ -244,7 +260,6 @@ private:
         const uint64_t end = lba + nblks - 1;
         for (unsigned i = 0; i < write_range_count_; i++) {
             if (lba >= write_ranges_[i].first_lba && end <= write_ranges_[i].last_lba) {
-    bool write_klog(uint32_t begin, uint32_t end);
                 return true;
             }
         }
@@ -361,21 +376,6 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     }
 }
 
-void
-X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
-{
-    auto *self = OSDynamicCast(X1ENVMeBlock, owner);
-    if (self) {
-        self->flush_klog(false);
-        sender->setTimeoutMS(3000);
-    }
-}
-
-// Stage 5 W4: synchronous flush for other native kexts' bring-up tracing (thread context only, takes io_lock_).
-extern "C" void
-x1e_klog_flush_now(void)
-{
-    if (X1ENVMeBlock::s_instance_) {
 bool
 X1ENVMeBlock::write_klog(uint32_t begin, uint32_t end)
 {
@@ -392,6 +392,21 @@ X1ENVMeBlock::write_klog(uint32_t begin, uint32_t end)
     return true;
 }
 
+void
+X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    auto *self = OSDynamicCast(X1ENVMeBlock, owner);
+    if (self) {
+        self->flush_klog(false);
+        sender->setTimeoutMS(3000);
+    }
+}
+
+// Stage 5 W4: synchronous flush for other native kexts' bring-up tracing (thread context only, takes io_lock_).
+extern "C" void
+x1e_klog_flush_now(void)
+{
+    if (X1ENVMeBlock::s_instance_) {
         X1ENVMeBlock::s_instance_->flush_klog(false);
     }
 }
@@ -539,6 +554,11 @@ X1ENVMeBlock::adopt_controller()
         }
         IOFlushProcessorCache(kernel_task, (IOVirtualAddress)ident.va, kPageSize);
         __builtin_arm_dsb(0xf);
+        const uint8_t *limits = static_cast<const uint8_t *>(ident.va);
+        can_unmap_ = (limits[520] & 4u) != 0;                       // ONCS
+        if (limits[77] && limits[77] < 32) {
+            max_transfer_ = (uint64_t)kPageSize << limits[77];      // MDTS
+        }
         const uint8_t *id = static_cast<const uint8_t *>(ident.va);
         copy_trimmed(product_, sizeof(product_), id + 24, 40);
         copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
@@ -567,6 +587,16 @@ X1ENVMeBlock::adopt_controller()
             IOLog("[x1e-nvme] invalid NS1 geometry: %llu x %llu\n", blocks_, block_size_);
             goto out;
         }
+    }
+
+    // Set Features, Number of Queues: two of each, before the first is created.
+    {
+        SQE c = {};
+        uint32_t granted = 0;
+        c.cdw0 = 0x09;
+        c.cdw10 = 0x07;
+        c.cdw11 = 0x00010001;
+        two_queues_ = submit(admin_, c, &granted) == 0 && (granted & 0xffff) && (granted >> 16);
     }
 
     // Create IO CQ & SQ
@@ -720,11 +750,138 @@ X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks)
     return st;
 }
 
+// The interrupt-driven queue. Whatever is missing for it is logged, and the polled queue then serves everything.
+void
+X1ENVMeBlock::start_async()
+{
+    uint32_t want = 1;
+    PE_parse_boot_argn("x1e-nvme-async", &want, sizeof(want));
+    const char *failed = nullptr;
+    IOReturn rc = kIOReturnSuccess;
+    const uint16_t qid = X1ENVMeAsync::kQueueID;
+    if (!want) {
+        failed = "off by x1e-nvme-async=0";
+    } else if (!two_queues_) {
+        failed = "the SSD grants one queue";
+    } else if (!async_.alloc(max_transfer_) || !root_.map_io(kEcamRootPort, 0x1000) || !card_.map_io(kEcamSSD, 0x1000) ||
+               !unmap_list_.alloc(kPageSize) || !(unmap_lock_ = IOLockAlloc())) {
+        failed = "no memory";
+    } else if ((rc = async_.connect(root_, card_, bar_, doorbell(qid, false), doorbell(qid, true))) != kIOReturnSuccess) {
+        failed = "no interrupt";
+    } else {
+        SQE c = {};
+        c.cdw0 = 0x05;
+        c.prp1 = async_.cqAddress();
+        c.cdw10 = ((X1ENVMeAsync::kEntries - 1) << 16) | qid;
+        c.cdw11 = 3;                // contiguous, interrupts on, vector 0
+        if (submit(admin_, c, nullptr) != 0) {
+            failed = "no completion queue";
+        } else {
+            c = {};
+            c.cdw0 = 0x01;
+            c.prp1 = async_.sqAddress();
+            c.cdw10 = ((X1ENVMeAsync::kEntries - 1) << 16) | qid;
+            c.cdw11 = ((uint32_t)qid << 16) | 1;
+            if (submit(admin_, c, nullptr) != 0) {
+                failed = "no submission queue";
+            }
+        }
+    }
+    if (!failed) {
+        SQE c = {};
+        c.nsid = 1;                 // a flush, well before the one-second watch would find it done
+        if (async_.run(c, 500) != 0) {
+            failed = "the interrupt does not arrive";
+        }
+    }
+    if (failed) {
+        IOLog("[x1e-nvme] polling one command at a time: %s (rc=%#x)\n", failed, rc);
+        return;
+    }
+    async_on_ = true;
+    const uint64_t most = max_transfer_ < X1ENVMeAsync::kMaxBytes ? max_transfer_ : X1ENVMeAsync::kMaxBytes;
+    setProperty(kIOMaximumByteCountReadKey, most, 64);
+    setProperty(kIOMaximumByteCountWriteKey, most, 64);
+    setProperty(kIOMaximumBlockCountReadKey, most / block_size_, 64);
+    setProperty(kIOMaximumBlockCountWriteKey, most / block_size_, 64);
+    setProperty(kIOMinimumSegmentAlignmentByteCountKey, 4, 64);
+    if (can_unmap_) {
+        if (OSDictionary *features = OSDictionary::withCapacity(1)) {
+            features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue);
+            setProperty(kIOStorageFeaturesKey, features);
+            features->release();
+        }
+    }
+    IOLog("[x1e-nvme] interrupts on, %u commands at a time, up to %llu KiB each, unmap %s\n", X1ENVMeAsync::kSlots, most >> 10,
+          can_unmap_ ? "on" : "not supported");
+}
+
+// NVMe Dataset Management, deallocate. Nothing outside the write whitelist.
+IOReturn
+X1ENVMeBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 count, IOStorageUnmapOptions)
+{
+    if (!async_on_ || !can_unmap_) {
+        return kIOReturnUnsupported;
+    }
+    for (UInt32 i = 0; i < count; i++) {
+        if (extents[i].blockCount && (extents[i].blockCount > 0xffffffffULL || !is_write_allowed(extents[i].blockStart, extents[i].blockCount))) {
+            return kIOReturnNotWritable;
+        }
+    }
+    struct Range {
+        uint32_t attributes, blocks;
+        uint64_t lba;
+    };
+    IOReturn status = kIOReturnSuccess;
+    IOLockLock(unmap_lock_);
+    for (UInt32 i = 0; i < count && status == kIOReturnSuccess;) {
+        Range *list = static_cast<Range *>(unmap_list_.va);
+        uint32_t n = 0;
+        for (; i < count && n < kPageSize / sizeof(Range); i++) {
+            if (extents[i].blockCount) {
+                list[n++] = {0, (uint32_t)extents[i].blockCount, extents[i].blockStart};
+                unmapped_ += extents[i].blockCount;
+            }
+        }
+        if (!n) {
+            break;
+        }
+        SQE c = {};
+        c.cdw0 = 0x09;
+        c.nsid = 1;
+        c.prp1 = unmap_list_.pa;
+        c.cdw10 = n - 1;
+        c.cdw11 = 4;
+        if (async_.run(c, 30000) != 0) {
+            status = kIOReturnIOError;
+        }
+    }
+    IOLockUnlock(unmap_lock_);
+    return status;
+}
+
+bool
+X1ENVMeBlock::serializeProperties(OSSerialize *s) const
+{
+    char text[224];
+    const auto n = async_.stats();
+    snprintf(text, sizeof(text), "async=%u commands=%llu irqs=%llu MiB=%llu most=%u waited=%u copied=%llu unmapped-MiB=%llu errors=%llu stalls=%llu polled=%llu/%llu",
+             async_on_, n.commands, n.irqs, n.bytes >> 20, n.most, n.waited, copied_, (unmapped_ * block_size_) >> 20, n.errors, n.stalls,
+             read_ops_, write_ops_);
+    const_cast<X1ENVMeBlock *>(this)->setProperty("X1ENVMeStats", text);
+    return IOBlockStorageDevice::serializeProperties(s);
+}
+
 IOReturn
 X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 {
     if (!write_enabled_) {
         return kIOReturnSuccess;
+    }
+    if (async_on_) {
+        SQE c = {};
+        c.nsid = 1;
+        return async_.run(c, 30000) == 0 ? kIOReturnSuccess : kIOReturnIOError;
     }
     IOLockLock(io_lock_);
     SQE c = {};
@@ -737,7 +894,7 @@ X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 
 IOReturn
 X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
-                               IOStorageAttributes * /*attributes*/, IOStorageCompletion *completion)
+                               IOStorageAttributes *attributes, IOStorageCompletion *completion)
 {
     if (!buffer || nblks == 0 || block >= blocks_ || nblks > blocks_ - block) {
         IOStorage::complete(completion, kIOReturnBadArgument, 0);
@@ -761,6 +918,18 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
     IOByteCount done = 0;
 
     IOReturn status = buffer->prepare();
+    if (status == kIOReturnSuccess && async_on_) {
+        if (X1ENVMeAsync::fits(buffer, total)) {
+            const bool fua = write && attributes && (attributes->options & kIOStorageOptionForceUnitAccess);
+            status = async_.transfer(buffer, write, fua, block, total, (uint32_t)block_size_, completion);
+            if (status != kIOReturnSuccess) {
+                buffer->complete();
+                IOStorage::complete(completion, status, 0);
+            }
+            return kIOReturnSuccess;
+        }
+        copied_++;
+    }
     if (status == kIOReturnSuccess) {
         IOLockLock(io_lock_);
         const uint32_t csts = bar_.r32(kCSTS);
@@ -810,6 +979,7 @@ X1ENVMeBlock::publishAfterBSD(void *arg, wait_result_t)
     IOService *bsd = match ? IOService::waitForMatchingService(match) : nullptr;
     OSSafeReleaseNULL(match);
     OSSafeReleaseNULL(bsd);
+    self->start_async();
     self->registerService();
     IOLog("[x1e-nvme] X1ENVMeBlock published to IOStorageFamily after IOBSD\n");
     self->release();
@@ -906,6 +1076,10 @@ X1ENVMeBlock::start(IOService *provider)
         protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, loc);
         device->setObject(kIOPropertyProductNameKey, prod);
         device->setObject(kIOPropertyVendorNameKey, vend);
+        if (OSString *medium = OSString::withCString(kIOPropertyMediumTypeSolidStateKey)) {
+            device->setObject(kIOPropertyMediumTypeKey, medium);
+            medium->release();
+        }
         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
         OSSafeReleaseNULL(bus);
