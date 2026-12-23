@@ -246,6 +246,85 @@ struct Av1Playback : Mock {
         assert(visible == 1 && !cancels && closes == 1);
     }
 };
+// Decoding in place. Frame 1 is written into the guest's surface, 2 is dropped and leaves its place to 3, the decoder cannot write the
+// surface of 4 and copies.
+struct DirectPlayback : Mock {
+    DirectPlayback() : Mock(Failure::Busy, cc("av01")) {}
+    unsigned arms = 0, refused = 0, copied = 0, inPlace = 0;
+    bool told = false;
+    std::deque<int> places;
+    int decSubmit(uint32_t, const uint8_t *, uint32_t, uint64_t token) override {
+        submitted.push_back(token);
+        return 1;
+    }
+    int decArm(uint32_t surface, uint32_t) override {
+        assert(told);
+        if (surface && arms == 2) {
+            ++refused;
+            return -1;
+        }
+        assert(surface == (arms == 2 ? 0u : 8u));
+        places.push_back(3 + arms);
+        return 3 + arms++;
+    }
+    int decPoll(uint32_t, X1EVtVpuDecPollResp &ev, uint32_t) override {
+        if (!told) {
+            if (submitted.empty()) return 0;
+            told = true;
+            ev.flags = X1E_VPU_DEC_POLL_TARGETS;
+            return 0;
+        }
+        if (submitted.empty()) return 0;
+        assert(!places.empty());
+        ev.token = submitted.front();
+        submitted.pop_front();
+        if (ev.token == 2) {
+            ev.raw_idx = UINT32_MAX;
+            ev.flags = X1E_VPU_DEC_POLL_DROPPED;
+        } else {
+            ev.raw_idx = places.front();
+            places.pop_front();
+        }
+        return 1;
+    }
+    bool decDrain(uint32_t, bool) override { return true; }
+    bool decEmit(uint32_t, uint32_t surface, uint32_t, uint32_t raw) override {
+        assert(surface == (raw == 5 ? 8u : 0u));
+        ++(surface ? copied : inPlace);
+        return true;
+    }
+    void run() {
+        AtomVec fmt;
+        fmt.begin(cc("av01"));
+        fmt.buf.resize(86);
+        put32(fmt.buf.data() + 32, (1920u << 16) | 1080u);
+        const uint8_t av1c[] = {0x81, 8, 0x0c, 0};
+        fmt.atom(cc("av1C"), av1c, sizeof(av1c));
+        fmt.end(0);
+        WireBuilder start(cc("dsta"), 0, uuid, 10);
+        start.addPara(cc(",fds"), cc("=fds"), fmt.buf.data(), fmt.buf.size());
+        send(start);
+        assert(config.decode_order & X1E_VPU_DEC_ORDER_DIRECT);
+        for (int token = 1; token <= 4; ++token) {
+            done = false;
+            const uint8_t data[] = {0x32, 1, 0};
+            AtomVec sample;
+            sample.begin(cc("sbuf"));
+            sample.atom(cc("sdat"), data, sizeof(data));
+            sample.end(0);
+            WireBuilder frame(cc("dfrm"), 0, uuid, token);
+            frame.s64(cc(",frm"), token);
+            frame.u32(cc(",dfl"), 9u);
+            frame.sampleChunk(cc(",sbf"), sample.buf.data(), sample.buf.size());
+            send(frame);
+            send(WireBuilder(cc("dfin"), 0, uuid, 10 + token));
+            for (int i = 0; i < 2000 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            assert(done && !finish && outputs == unsigned(token));
+        }
+        session.stopSession();
+        assert(arms == 3 && refused == 1 && copied == 1 && inPlace == 2 && places.empty() && !cancels && closes == 1);
+    }
+};
 }
 int main() {
     @autoreleasepool {
@@ -268,6 +347,7 @@ int main() {
         checkAv1(3840, 2176, 3856, 2176);
         checkAv1(4096, 2176, 4096, 2176);
         Av1Playback().run();
-        puts("PASS replay, credits, completion, cancellation, AV1 priming and hidden references");
+        DirectPlayback().run();
+        puts("PASS replay, credits, completion, cancellation, AV1 priming, hidden references and decoding in place");
     }
 }

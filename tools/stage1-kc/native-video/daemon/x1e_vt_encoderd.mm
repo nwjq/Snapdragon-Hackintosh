@@ -655,6 +655,15 @@ public:
         return (resp.status == 0) ? 1 : -1;
     }
 
+    int vpuDecArm(uint32_t surfaceId, uint32_t slot) {
+        if (!conn) return -1;
+        const uint64_t in[2] = {surfaceId, slot};
+        uint64_t raw = 0;
+        uint32_t n = 1;
+        const kern_return_t kr = IOConnectCallScalarMethod(conn, X1E_VTPV_HOST_SEL_VPU_DEC_ARM, in, 2, &raw, &n);
+        return kr == KERN_SUCCESS ? int(raw) : -1;
+    }
+
     bool vpuDecEmit(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t rawIdx) {
         if (!conn) return false;
         X1EVtVpuDecEmitReq req{};
@@ -929,6 +938,9 @@ struct DecBridgeImpl final : x1e_vt_dec::IDecBridge {
     }
     int decPoll(uint32_t slot, X1EVtVpuDecPollResp &resp, uint32_t timeoutMs) override {
         return gBridge.vpuDecPoll(slot, resp, timeoutMs);
+    }
+    int decArm(uint32_t surfaceId, uint32_t slot) override {
+        return gBridge.vpuDecArm(surfaceId, slot);
     }
     bool decEmit(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t rawIdx) override {
         return gBridge.vpuDecEmit(clientId, surfaceId, slot, rawIdx);

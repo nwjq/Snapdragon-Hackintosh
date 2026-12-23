@@ -1180,6 +1180,31 @@ static bool smmuMapPage(uint32_t iova, uint64_t pa)
     return true;
 }
 
+/* Clean touched L3/L2 pages and flush SMMU TLB */
+static void smmuPublish(uint32_t iovaBase, uint32_t bytes)
+{
+    const uint32_t l2Start = (iovaBase - X1E_VPU33_IOVA_WIN_BASE) >> 21;
+    const uint32_t l2End   = ((iovaBase + bytes - 1u) - X1E_VPU33_IOVA_WIN_BASE) >> 21;
+    for (uint32_t idx = l2Start; idx <= l2End && idx < kMaxL3Tables; ++idx) {
+        if (gVpu.l3Va[idx]) cacheCleanRange(gVpu.l3Va[idx], 4096u);
+    }
+    const uint32_t tStart = l2Start / 512u;
+    const uint32_t tEnd   = l2End / 512u;
+    for (uint32_t t = tStart; t <= tEnd && t < kNumL2Tables; ++t) {
+        if (gVpu.l2Va[t]) cacheCleanRange(gVpu.l2Va[t], 4096u);
+    }
+    smmuTlbiCb();
+}
+
+static void smmuUnmap(uint32_t iovaBase, uint32_t bytes)
+{
+    for (uint32_t off = 0; off < bytes; off += 4096u) {
+        const uint32_t rel = iovaBase + off - X1E_VPU33_IOVA_WIN_BASE;
+        if ((rel >> 21) < kMaxL3Tables && gVpu.l3Va[rel >> 21]) gVpu.l3Va[rel >> 21][(rel >> 12) & 0x1FFu] = 0u;
+    }
+    smmuPublish(iovaBase, bytes);
+}
+
 static bool allocAndMapDma(DmaBuf &buf, uint32_t iovaBase, uint32_t bytes)
 {
     buf.release();
@@ -1229,19 +1254,7 @@ static bool allocAndMapDma(DmaBuf &buf, uint32_t iovaBase, uint32_t bytes)
         }
     }
 
-    /* Clean touched L3/L2 pages and flush SMMU TLB */
-    const uint32_t l2Start = (iovaBase - X1E_VPU33_IOVA_WIN_BASE) >> 21;
-    const uint32_t l2End   = ((iovaBase + bytes - 1u) - X1E_VPU33_IOVA_WIN_BASE) >> 21;
-    for (uint32_t idx = l2Start; idx <= l2End && idx < kMaxL3Tables; ++idx) {
-        if (gVpu.l3Va[idx]) cacheCleanRange(gVpu.l3Va[idx], 4096u);
-    }
-    const uint32_t tStart = l2Start / 512u;
-    const uint32_t tEnd   = l2End / 512u;
-    for (uint32_t t = tStart; t <= tEnd && t < kNumL2Tables; ++t) {
-        if (gVpu.l2Va[t]) cacheCleanRange(gVpu.l2Va[t], 4096u);
-    }
-    smmuTlbiCb();
-
+    smmuPublish(iovaBase, bytes);
     buf.iova  = iovaBase;
     buf.bytes = bytes;
     IOLog("[x1e-vpu33] mapDMA iova=%#x sz=%#x segs=%u pa=[%#llx..%#llx]\n",

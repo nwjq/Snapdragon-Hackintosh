@@ -885,6 +885,8 @@ struct IDecBridge {
     virtual bool decOpen(const X1EVtVpuDecOpenReq &req, uint32_t &outSlot) = 0;
     virtual int  decSubmit(uint32_t slot, const uint8_t *au, uint32_t len, uint64_t token) = 0;
     virtual int  decPoll(uint32_t slot, X1EVtVpuDecPollResp &resp, uint32_t timeoutMs) = 0;
+    /* Decode the next picture into this surface, or (0) into memory of the driver's for decEmit to copy. The raw index, or negative. */
+    virtual int  decArm(uint32_t, uint32_t) { return -1; }
     virtual bool decEmit(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t rawIdx) = 0;
     virtual bool decDrain(uint32_t slot, bool keepAlive) = 0;
     virtual void decClose(uint32_t slot) = 0;
@@ -930,9 +932,20 @@ private:
         bool     submitted = false;
         bool     emitted = false;
         bool     acked = false;
+        bool     armed = false;
         std::vector<uint8_t> annexB;
     };
     std::deque<AuItem> frames;
+
+    /* Pictures the decoder writes in place (X1E_VPU_DEC_POLL_TARGETS), by raw index. Each frame takes one, in the order given. */
+    static constexpr uint32_t kMaxArmed = 6u;
+    struct Target {
+        bool     direct = false;    // else the driver copies it
+        uint32_t surfaceId = 0;     // else still to be asked for
+        uint8_t  dstUuid[16]{};
+    } targets[32];
+    bool     direct = false;
+    uint32_t armedCount = 0, spareCount = 0;    // given to the decoder; of those, left by frames without a picture
 
     /* 正在等待 guest ACK 的单条 Dbuf 或 Demt 请求 */
     struct WaitGuestReply {
@@ -1028,6 +1041,69 @@ private:
         (void)waitForGuestReply(cc("Demt"), reqId, 1500u, ackErr, dummySid, nullptr);
     }
 
+    /* A picture of the guest's pool to decode a frame into. */
+    bool askSurface(uint64_t token, uint32_t &sid, uint8_t dstUuid[16], int32_t &err) {
+        uint64_t reqId = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            reqId = nextHostReq++;
+            waitReply = WaitGuestReply{};
+            waitReply.waiting = true;
+            waitReply.type = cc("Dbuf");
+            waitReply.reqId = reqId;
+        }
+        err = -12912;
+        WireBuilder w(cc("Dbuf"), kFlagHostReq, uuid, reqId);
+        w.s64(cc(",frm"), int64_t(token));
+        if (!bridge.sendToGuest(clientId, w.buf.data(), uint32_t(w.buf.size()))) return false;
+        const bool got = waitForGuestReply(cc("Dbuf"), reqId, 1500u, err, sid, dstUuid);
+        if (got && err == 0 && sid != 0u) return true;
+        logSessionErr("Dbuf failed got=%d dbErr=%d sid=%u", got ? 1 : 0, err, sid);
+        if (!err) err = -12912;
+        return false;
+    }
+
+    /* Give the decoder a place for the oldest frame that has none yet. */
+    bool armNext() {
+        uint64_t token = 0;
+        bool image = true;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!direct || stopping || faulted) return false;
+            auto f = frames.begin();
+            while (f != frames.end() && f->armed) ++f;
+            if (f == frames.end()) return false;
+            if (spareCount) {
+                --spareCount;
+                f->armed = true;
+                return true;
+            }
+            if (armedCount >= kMaxArmed) return false;
+            f->armed = true;
+            token = f->token;
+            image = !(f->dfl & 2u);
+        }
+        Target t;
+        int32_t err = 0;
+        int raw = -1;
+        if (image && askSurface(token, t.surfaceId, t.dstUuid, err)) {
+            raw = bridge.decArm(t.surfaceId, vpuSlot);
+            t.direct = raw >= 0;
+        } else {
+            t.surfaceId = 0;
+        }
+        if (raw < 0) raw = bridge.decArm(0u, vpuSlot);
+        std::lock_guard<std::mutex> lk(mu);
+        if (raw < 0 || raw >= int(sizeof(targets) / sizeof(targets[0]))) {
+            logSessionErr("no place for a picture cid=%u", clientId);
+            faulted = true;
+            return false;
+        }
+        targets[raw] = t;
+        ++armedCount;
+        return true;
+    }
+
     void workerLoop(X1EVtVpuDecOpenReq openReq) {
         bool vpuDrainedForFin = false;
         auto firstSubmission = std::chrono::steady_clock::time_point{};
@@ -1056,8 +1132,11 @@ private:
             /* 队首仍含参数集，保留原 token、异步回包和待办 dfin。 */
             for (auto &f : frames) {
                 f.submitted = false;
+                f.armed = false;
                 f.hiddenSeen = 0;
             }
+            direct = false;
+            armedCount = spareCount = 0;
             totalSubmitted = 0;
             vpuDrainedForFin = false;
             logSessionErr("startup reopened cid=%u replay=%zu", clientId, frames.size());
@@ -1128,6 +1207,8 @@ private:
                 }
             }
 
+            while (armNext()) {}
+
             /* 轮询 VPU 输出事件（仅 1ms，避免阻塞编码会话） */
             X1EVtVpuDecPollResp ev{};
             const int pr = (vpuSlot != UINT32_MAX) ? bridge.decPoll(vpuSlot, ev, haveSubmitted ? 1u : 0u) : -1;
@@ -1159,6 +1240,18 @@ private:
                     }
                 }
                 if (intermediate) continue;
+                Target target;
+                if (direct) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (ev.raw_idx < sizeof(targets) / sizeof(targets[0])) {
+                        target = targets[ev.raw_idx];
+                        targets[ev.raw_idx] = Target{};
+                        --armedCount;
+                    } else if (matched) {
+                        for (const auto &f : frames)
+                            if (f.token == ev.token && f.armed) ++spareCount;
+                    }
+                }
                 const bool dropped = (ev.flags & X1E_VPU_DEC_POLL_DROPPED) != 0u || ev.raw_idx == 0xFFFFFFFFu;
                 const bool doNotOutput = (dfl & 2u) != 0u;
                 if (!matched || ev.status != 0 || dropped || doNotOutput) {
@@ -1169,40 +1262,16 @@ private:
                         sendDemtAndWaitAck(ev.token, dfl, ev.status ? ev.status : 0, false, nullptr);
                     }
                 } else {
-                    uint64_t dbufReq = 0;
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        dbufReq = nextHostReq++;
-                        waitReply = WaitGuestReply{};
-                        waitReply.waiting = true;
-                        waitReply.type = cc("Dbuf");
-                        waitReply.reqId = dbufReq;
+                    int32_t emitErr = 0;
+                    const bool have = target.surfaceId != 0u || askSurface(ev.token, target.surfaceId, target.dstUuid, emitErr);
+                    const uint32_t copyTo = have && !target.direct ? target.surfaceId : 0u;
+                    const bool emitted = bridge.decEmit(clientId, copyTo, vpuSlot, ev.raw_idx) && have;
+                    if (have && !emitted) {
+                        logSessionErr("decEmit failed cid=%u sid=%u slot=%u raw=%u (%ux%u str=%u uvOff=%u)",
+                                      clientId, target.surfaceId, vpuSlot, ev.raw_idx, ev.width, ev.height, ev.stride, ev.uv_offset);
+                        emitErr = -12912;
                     }
-                    WireBuilder wb(cc("Dbuf"), kFlagHostReq, uuid, dbufReq);
-                    wb.s64(cc(",frm"), int64_t(ev.token));
-                    bool emittedOk = false;
-                    int32_t emitErr = -12912;
-                    uint8_t dstUuid[16]{};
-                    if (bridge.sendToGuest(clientId, wb.buf.data(), uint32_t(wb.buf.size()))) {
-                        int32_t dbErr = 0;
-                        uint32_t sid = 0;
-                        const bool gotDbuf = waitForGuestReply(cc("Dbuf"), dbufReq, 1500u, dbErr, sid, dstUuid);
-                        if (gotDbuf && dbErr == 0 && sid != 0u) {
-                            emittedOk = bridge.decEmit(clientId, sid, vpuSlot, ev.raw_idx);
-                            if (!emittedOk) {
-                                logSessionErr("decEmit failed cid=%u sid=%u slot=%u raw=%u (%ux%u str=%u uvOff=%u)",
-                                              clientId, sid, vpuSlot, ev.raw_idx, ev.width, ev.height, ev.stride, ev.uv_offset);
-                            }
-                            emitErr = emittedOk ? 0 : -12912;
-                        } else {
-                            logSessionErr("Dbuf failed got=%d dbErr=%d sid=%u", gotDbuf ? 1 : 0, dbErr, sid);
-                            bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
-                            emitErr = dbErr ? dbErr : -12912;
-                        }
-                    } else {
-                        bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
-                    }
-                    sendDemtAndWaitAck(ev.token, dfl, emitErr, emittedOk, dstUuid);
+                    sendDemtAndWaitAck(ev.token, dfl, emitErr, emitted, target.dstUuid);
                 }
 
                 {
@@ -1221,6 +1290,9 @@ private:
                     }
                     releaseHeldAsyncRepliesLocked();
                 }
+                continue;
+            } else if (!pr && !direct && (ev.flags & X1E_VPU_DEC_POLL_TARGETS)) {
+                direct = true;
                 continue;
             } else if (pr < 0) {
                 if (retryStartup(pr)) continue;
@@ -1351,7 +1423,7 @@ public:
             req.level        = parsed.hfiLevel;
             req.tier         = parsed.hfiTier;
             req.color_info   = parsed.colorInfo;
-            req.decode_order = 1u;
+            req.decode_order = X1E_VPU_DEC_ORDER_DECODE | X1E_VPU_DEC_ORDER_DIRECT;
 
             uint32_t slot = UINT32_MAX;
             if (!bridge.decOpen(req, slot)) {
@@ -1370,12 +1442,20 @@ public:
                 workerThread = std::thread(&DecoderSession::workerLoop, this, req);
             }
 
+            // Laid out as the decoder writes them (Linux iris_buffer.c, the NV12 and P010 layouts), it needs no copy.
+            // The extended pixels make room for its whole blocks. After UniXNU-xiaomipad8pro VideoZeroCopy.h
+            // (Copyright (c) 2026 Leo Zhang, BSD-2-Clause-Patent).
+            const uint32_t sample = cfg.bitDepth == 10u ? 2u : 1u, align = 128u * sample;
+            const uint32_t wantW = std::max(cfg.codedW, cfg.width), rows = (std::max(cfg.codedH, cfg.height) + 31u) & ~31u;
+            const auto stride = [&](uint32_t w) { return (w * sample + align - 1u) & ~(align - 1u); };
             NSDictionary *pba = @{
                 @"Width" : @(cfg.width),
                 @"Height" : @(cfg.height),
                 @"PixelFormatType" : @[@(cfg.pixelFormatFourcc())],
-                @"BytesPerRowAlignment" : @(64),
-                @"PlaneAlignment" : @(256),
+                @"BytesPerRowAlignment" : @(align),
+                @"PlaneAlignment" : @(4096),
+                @"ExtendedPixelsBottom" : @(rows - cfg.height),
+                @"ExtendedPixelsRight" : @(stride(wantW) > stride(cfg.width) ? wantW - cfg.width : 0u),
                 @"IOSurfaceProperties" : @{},
             };
             WireBuilder wp(cc("Dpba"), 0, uuid, 0);

@@ -28,6 +28,7 @@
 #define X1E_VTPV_HOST_SEL_VPU_DEC_EMIT   11u /* structIn: X1EVtVpuDecEmitReq */
 #define X1E_VTPV_HOST_SEL_VPU_DEC_DRAIN  12u /* in[2]: slotId, keepAlive (0/1) */
 #define X1E_VTPV_HOST_SEL_VPU_DEC_CLOSE  13u /* in[1]: slotId */
+#define X1E_VTPV_HOST_SEL_VPU_DEC_ARM    14u /* in[2]: surfaceId or 0, slotId; out[1]: raw index */
 
 #define X1E_VTPV_MAX_SIDEBAND_SURFACES  5u
 #define X1E_VTPV_HOST_RX_QUEUE_BYTES    (4u * 1024u * 1024u)
@@ -116,7 +117,7 @@ typedef struct X1EVtVpuDecOpenReq {
     uint32_t level;
     uint32_t tier;
     uint32_t color_info;
-    uint32_t decode_order;
+    uint32_t decode_order; /* X1E_VPU_DEC_ORDER_* */
     uint32_t reserved;
 } X1EVtVpuDecOpenReq;
 
@@ -130,6 +131,9 @@ typedef struct X1EVtVpuDecSubmitReq {
 
 #define X1E_VPU_DEC_POLL_DROPPED (1u << 0)
 #define X1E_VPU_DEC_POLL_LAST    (1u << 1)
+#define X1E_VPU_DEC_POLL_TARGETS (1u << 2) /* with EAGAIN: the session decodes into the pictures given by DEC_ARM */
+#define X1E_VPU_DEC_ORDER_DECODE (1u << 0)
+#define X1E_VPU_DEC_ORDER_DIRECT (1u << 1) /* ask for that */
 #define X1E_VPU_DEC_PIC_NOSHOW   0x40u /* pic_type, matches X1E_HFI_PIC_NOSHOW */
 
 typedef struct X1EVtVpuDecPollResp {
