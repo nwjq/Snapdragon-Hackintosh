@@ -7,7 +7,11 @@
 #                          (21deec4 bb12492 5d76ba3 d611425 be181ba d24fb76 2312695, metal-plan part of 3d30634,
 #                          by Jelly10086) and the frame hold method. build-bundle-on-mac.sh applies the frontend
 #                          half (the same commits, 38d0e19 6a24ac4 1d87a67) from patches/frontend-smooth.patch
+#                        + patches/NativeMetal-x1e-upstream-1224.patch: fixes of pull requests 81, 92, 98, 102 and 105
+#                          (unbound color attachments, integer vertex formats, indirect argument buffers). Its
+#                          frontend half is patches/frontend-upstream-1224.patch
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
+#                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
 #   venv/                Python with meson's mako dependency
 #
@@ -24,7 +28,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-smooth.patch,mesa-85fda3b-x1e-ir3.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-smooth.patch,NativeMetal-x1e-upstream-1224.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-x1e-spill.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -41,11 +45,18 @@ fi
 if ! grep -q nm_v2_device_frame_hold src/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-smooth.patch"
 fi
+if ! grep -q NM_VTX_DST_REGID_FLOAT_CONVERT src/schema/include/native_metal/command_batch.h; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-upstream-1224.patch"
+fi
 
 if [ ! -d mesa ]; then
   git clone -q --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git mesa
   git -C mesa checkout -q 85fda3b36405bcaea8bffc64aa4f2651dc90770d
   git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-x1e-ir3.patch"
+fi
+if ! grep -q find_sorted_u32 mesa/src/freedreno/ir3/ir3_spill.c; then
+  git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-x1e-spill.patch"
+  rm -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a # built again below
 fi
 
 if [ ! -x venv/bin/python3 ]; then
@@ -71,5 +82,5 @@ if [ ! -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a ]; then
     src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
     src/util/libmesa_util.a src/util/libmesa_util_simd.a
 fi
-echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + smooth, Mesa 85fda3b + ir3 fixes"
+echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + smooth + upstream-1224, Mesa 85fda3b + ir3 and spill fixes"
 REMOTE_EOF

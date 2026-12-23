@@ -1,0 +1,494 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 817728a..0ff8b39 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -206,6 +206,8 @@ enum class AirArgKind : uint8_t {
+     InstanceId,
+     BaseVertex,
+     BaseInstance,
++    AmplificationId,
++    AmplificationCount,
+     Position,
+     VertexInput,
+     FragmentInput,
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index e21d75d..88a3da6 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -242,6 +242,11 @@ typedef struct NmAirBinding {
+     char     name[64];
+ } NmAirBinding;
+ 
++/* NmAirIoSlot.interp_mode for Vertex Shader non-sysval inputs: scalar class of the stage_in attribute.
++ * FLOAT makes the runtime set NM_VTX_DST_REGID_FLOAT_CONVERT so integer vertex formats are converted on fetch. */
++#define NM_AIR_VS_INPUT_TYPE_FLOAT UINT32_C(2)
++#define NM_AIR_VS_INPUT_TYPE_INT   UINT32_C(3)
++
+ typedef struct NmAirIoSlot {
+     uint32_t location;           /* Metal attribute/varying/color index */
+     uint32_t slot;               /* Mesa gl_vert_attrib / gl_varying_slot / gl_frag_result */
+@@ -250,7 +255,7 @@ typedef struct NmAirIoSlot {
+     uint32_t compmask;           /* Component bitmask (non-zero on all active inputs & outputs) */
+     uint32_t half;               /* 1 if 16-bit half register */
+     uint32_t sysval;             /* 1 if system value */
+-    uint32_t interp_mode;        /* 0=smooth, 1=flat, 2=noperspective */
++    uint32_t interp_mode;        /* FS: 0=smooth, 1=flat, 2=noperspective; VS input: NM_AIR_VS_INPUT_TYPE_* */
+     uint32_t bary;               /* FS input: 1 if fetched varying via bary.f */
+     uint32_t flat;               /* FS input: 1 if flat varying */
+     uint32_t aliased_components; /* FS output: aliased component mask */
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 1acd37b..e4e3ed6 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -181,6 +181,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::BaseVertex;
+         } else if (key == "air.base_instance") {
+             arg.kind = AirArgKind::BaseInstance;
++        } else if (key == "air.amplification_id") {
++            arg.kind = AirArgKind::AmplificationId;
++        } else if (key == "air.amplification_count") {
++            arg.kind = AirArgKind::AmplificationCount;
+         } else if (key == "air.position") {
+             arg.kind = AirArgKind::Position;
+         } else if (key == "air.vertex_input") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index c6ae63b..c9a0146 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1835,6 +1835,22 @@ private:
+             case AirArgKind::BaseInstance:
+                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                 break;
++            case AirArgKind::AmplificationId:
++                if (entry_.stage == AirStage::Compute) {
++                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
++                                "air.amplification_id is not valid in compute shaders");
++                }
++                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
++                break;
++            case AirArgKind::AmplificationCount:
++                if (entry_.stage == AirStage::Compute) {
++                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
++                                "air.amplification_count is not valid in compute shaders");
++                }
++                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
++                break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+                 break;
+@@ -2060,6 +2076,8 @@ private:
+                     av.ssa = raw;
+                 }
+                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
++                meta_.input_interp_by_slot[VERT_ATTRIB_GENERIC0 + loc] =
++                    fp ? NM_AIR_VS_INPUT_TYPE_FLOAT : NM_AIR_VS_INPUT_TYPE_INT;
+                 if (!arg.arg_name.empty()) {
+                     meta_.input_name_by_slot[VERT_ATTRIB_GENERIC0 + loc] = arg.arg_name;
+                 }
+@@ -4305,6 +4323,11 @@ private:
+         if (ptr.kind != PtrKind::DeviceBuffer) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic cmpxchg on non-device/non-threadgroup pointer");
+         }
++        for (auto &b : meta_.bindings) {
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
++                b.access |= NM_AIR_ACCESS_WRITE;
++            }
++        }
+         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+         struct _nir_ssbo_atomic_swap_indices idx{};
+@@ -5620,11 +5643,39 @@ private:
+             if (contains(name, ".store.") && args.size() >= 2) {
+                 return lower_store(ptr, args[1], 4);
+             }
+-            if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[1].ssa && args[2].ssa) {
+-                nir_def *old = nullptr;
+-                if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
+-                out.ssa = old;
+-                return true;
++            if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[2].ssa) {
++                if (args[1].ssa) {
++                    nir_def *old = nullptr;
++                    if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
++                    out.ssa = old;
++                    return true;
++                }
++                if (args[1].is_ptr) {
++                    // Apple AIR atomic_compare_exchange_weak_explicit:
++                    //   iN @air.atomic.{global,local}.cmpxchg.weak.iN(
++                    //       ptr atomic_obj, ptr expected_ptr, iN desired, ...)
++                    // Loads *expected_ptr, runs atomic cmpxchg(obj, expected, desired) -> old,
++                    // writes old back to *expected_ptr (no-op on success since old == expected;
++                    // updates *expected_ptr on failure), and returns old (or i1 ok if i1).
++                    const uint32_t val_tid = args[2].type_id;
++                    const uint32_t align = (args[2].ssa->bit_size == 64u) ? 8u : 4u;
++                    AirVal exp_val;
++                    if (!lower_load(args[1].ptr, val_tid, align, exp_val) || !exp_val.ssa) {
++                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                                    name + " failed to load expected pointer");
++                    }
++                    nir_def *old = nullptr;
++                    if (!lower_atomic_cmpxchg(ptr, exp_val.ssa, args[2].ssa, is_local, old)) return false;
++                    AirVal old_val;
++                    old_val.type_id = val_tid;
++                    old_val.ssa = old;
++                    if (!lower_store(args[1].ptr, old_val, align)) return false;
++                    const bool ret_i1 = (inst.type_id < cur_mod_->types.size() &&
++                                         cur_mod_->types[inst.type_id].kind == TypeKind::Integer &&
++                                         cur_mod_->types[inst.type_id].bit_width == 1u);
++                    out.ssa = ret_i1 ? nir_ieq(&b_, old, exp_val.ssa) : old;
++                    return true;
++                }
+             }
+             if (args.size() >= 2 && args[1].ssa) {
+                 const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
+@@ -7106,6 +7157,19 @@ private:
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
+                                 }
++                                if (p.kind == PtrKind::DeviceBuffer) {
++                                    // Graphics stages (VS/FS) do not carry compute's __nm_buf_va_table,
++                                    // while NativeAdrenoMetalV2 zeroes unbound DeviceBuffer descriptors
++                                    // (Turnip null SSBO) and packs bound DeviceBuffers with elements >= 1.
++                                    // resinfo.b (get_ssbo_size) returns 0 iff the slot is unbound/null.
++                                    if (opts_.bindless) meta_.uses_bindless = true;
++                                    nir_def *buf = opts_.bindless
++                                                       ? make_bindless_handle(stage_desc_set(), p.desc_slot)
++                                                       : nir_imm_int(&b_, static_cast<int>(p.metal_index));
++                                    struct _nir_get_ssbo_size_indices sidx{};
++                                    nir_def *sz = _nir_build_get_ssbo_size(&b_, 32, buf, sidx);
++                                    return nir_ieq_imm(&b_, sz, 0);
++                                }
+                                 return nullptr;
+                             }
+                             case PtrKind::LocalAlloca:
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index c24fc26..961f547 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -19,7 +19,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v59-x1e-ro-tex-unroll4+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v59-x1e-ro-tex-unroll4-nm81-nm105+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 35b1b32..1f5ec87 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -622,6 +622,16 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
+ 
+ } // namespace
+ 
++// Which colour attachments a render pass binds: bit i set when colors[i] has a pixel format (Metal allows a nil texture at
++// an index a pipeline still writes; Apple GPUs drop those writes, and the RB here would write through a zero MRT base).
++static uint8_t pass_color_mask(const NmRenderPassBeginPayload &rp) {
++    uint8_t mask = 0u;
++    for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
++        if (rp.colors[i].pixel_format != NM_FMT_NONE) mask |= static_cast<uint8_t>(1u << i);
++    }
++    return mask;
++}
++
+ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
+                                             uint64_t expected_as_generation, const IbLimits &limits,
+                                             int verify_checksum, SegmentedBatch &out) {
+@@ -742,6 +752,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool has_stencil_plane = false;
+         bool ds_is_s8_only = false;
+         uint32_t color_count = 0u;
++        // Colour attachments the pass actually binds (bit i = colors[i] has a texture); 0xFF = not known, mask nothing.
++        uint8_t color_mask = 0xFFu;
+         uint32_t draw_idx = 0u;
+         // Phase A intra-pass redundant state skip cache (zero heap allocations).
+         bool last_pipe_valid = false;
+@@ -1001,13 +1013,32 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return stack_n + static_cast<uint32_t>(heap_added.size());
+     };
+ 
++    // Colour mask of the pass being sized: a pipeline writing an unbound attachment is emitted inline, not as SDS.
++    uint8_t est_color_mask = 0xFFu;
++    auto pipeline_writes_unbound = [&](uint32_t idx) -> bool {
++        const auto &c = commands[idx];
++        if (est_color_mask == 0xFFu || c.payload_bytes < sizeof(NmRenderPipelinePayload)) return false;
++        const uint8_t *src = batch_bytes + hdr.payload_offset + c.payload_offset;
++        if (c.payload_bytes >= sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload)) {
++            NmRenderPipelineMrtExtPayload ext{};
++            std::memcpy(&ext, src + sizeof(NmRenderPipelinePayload), sizeof(ext));
++            for (uint32_t i = 0u; i < ext.mrt_count && i < 8u; ++i) {
++                if (ext.mrts[i].pixel_format != NM_FMT_NONE && (est_color_mask & (1u << i)) == 0u) return true;
++            }
++            return false;
++        }
++        NmRenderPipelinePayload p{};
++        std::memcpy(&p, src, sizeof(p));
++        return p.mrt0_format != NM_FMT_NONE && (est_color_mask & 1u) == 0u;
++    };
++
+     auto estimate_inner_cmd_dwords = [&](uint32_t idx) -> uint32_t {
+         const auto &c = commands[idx];
+         switch (c.opcode) {
+             case NM_CMD_NOP: return 2u;
+             case NM_CMD_BIND_RENDER_PIPELINE:
+                 // + SYSMEM SB6_FS_TEX load (9 dwords) after a framebuffer-fetch pipeline.
+-                return ((c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL) ? 64u : 400u) +
++                return ((c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL && !pipeline_writes_unbound(idx)) ? 64u : 400u) +
+                        ((bind_fb_fetch_mask(c) != 0u) ? 12u : 0u);
+             case NM_CMD_SET_VIEWPORT_SCISSOR: {
+                 const uint32_t cnt = (c.payload_bytes >= sizeof(NmViewportScissorPayload))
+@@ -1134,17 +1165,33 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     std::memcpy(&ext2, cur_pipe_ptr + off_ext2, sizeof(ext2));
+                     ext2_ptr = &ext2;
+                 }
++                // A pipeline colour output whose attachment the pass leaves nil: drop its writes (format NONE turns the
++                // MRT's output mask, component enable and SP output register off), and emit the pipeline inline instead of
++                // through its pre-baked SDS, which has the writes on.
++                bool mask_unbound = false;
++                if (mrt_ext_ptr != nullptr) {
++                    for (uint32_t i = 0u; i < mrt_ext.mrt_count && i < 8u; ++i) {
++                        if (mrt_ext.mrts[i].pixel_format != NM_FMT_NONE && (pstate.color_mask & (1u << i)) == 0u) {
++                            mrt_ext.mrts[i].pixel_format = NM_FMT_NONE;
++                            mask_unbound = true;
++                        }
++                    }
++                } else if (rp_pl.mrt0_format != NM_FMT_NONE && (pstate.color_mask & 1u) == 0u) {
++                    rp_pl.mrt0_format = NM_FMT_NONE;
++                    mask_unbound = true;
++                }
++                const bool use_sds_state = (sds_va != 0ULL) && !mask_unbound;
+                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                 if (!record_only) {
+                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
+-                    const uint32_t pipe_budget = ((sds_va != 0ULL) ? 64u : 404u) + fb_load_budget + oq_z_budget;
++                    const uint32_t pipe_budget = (use_sds_state ? 64u : 404u) + fb_load_budget + oq_z_budget;
+                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                if (sds_va != 0ULL) {
++                if (use_sds_state) {
+                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
+                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
+                         if (rs != NM_EMIT_OK) return rs;
+@@ -2397,6 +2444,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                              rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
+                         gmem_pstate.color_count = rp.color_count;
++                        gmem_pstate.color_mask = pass_color_mask(rp);
+                         std::vector<NmOqSlotDesc> gmem_oq_slots = cur_pass_oq.slots;
+                         if (!gmem_oq_slots.empty()) {
+                             gmem_pstate.oq_vis_buf_va = cur_pass_oq.vis_buf_va;
+@@ -3102,6 +3150,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                          cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
+                                     p2_pstate.color_count = cand_rp.color_count;
++                                    p2_pstate.color_mask = pass_color_mask(cand_rp);
+                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
+                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
+                                     }
+@@ -3857,6 +3906,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 }
+                                 sys_fb_raster_order = true;
+                             }
++                            est_color_mask = pass_color_mask(rp);
+                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
+                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) +
+                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
+@@ -4299,6 +4349,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
+                          rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                     cur_pass_state.color_count = rp.color_count;
++                    cur_pass_state.color_mask = pass_color_mask(rp);
+                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
+                     for (uint32_t i = 0; i < rp.color_count; ++i) {
+                         if ((resolve_mask & (1u << i)) != 0u &&
+@@ -4523,7 +4574,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
+                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
+                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
+-                    cs.half_regs > 63u || cs.branchstack > 63u) {
++                    cs.half_regs > 63u || cs.branchstack > 64u) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 cs.shader_token = shader_desc.token;
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 8303a82..0607c1a 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1416,7 +1416,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+     // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
+     if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
+         state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
+-        state.half_regs > 63u || state.branchstack > 63u) {
++        state.half_regs > 63u || state.branchstack > 64u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 0415903..af45c45 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1832,8 +1832,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
+-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+-        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
++        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 64u ||
++        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 64u ||
+         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+@@ -3014,7 +3014,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         const auto &a = pl.attrs[i];
+         const uint32_t dst_reg = a.dst_regid & 0xFFu;
+         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
+-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
++        const bool convert_to_float = (a.dst_regid & NM_VTX_DST_REGID_FLOAT_CONVERT) != 0u;
++        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0x1FFFu) != 0u) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+         bool is_float = true;
+@@ -3024,6 +3025,9 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         if (hw_vfmt == FMT6_NONE) {
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
++        if (convert_to_float) {
++            is_float = true;
++        }
+         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
+         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 9e15707..114c0bb 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -821,9 +821,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 cpu_tag,
+             }));
+         }
+-        let res = self
++        let res = retry_submit_on_busy(|| self
+             .transport
+-            .call_tunnel(method::SUBMIT_MANIFEST_FLEX, &wire[..len], as_bytes_mut(rep));
++            .call_tunnel(method::SUBMIT_MANIFEST_FLEX, &wire[..len], as_bytes_mut(rep)));
+         if matches!(
+             res,
+             Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST_FLEX))
+@@ -2536,11 +2536,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                         .copy_from_slice(as_bytes(&leg));
+                 }
+             }
+-            let res = self.transport.call_tunnel(
++            let res = retry_submit_on_busy(|| self.transport.call_tunnel(
+                 method::SUBMIT_MANIFEST,
+                 as_bytes(&mreq),
+                 as_bytes_mut(&mut rep),
+-            );
++            ));
+             if matches!(
+                 res,
+                 Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
+@@ -2550,8 +2550,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     })
+             ) {
+                 self.manifest_submit_supported = false;
+-                self.transport
+-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
++                retry_submit_on_busy(|| self.transport
++                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep)))
+             } else {
+                 if res.is_ok() {
+                     self.manifest_submit_count += 1;
+@@ -2576,11 +2576,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     bytes: access,
+                 };
+             }
+-            let res = self.transport.call_tunnel(
++            let res = retry_submit_on_busy(|| self.transport.call_tunnel(
+                 method::SUBMIT,
+                 as_bytes(&sub_scoped),
+                 as_bytes_mut(&mut rep),
+-            );
++            ));
+             if matches!(
+                 res,
+                 Err(XnuAdrenoError::IoKitError {
+@@ -2589,14 +2589,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 })
+             ) {
+                 self.scoped_submit_supported = false;
+-                self.transport
+-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
++                retry_submit_on_busy(|| self.transport
++                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep)))
+             } else {
+                 res
+             }
+         } else {
+-            self.transport
+-                .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
++            retry_submit_on_busy(|| self.transport
++                .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep)))
+         };
+         if let Err(e) = submit_res {
+             let g = self.address_space_generation;
+@@ -3201,6 +3201,37 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+     }
+ }
+ 
++/// Transient kernel ring saturation (`kIOReturnBusy`).
++const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
++/// Total retry window before a busy submit is reported as a failure.
++const SUBMIT_BUSY_RETRY_DEADLINE: Duration = Duration::from_millis(2000);
++
++/// Retries a kernel submit with bounded backoff while it returns `kIOReturnBusy`.
++fn retry_submit_on_busy<T, F>(mut f: F) -> Result<T, XnuAdrenoError>
++where
++    F: FnMut() -> Result<T, XnuAdrenoError>,
++{
++    let start = Instant::now();
++    let mut attempt: u32 = 0;
++    loop {
++        match f() {
++            Err(XnuAdrenoError::IoKitError {
++                status: K_IORETURN_BUSY,
++                ..
++            }) if start.elapsed() < SUBMIT_BUSY_RETRY_DEADLINE => {
++                let backoff_us = match attempt {
++                    0..=3 => 200,
++                    4..=15 => 500,
++                    _ => 1000,
++                };
++                attempt = attempt.saturating_add(1);
++                std::thread::sleep(Duration::from_micros(backoff_us));
++            }
++            other => return other,
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index 806e591..e521fe5 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -432,6 +432,9 @@ typedef struct NmVertexBufferBinding {
+     uint32_t step_function;
+ } NmVertexBufferBinding;
+ 
++/* NmVertexAttributeDesc::dst_regid bit 12: convert integer vertex data to float on fetch (VFD _float=1). */
++#define NM_VTX_DST_REGID_FLOAT_CONVERT UINT32_C(0x1000)
++
+ typedef struct NmVertexAttributeDesc {
+     uint32_t buffer_index;
+     uint32_t offset;
