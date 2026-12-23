@@ -341,6 +341,15 @@ int main() {
             assert(cfg.width == w && cfg.height == h && cfg.hfiLevel == 12);
             assert(cfg.codedW == cw && cfg.codedH == ch);
         };
+        // Main profile: 8 bits, or 10 with high_bitdepth. Not 12.
+        for (uint8_t bits : {0x0c, 0x4c, 0x6c}) {
+            const uint8_t config[] = {0x81, 12, bits, 0};
+            x1e_vt_dec::DecStreamConfig cfg{};
+            cfg.width = 3840;
+            cfg.height = 2160;
+            assert(x1e_vt_dec::parseAv1CConfig(config, sizeof(config), cfg) == (bits != 0x6c));
+            if (bits != 0x6c) assert(cfg.bitDepth == (bits == 0x4c ? 10u : 8u) && cfg.pixelFormatFourcc() == (bits == 0x4c ? cc("x420") : cc("420v")));
+        }
         checkAv1(3840, 2160, 3840, 2176);
         checkAv1(1920, 1088, 1920, 1104);
         checkAv1(1920, 1080, 1920, 1088);
