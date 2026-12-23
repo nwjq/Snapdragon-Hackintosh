@@ -107,7 +107,7 @@ struct Mock : x1e_vt_dec::IDecBridge {
         return 1;
     }
     bool decEmit(uint32_t, uint32_t surface, uint32_t, uint32_t) override { return surface == 8; }
-    bool decDrain(uint32_t, bool) override { return true; }
+    bool decDrain(uint32_t, bool) override { assert(!"drain with pictures on the way"); return false; }
     void run() {
         // Convert the existing Annex-B fixture to a format description and sample.
         const uint8_t *au = kX1EDecAvcAu;
@@ -181,7 +181,11 @@ struct Av1Playback : Mock {
             ++emptyPolls;
             return 0;
         }
-        if (++polls == 1) return 0;
+        if (++polls == 1) {
+            // Mapping the buffers of a 4K stream takes longer than 100 ms.
+            if (!outputs) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            return 0;
+        }
         ev.token = submitted.front();
         if (ev.token == 2 && polls <= 3) {
             ev.pic_type = X1E_VPU_DEC_PIC_NOSHOW;

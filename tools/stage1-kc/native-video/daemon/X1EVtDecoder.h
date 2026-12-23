@@ -1031,6 +1031,7 @@ private:
     void workerLoop(X1EVtVpuDecOpenReq openReq) {
         bool vpuDrainedForFin = false;
         auto firstSubmission = std::chrono::steady_clock::time_point{};
+        auto lastProgress = firstSubmission;
         bool retried = false;
         auto retryStartup = [&](int rc) {
             if (rc != kDecSystemError || retried) return false;
@@ -1093,13 +1094,13 @@ private:
                     vpuDrainedForFin = false;
                     sendStatusReply(cc("dfin"), req, 0);
                 } else if (finishWanted && submitSlot == UINT32_MAX && haveSubmitted && !vpuDrainedForFin) {
-                    // AVPlayer primes AV1 with one DoNotOutput sample and
-                    // immediately finishes it. Let that picture complete on its
-                    // own. Draining during startup can wedge VPU33 after resume.
-                    const bool priming = cfg.hfiCodec == 4u && totalSubmitted == 1 &&
-                        frames.size() == 1 && (frames.front().dfl & 2u);
-                    needDrainForFin = !priming ||
-                        std::chrono::steady_clock::now() - firstSubmission >= std::chrono::milliseconds(100);
+                    // Pictures come out in decode order, so the submitted ones
+                    // complete on their own. Draining loses the references:
+                    // after the resume VPU33 reports every picture up to the
+                    // next key frame as corrupt, then stops. Only drain when
+                    // nothing moves, and never before the first AV1 picture.
+                    needDrainForFin = (cfg.hfiCodec != 4u || totalEmitted) &&
+                        std::chrono::steady_clock::now() - lastProgress >= std::chrono::milliseconds(500);
                 }
             }
 
@@ -1110,7 +1111,8 @@ private:
                     for (auto &f : frames) {
                         if (f.token == submitToken) { f.submitted = true; break; }
                     }
-                    if (totalSubmitted == 0) firstSubmission = std::chrono::steady_clock::now();
+                    lastProgress = std::chrono::steady_clock::now();
+                    if (totalSubmitted == 0) firstSubmission = lastProgress;
                     ++totalSubmitted;
                     vpuDrainedForFin = false;
                 } else if (subRc < 0) {
@@ -1130,6 +1132,7 @@ private:
             X1EVtVpuDecPollResp ev{};
             const int pr = (vpuSlot != UINT32_MAX) ? bridge.decPoll(vpuSlot, ev, haveSubmitted ? 1u : 0u) : -1;
             if (pr > 0) {
+                lastProgress = std::chrono::steady_clock::now();
                 uint32_t dfl = 1u;
                 bool matched = false;
                 bool intermediate = false;
@@ -1232,7 +1235,7 @@ private:
             // cannot send more samples. Fail this session, not the whole VPU.
             // Only check after an empty poll, never while delivering a frame.
             if (!stopping && cfg.hfiCodec == 4u && !totalEmitted && totalSubmitted &&
-                (vpuDrainedForFin || totalSubmitted >= kAsyncReplyCap ||
+                (finishWanted || totalSubmitted >= kAsyncReplyCap ||
                  (!frames.empty() && !(frames.front().dfl & 1u))) &&
                 std::chrono::steady_clock::now() - firstSubmission >= std::chrono::seconds(2)) {
                 logSessionErr("AV1 no first output cid=%u %ux%u queued=%zu",
