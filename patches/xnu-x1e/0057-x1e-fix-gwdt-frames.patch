@@ -1,0 +1,116 @@
+Subject: [PATCH] x1e: feed and arm the right frames of the SBSA watchdog
+
+The device tree lists the control frame at 0x1c840000 and the refresh frame at
+0x1c850000. The sleep code had them swapped, so arming, setting the timeout and
+disarming went to the refresh frame, while every feed wrote 1 to the control
+register. That turned the watchdog on with whatever timeout firmware had left.
+
+With the frames right the watchdog really resets the machine 90 s after the last
+feed. The sleep loop feeds every 5 s and naps for at most 2 s, the escort after
+wake feeds every 5 s for 3 minutes. One path was left unfed: a second sleep in
+those 3 minutes took our own running watchdog for a user's and stopped feeding
+after wake. Keep it as ours, and stop the escort before the frames are touched.
+Clear the upper timeout bits of version 1 hardware too.
+
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -35,7 +35,7 @@
+  *   - Keyboard IRQ: TLMM GPIO 67  @ 0x0F143000 (active-low)
+  *   - Trackpad IRQ: TLMM GPIO 3   @ 0x0F103000 (active-low)
+  *   - Power key:    PMK8350 PON   @ SPMI v7 observer (0x0C400000 / 0x0C440000, PPID 0x013, reg 0x10 bit 7)
+- *   - Watchdog:     ARM SBSA GWDT @ 0x1C840000 (refresh) / 0x1C850000 (control)
++ *   - Watchdog:     ARM SBSA GWDT @ 0x1C840000 (control) / 0x1C850000 (refresh)
+  */
+ 
+ #include <arm64/x1e_s2idle.h>
+@@ -82,8 +82,9 @@
+ #define X1E_PON_INT_RT_STS    0x10u
+ #define X1E_PON_KPDPWR_BIT    0x80u
+ 
+-#define X1E_GWDT_REFRESH_PHYS 0x1C840000ULL
+-#define X1E_GWDT_CTRL_PHYS    0x1C850000ULL
++/* Order of the device tree's reg, control frame first. */
++#define X1E_GWDT_CTRL_PHYS    0x1C840000ULL
++#define X1E_GWDT_REFRESH_PHYS 0x1C850000ULL
+ 
+ static volatile int x1e_sleep_on = 0;
+ static uint32_t x1e_sleep_poll_ms = 50u;
+@@ -126,6 +127,7 @@
+ static bool     x1e_slept_pending = false;
+ 
+ static bool          x1e_wdt_owned = false;
++static volatile bool x1e_wdt_asleep = false;    /* the sleep loop feeds, the escort of the last wake must not end it */
+ static uint32_t      x1e_wdt_saved_wcs = 0u;
+ static uint32_t      x1e_wdt_saved_wor = 0u;
+ static uint64_t      x1e_wdt_until = 0ULL;
+@@ -492,31 +494,46 @@
+ {
+ 	if (!x1e_sleep_wdt_en || x1e_gwdt_refresh == NULL || x1e_gwdt_ctrl == NULL) {
+ 		return;
++	}
++	/*
++	 * A second sleep within the escort of the last wake finds our own watchdog
++	 * running. Taking it for a user's would leave nobody to feed it after this
++	 * wake, and the machine would reset 90 s later.
++	 */
++	x1e_wdt_asleep = true;
++	if (x1e_wdt_call != NULL) {
++		(void)thread_call_cancel_wait(x1e_wdt_call);
+ 	}
+ 	uint32_t cur_wcs = x1e_gwdt_ctrl[0];
+ 	uint32_t cur_wor = x1e_gwdt_ctrl[2];
+-	if ((cur_wcs & 1u) != 0u && cur_wor >= 19200000u * 45u) {
+-		/* User watchdog already armed with >= 45s stage; keep & ping it */
+-		x1e_wdt_owned = false;
+-		x1e_gwdt_ping();
+-		return;
++	if (!x1e_wdt_owned) {
++		if ((cur_wcs & 1u) != 0u && cur_wor >= 19200000u * 45u) {
++			/* User watchdog already armed with >= 45s stage; keep & ping it */
++			x1e_gwdt_ping();
++			return;
++		}
++		x1e_wdt_saved_wcs = cur_wcs;
++		x1e_wdt_saved_wor = cur_wor;
+ 	}
+-	x1e_wdt_saved_wcs = cur_wcs;
+-	x1e_wdt_saved_wor = cur_wor;
+ 	x1e_gwdt_ctrl[0] = 0u;
+ 	__builtin_arm_dsb(DSB_SY);
+ 	x1e_gwdt_ctrl[2] = 19200000u * 45u; /* 45s WS0 / 90s WS1 hard reset */
++	if (((x1e_gwdt_ctrl[0xfccu / 4u] >> 16) & 0xfu) == 1u) {
++		x1e_gwdt_ctrl[3] = 0u; /* version 1 has 16 more offset bits */
++	}
+ 	__builtin_arm_dsb(DSB_SY);
+ 	x1e_gwdt_ctrl[0] = 1u;
+ 	__builtin_arm_dsb(DSB_SY);
+ 	x1e_gwdt_ping();
+ 	x1e_wdt_owned = true;
++	printf("[x1e-sleep] GWDT armed wcs=%#x wor=%#x (was %#x/%#x)\n",
++	    x1e_gwdt_ctrl[0], x1e_gwdt_ctrl[2], cur_wcs, cur_wor);
+ }
+ 
+ static void
+ x1e_gwdt_post_wake_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ {
+-	if (!x1e_wdt_owned) {
++	if (!x1e_wdt_owned || x1e_wdt_asleep) {
+ 		return;
+ 	}
+ 	x1e_gwdt_ping();
+@@ -539,6 +556,7 @@
+ static void
+ x1e_gwdt_start_wake_escort(void)
+ {
++	x1e_wdt_asleep = false;
+ 	if (!x1e_wdt_owned || x1e_wdt_call == NULL) {
+ 		return;
+ 	}
+@@ -938,6 +956,7 @@
+ 	const uint32_t max_s = os_atomic_load(&x1e_sleep_max_s, acquire);
+ 	const uint64_t limit_ticks = (uint64_t)max_s * frq;
+ 	uint64_t last_ping = start_cnt;
++	x1e_gwdt_ping(); /* taking the cores down has used up part of the 45 s */
+ 	int lid_open_debounce = 0;
+ 
+ 	/* Wait briefly if power button was held right when entering sleep */

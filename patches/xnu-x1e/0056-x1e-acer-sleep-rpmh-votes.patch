@@ -1,0 +1,855 @@
+Subject: [PATCH] x1e: lower the RPMh votes of the CPU subsystem in sleep
+
+Sleep powers the CPU subsystem off, but this kernel never told RPMh what it
+can do without meanwhile, so bus and memory votes of the boot chain stayed in
+force all night. Fill the sleep and wake sets of the APPS RSC right before the
+sleep loop, when the boot core is the only one left and interrupts are masked,
+and take them back right after it. The RSC sends them when the CPU subsystem
+goes down and comes up.
+
+The Acer starts with 0x146, which lets the memory and display buses go. Memory
+then runs at 200 MHz for the whole sleep instead of 768 MHz, read from the
+residency table of the always-on processor. The issued bits of the TCS stay 0
+all the same. debug.x1e_sleep_rpmh_mask or boot-arg x1e-sleep-rpmh-mask
+selects the resources, 0 turns it off, with the bits of upstream draft PR #29. 0x10, 0x80 and
+0x800 are refused, they ended in a black screen or a reset there. Adding 0x1
+works the plan out without writing. debug.x1e_sleep_rpmh shows that preview
+and what the last sleep planned, wrote and saw sent. Boards other than the
+Acer (acer-panel=2) cannot turn it on.
+
+Adapted from 0045-x1e-deep-sleep-psci-rpmh-pdc.patch in PR #29. It wakes every
+resource with a vote read from this machine instead of a guess and leaves one
+alone whose vote it cannot see. 0x1000 restores the PR's handling of rails.
+
+--- /dev/null
++++ b/osfmk/arm64/x1e_rpmh_sleep.h
+@@ -0,0 +1,573 @@
++/*
++ * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * RPMh votes the X1E80100 sends by itself when the CPU subsystem powers down
++ * (sleep set) and before it runs again (wake set). Register layout, command
++ * words, mask bits and write order come from x1e_rpmh_sleep.h in upstream draft
++ * PR #29. Votes to restore are chosen differently here:
++ *   - A resource is lowered only if its present vote is still visible in an
++ *     active TCS. The PR wakes unknown buses to 1/1 and rails to nothing.
++ *   - In one TCS the lower slot is the newer vote. Every request starts at slot
++ *     0, so a high slot can only hold what an older, longer request left.
++ *   - A bus never wakes below its firmware vote. A later kext vote may be hidden
++ *     by the next request, and the kexts repeat theirs after wake.
++ *
++ * Plain C without kernel headers, so the same code runs in a host test. The
++ * includer provides snprintf().
++ */
++#ifndef _ARM64_X1E_RPMH_SLEEP_H_
++#define _ARM64_X1E_RPMH_SLEEP_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#define X1E_RSC_PHYS            0x17520000ULL   /* APPS RSC, DRV2 */
++#define X1E_RSC_SIZE            0x3000u
++#define X1E_CMD_DB_PHYS         0x81C60000ULL
++#define X1E_CMD_DB_SIZE         0x20000u
++#define X1E_CMD_DB_MAGIC        0x0C0330DBu
++
++#define X1E_RSC_ID              0x000u
++#define X1E_RSC_SOLVER          0x004u
++#define X1E_RSC_CONFIG          0x00Cu
++#define X1E_TCS_BASE            0xD00u
++#define X1E_TCS_STRIDE          672u
++#define X1E_TCS_CMD_STRIDE      24u
++#define X1E_TCS_CONTROL         0x24u
++#define X1E_TCS_STATUS          0x28u   /* bit 0: idle */
++#define X1E_TCS_ENABLE          0x2Cu
++#define X1E_TCS_MSGID           0x34u
++#define X1E_TCS_ADDR            0x38u
++#define X1E_TCS_DATA            0x3Cu
++#define X1E_TCS_CMD_STATUS      0x40u   /* bit 8: issued */
++
++/* qcom,tcs-config of this RSC: three active, two sleep, two wake, no control TCS. */
++#define X1E_TCS_ACTIVE_N        3u
++#define X1E_TCS_SLEEP           3u
++#define X1E_TCS_WAKE            5u
++#define X1E_TCS_SET_N           2u
++#define X1E_TCS_N               7u
++#define X1E_TCS_CMDS            16u
++
++#define X1E_RPMH_WRITE          0x00010008u
++#define X1E_RPMH_WRITE_WAIT     0x00010108u     /* the wake waits for the answer */
++
++#define X1E_BCM_COMMIT          (1u << 30)
++#define X1E_BCM_VALID           (1u << 29)
++#define X1E_BCM_MAX             0x3FFFu
++#define X1E_BCM_LOWEST          (X1E_BCM_VALID | 1u)
++#define X1E_ARC_MAX             15u
++
++/* debug.x1e_sleep_rpmh_mask. Same bits as PR #29, except 0x01 and 0x1000. */
++#define X1E_RPMH_REHEARSE       0x0001u /* work the plan out, write nothing */
++#define X1E_RPMH_BUS            0x0002u /* MC0 SH0 SH1 to the lowest clock, SN0 SN4 CN0 QUPx off */
++#define X1E_RPMH_DDR_OFF        0x0004u /* MC0 SH0 SH1 and ACV off */
++#define X1E_RPMH_ADSP_RAILS     0x0008u /* lcx lmx */
++#define X1E_RPMH_MMCX           0x0010u /* forbidden: black screen after wake */
++#define X1E_RPMH_FOREIGN        0x0020u /* overwrite sleep or wake sets somebody else armed */
++#define X1E_RPMH_DISPLAY_BUS    0x0040u /* MM0 MM1 */
++#define X1E_RPMH_XO             0x0080u /* forbidden: hard reset */
++#define X1E_RPMH_CORE_RAILS     0x0100u /* cx mx ebi ddr gfx gmxc nsp */
++#define X1E_RPMH_ACV            0x0200u
++#define X1E_RPMH_MXC            0x0400u
++#define X1E_RPMH_LNOC_XO2       0x0800u /* forbidden: hard reset */
++#define X1E_RPMH_BLIND          0x1000u /* lower core and ADSP rails with an unknown vote too, as the PR does. They stay at 0. */
++#define X1E_RPMH_ALLOWED \
++	(X1E_RPMH_REHEARSE | X1E_RPMH_BUS | X1E_RPMH_DDR_OFF | X1E_RPMH_ADSP_RAILS | X1E_RPMH_FOREIGN | \
++	 X1E_RPMH_DISPLAY_BUS | X1E_RPMH_CORE_RAILS | X1E_RPMH_ACV | X1E_RPMH_MXC | X1E_RPMH_BLIND)
++
++enum x1e_rpmh_result {
++	X1E_RPMH_NONE,          /* nothing tried yet */
++	X1E_RPMH_OK,            /* armed, or a rehearsal that would have been */
++	X1E_RPMH_BAD_MASK,
++	X1E_RPMH_CORES_UP,      /* other cores are parked instead of off */
++	X1E_RPMH_NOT_CLEARED,   /* an earlier wake could not take its sets back */
++	X1E_RPMH_NO_MAP,
++	X1E_RPMH_NO_DB,
++	X1E_RPMH_LAYOUT,
++	X1E_RPMH_HW_SOLVER,
++	X1E_RPMH_BUSY,
++	X1E_RPMH_ARMED_BEFORE,
++	X1E_RPMH_NOTHING,
++	X1E_RPMH_FULL,
++	X1E_RPMH_WRITE_FAILED,
++	X1E_RPMH_RESULTS
++};
++
++struct x1e_rsc_io {
++	void     *ctx;
++	uint32_t (*rd)(void *ctx, uint32_t offset);
++	void     (*wr)(void *ctx, uint32_t offset, uint32_t value);
++	void     (*pause)(void *ctx);
++};
++
++/* The only resources this code may touch. Buses of one clock domain are neighbours. */
++struct x1e_rpmh_target {
++	char     name[9];
++	bool     bus;
++	uint16_t mask;
++	uint16_t off_mask;      /* a bus outside of it keeps the lowest clock */
++};
++
++#define X1E_RPMH_TARGETS 22u
++static const struct x1e_rpmh_target x1e_rpmh_targets[X1E_RPMH_TARGETS] = {
++	{ "MC0",      true,  X1E_RPMH_BUS | X1E_RPMH_DDR_OFF, X1E_RPMH_DDR_OFF },
++	{ "SH0",      true,  X1E_RPMH_BUS | X1E_RPMH_DDR_OFF, X1E_RPMH_DDR_OFF },
++	{ "SH1",      true,  X1E_RPMH_BUS | X1E_RPMH_DDR_OFF, X1E_RPMH_DDR_OFF },
++	{ "SN0",      true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
++	{ "SN4",      true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
++	{ "MM0",      true,  X1E_RPMH_DISPLAY_BUS, X1E_RPMH_DISPLAY_BUS },
++	{ "MM1",      true,  X1E_RPMH_DISPLAY_BUS, X1E_RPMH_DISPLAY_BUS },
++	{ "CN0",      true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
++	{ "QUP0",     true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
++	{ "QUP1",     true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
++	{ "QUP2",     true,  X1E_RPMH_BUS, X1E_RPMH_BUS },
++	{ "ACV",      true,  X1E_RPMH_DDR_OFF | X1E_RPMH_ACV, X1E_RPMH_DDR_OFF | X1E_RPMH_ACV },
++	{ "cx.lvl",   false, X1E_RPMH_CORE_RAILS, 0 },
++	{ "mx.lvl",   false, X1E_RPMH_CORE_RAILS, 0 },
++	{ "ebi.lvl",  false, X1E_RPMH_CORE_RAILS, 0 },
++	{ "ddr.lvl",  false, X1E_RPMH_CORE_RAILS, 0 },
++	{ "gfx.lvl",  false, X1E_RPMH_CORE_RAILS, 0 },
++	{ "gmxc.lvl", false, X1E_RPMH_CORE_RAILS, 0 },
++	{ "nsp.lvl",  false, X1E_RPMH_CORE_RAILS, 0 },
++	{ "lcx.lvl",  false, X1E_RPMH_ADSP_RAILS, 0 },
++	{ "lmx.lvl",  false, X1E_RPMH_ADSP_RAILS, 0 },
++	{ "mxc.lvl",  false, X1E_RPMH_MXC, 0 },
++};
++
++struct x1e_rpmh_db {
++	bool     ready;
++	uint32_t addr[X1E_RPMH_TARGETS];        /* 0: not in the command database */
++	uint8_t  domain[X1E_RPMH_TARGETS];      /* clock domain of a bus */
++};
++
++struct x1e_rpmh_tcs {
++	uint32_t count;
++	uint8_t  target[X1E_TCS_CMDS];
++};
++
++struct x1e_rpmh_plan {
++	uint32_t missing;       /* targets the mask asks for that are not in the database, */
++	uint32_t unknown;       /* whose present vote cannot be seen, */
++	uint32_t same;          /* or that already ask for no more than in sleep */
++	uint32_t in_sleep, in_wake;
++	uint32_t sleep_data[X1E_RPMH_TARGETS], wake_data[X1E_RPMH_TARGETS];
++	struct x1e_rpmh_tcs sleep[X1E_TCS_SET_N], wake[X1E_TCS_SET_N];
++};
++
++struct x1e_rpmh_report {
++	uint32_t mask;
++	enum x1e_rpmh_result result;
++	bool     wrote;
++	bool     cleared;
++	uint32_t busy, foreign;                 /* TCS bit masks */
++	uint32_t writes;
++	uint32_t bad_reg, bad_seen, bad_want;   /* first register that did not take its value */
++	uint32_t sleep_sent[2], wake_sent[2];   /* commands marked issued: when armed, after the wake */
++	struct x1e_rpmh_plan plan;
++};
++
++static inline bool
++x1e_rpmh_mask_ok(uint32_t mask)
++{
++	return (mask & ~X1E_RPMH_ALLOWED) == 0u;
++}
++
++static inline const char *
++x1e_rpmh_result_name(enum x1e_rpmh_result result)
++{
++	static const char *const names[X1E_RPMH_RESULTS] = {
++		"none", "ok", "bad-mask", "cores-up", "not-cleared", "no-map", "no-cmd-db", "layout",
++		"hw-solver", "active-busy", "armed-before", "nothing-to-do", "tcs-full", "write-failed",
++	};
++	return (unsigned)result < X1E_RPMH_RESULTS ? names[result] : "?";
++}
++
++static inline uint32_t
++x1e_tcs_reg(uint32_t tcs, uint32_t reg)
++{
++	return X1E_TCS_BASE + X1E_TCS_STRIDE * tcs + reg;
++}
++
++static inline uint32_t
++x1e_tcs_cmd(uint32_t tcs, uint32_t cmd, uint32_t reg)
++{
++	return x1e_tcs_reg(tcs, reg) + X1E_TCS_CMD_STRIDE * cmd;
++}
++
++/* The table is device memory. Read whole aligned words only. */
++static inline uint32_t
++x1e_cmddb_half(const volatile uint32_t *words, size_t off)
++{
++	return (words[off / 4u] >> (8u * (off & 2u))) & 0xFFFFu;
++}
++
++/*
++ * Header: version, magic, eight 16-byte slave records (id, entry offset, data
++ * offset, entry count). The offsets count from byte 144. An entry is 24 bytes:
++ * name[8], two priorities, address, data length, data offset. The data of a bus
++ * is le32 unit, le16 width, u8 clock domain.
++ */
++static inline bool
++x1e_rpmh_parse_cmddb(struct x1e_rpmh_db *db, const volatile uint32_t *words, size_t bytes)
++{
++	memset(db, 0, sizeof(*db));
++	if (words == NULL || bytes < 144u || words[1] != X1E_CMD_DB_MAGIC) {
++		return false;
++	}
++	for (uint32_t s = 0; s < 8u; s++) {
++		const size_t slave = 8u + 16u * s;
++		const size_t entries = 144u + x1e_cmddb_half(words, slave + 2u);
++		const size_t data = 144u + x1e_cmddb_half(words, slave + 4u);
++		const size_t count = x1e_cmddb_half(words, slave + 6u);
++		if (x1e_cmddb_half(words, slave) == 0u || (entries & 3u) != 0u || entries + 24u * count > bytes) {
++			continue;
++		}
++		for (size_t e = 0; e < count; e++) {
++			const size_t at = entries + 24u * e;
++			const uint32_t name[2] = { words[at / 4u], words[at / 4u + 1u] };
++			for (uint32_t t = 0; t < X1E_RPMH_TARGETS; t++) {
++				if (memcmp(name, x1e_rpmh_targets[t].name, sizeof(name)) != 0) {
++					continue;
++				}
++				if (x1e_rpmh_targets[t].bus) {
++					/* A commit in the wrong domain would hang the vote, so no guess. */
++					const size_t aux = data + x1e_cmddb_half(words, at + 22u);
++					if (x1e_cmddb_half(words, at + 20u) < 7u || (aux & 1u) != 0u || aux + 8u > bytes) {
++						break;
++					}
++					db->domain[t] = (uint8_t)x1e_cmddb_half(words, aux + 6u);
++				}
++				db->addr[t] = words[at / 4u + 4u];
++				db->ready = true;
++				break;
++			}
++		}
++	}
++	return db->ready;
++}
++
++/* The newest vote for one address that is still visible in one active TCS. */
++static inline bool
++x1e_rpmh_visible(const struct x1e_rsc_io *io, uint32_t tcs, uint32_t cmds, uint32_t addr, uint32_t *data)
++{
++	for (uint32_t c = 0; c < cmds; c++) {
++		if (io->rd(io->ctx, x1e_tcs_cmd(tcs, c, X1E_TCS_ADDR)) == addr) {
++			*data = io->rd(io->ctx, x1e_tcs_cmd(tcs, c, X1E_TCS_DATA));
++			return true;
++		}
++	}
++	return false;
++}
++
++/* TCS 0 keeps the votes of the boot chain, the kexts send theirs through 1 and 2. */
++static inline bool
++x1e_rpmh_present_vote(const struct x1e_rsc_io *io, uint32_t cmds, uint32_t addr, bool bus, uint32_t *vote)
++{
++	bool known = false;
++	uint32_t x = 0, y = 0, valid = 0, data = 0;
++	for (uint32_t tcs = 0; tcs < X1E_TCS_ACTIVE_N; tcs++) {
++		if (!x1e_rpmh_visible(io, tcs, cmds, addr, &data)) {
++			continue;
++		}
++		if (!bus) {
++			if (data <= X1E_ARC_MAX) {
++				known = true;
++				*vote = data;
++			}
++			continue;
++		}
++		known = true;
++		if (data & X1E_BCM_VALID) {
++			const uint32_t dx = (data >> 14) & X1E_BCM_MAX, dy = data & X1E_BCM_MAX;
++			valid = X1E_BCM_VALID;
++			x = dx > x ? dx : x;
++			y = dy > y ? dy : y;
++		}
++	}
++	if (known && bus) {
++		*vote = valid | x << 14 | y;
++	}
++	return known;
++}
++
++/* The commands of one clock domain must share a TCS, only the last one commits. */
++static inline bool
++x1e_rpmh_place(struct x1e_rpmh_tcs set[X1E_TCS_SET_N], uint32_t cmds, const uint8_t *targets, uint32_t n)
++{
++	for (uint32_t s = 0; s < X1E_TCS_SET_N; s++) {
++		if (set[s].count + n <= cmds) {
++			memcpy(&set[s].target[set[s].count], targets, n);
++			set[s].count += n;
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline enum x1e_rpmh_result
++x1e_rpmh_build_plan(const struct x1e_rpmh_db *db, const struct x1e_rsc_io *io, uint32_t cmds,
++    uint32_t mask, struct x1e_rpmh_plan *plan)
++{
++	memset(plan, 0, sizeof(*plan));
++	if (!x1e_rpmh_mask_ok(mask)) {
++		return X1E_RPMH_BAD_MASK;
++	}
++	for (uint32_t t = 0; t < X1E_RPMH_TARGETS; t++) {
++		const struct x1e_rpmh_target *target = &x1e_rpmh_targets[t];
++		const uint32_t bit = 1u << t;
++		uint32_t vote = 0;
++		if ((mask & target->mask) == 0u) {
++			continue;
++		}
++		if (db->addr[t] == 0u) {
++			plan->missing |= bit;
++			continue;
++		}
++		if (!x1e_rpmh_present_vote(io, cmds, db->addr[t], target->bus, &vote)) {
++			plan->unknown |= bit;
++			if ((mask & X1E_RPMH_BLIND) && (target->mask & (X1E_RPMH_CORE_RAILS | X1E_RPMH_ADSP_RAILS))) {
++				plan->in_sleep |= bit;
++			}
++			continue;
++		}
++		const uint32_t lowest = target->bus && !(mask & target->off_mask) ? X1E_BCM_LOWEST : 0u;
++		if (vote == 0u || vote == lowest) {
++			plan->same |= bit;
++			continue;
++		}
++		plan->sleep_data[t] = lowest;
++		plan->wake_data[t] = vote;
++		plan->in_sleep |= bit;
++		plan->in_wake |= bit;
++	}
++	if (plan->in_sleep == 0u) {
++		return X1E_RPMH_NOTHING;
++	}
++
++	uint32_t placed = 0;
++	for (uint32_t t = 0; t < X1E_RPMH_TARGETS; t++) {
++		uint8_t group[X1E_RPMH_TARGETS];
++		uint32_t n = 0;
++		if (!(plan->in_sleep & ~placed & (1u << t))) {
++			continue;
++		}
++		group[n++] = (uint8_t)t;
++		for (uint32_t o = t + 1u; x1e_rpmh_targets[t].bus && o < X1E_RPMH_TARGETS; o++) {
++			if ((plan->in_sleep & (1u << o)) && x1e_rpmh_targets[o].bus && db->domain[o] == db->domain[t]) {
++				group[n++] = (uint8_t)o;
++			}
++		}
++		for (uint32_t i = 0; i < n; i++) {
++			placed |= 1u << group[i];
++		}
++		if (x1e_rpmh_targets[t].bus) {
++			plan->sleep_data[group[n - 1u]] |= X1E_BCM_COMMIT;
++			plan->wake_data[group[n - 1u]] |= X1E_BCM_COMMIT;
++		}
++		/* A group is woken as a whole: buses always have a wake vote, rails are groups of one. */
++		if (!x1e_rpmh_place(plan->sleep, cmds, group, n) ||
++		    ((plan->in_wake & (1u << t)) && !x1e_rpmh_place(plan->wake, cmds, group, n))) {
++			return X1E_RPMH_FULL;
++		}
++	}
++	return X1E_RPMH_OK;
++}
++
++static inline bool
++x1e_rsc_write(const struct x1e_rsc_io *io, uint32_t reg, uint32_t value, struct x1e_rpmh_report *rep)
++{
++	uint32_t seen = 0;
++	io->wr(io->ctx, reg, value);
++	rep->writes++;
++	for (uint32_t i = 0; i < 100u; i++) {
++		seen = io->rd(io->ctx, reg);
++		if (seen == value) {
++			return true;
++		}
++		if (io->pause != NULL) {
++			io->pause(io->ctx);
++		}
++	}
++	if (rep->bad_reg == 0u) {
++		rep->bad_reg = reg;
++		rep->bad_seen = seen;
++		rep->bad_want = value;
++	}
++	return false;
++}
++
++/* Sleep sets first. A wake set alone does no harm. */
++static inline bool
++x1e_rpmh_clear_sets(const struct x1e_rsc_io *io, struct x1e_rpmh_report *rep)
++{
++	bool ok = true;
++	for (uint32_t tcs = X1E_TCS_SLEEP; tcs < X1E_TCS_N; tcs++) {
++		ok = x1e_rsc_write(io, x1e_tcs_reg(tcs, X1E_TCS_ENABLE), 0u, rep) && ok;
++	}
++	rep->cleared = ok;
++	return ok;
++}
++
++static inline bool
++x1e_rpmh_write_tcs(const struct x1e_rsc_io *io, const struct x1e_rpmh_db *db, uint32_t tcs,
++    const struct x1e_rpmh_tcs *set, const uint32_t *data, bool wake, struct x1e_rpmh_report *rep)
++{
++	bool ok = true;
++	for (uint32_t c = 0; ok && c < set->count; c++) {
++		const uint32_t t = set->target[c];
++		/* Waiting for a bus that does not commit would never end. */
++		const bool wait = wake && (!x1e_rpmh_targets[t].bus || (data[t] & X1E_BCM_COMMIT));
++		ok = x1e_rsc_write(io, x1e_tcs_cmd(tcs, c, X1E_TCS_MSGID), wait ? X1E_RPMH_WRITE_WAIT : X1E_RPMH_WRITE, rep) &&
++		    x1e_rsc_write(io, x1e_tcs_cmd(tcs, c, X1E_TCS_ADDR), db->addr[t], rep) &&
++		    x1e_rsc_write(io, x1e_tcs_cmd(tcs, c, X1E_TCS_DATA), data[t], rep);
++	}
++	return ok;
++}
++
++static inline uint32_t
++x1e_rpmh_count_sent(const struct x1e_rsc_io *io, uint32_t first, const struct x1e_rpmh_tcs set[X1E_TCS_SET_N])
++{
++	uint32_t sent = 0;
++	for (uint32_t s = 0; s < X1E_TCS_SET_N; s++) {
++		for (uint32_t c = 0; c < set[s].count; c++) {
++			sent += (io->rd(io->ctx, x1e_tcs_cmd(first + s, c, X1E_TCS_CMD_STATUS)) >> 8) & 1u;
++		}
++	}
++	return sent;
++}
++
++/*
++ * Plan the votes and, unless this is a rehearsal, arm them. The caller makes
++ * sure that no other thread or core can use the RSC until x1e_rpmh_disarm().
++ * A rehearsal reports the first thing that would have stopped it, plan included.
++ */
++static inline enum x1e_rpmh_result
++x1e_rpmh_arm(const struct x1e_rsc_io *io, const struct x1e_rpmh_db *db, uint32_t mask,
++    bool not_cleared, struct x1e_rpmh_report *rep)
++{
++	memset(rep, 0, sizeof(*rep));
++	rep->mask = mask;
++	if (!x1e_rpmh_mask_ok(mask)) {
++		return rep->result = X1E_RPMH_BAD_MASK;
++	}
++	if (io == NULL || io->ctx == NULL) {
++		return rep->result = X1E_RPMH_NO_MAP;
++	}
++	if (!db->ready) {
++		return rep->result = X1E_RPMH_NO_DB;
++	}
++	const uint32_t id = io->rd(io->ctx, X1E_RSC_ID);
++	const uint32_t config = io->rd(io->ctx, X1E_RSC_CONFIG);
++	const uint32_t cmds = (config >> 27) & 31u;
++	if (((id >> 16) & 255u) != 3u || ((config >> 12) & 63u) < X1E_TCS_N || cmds == 0u || cmds > X1E_TCS_CMDS) {
++		return rep->result = X1E_RPMH_LAYOUT;
++	}
++	for (uint32_t tcs = 0; tcs < X1E_TCS_N; tcs++) {
++		const uint32_t control = io->rd(io->ctx, x1e_tcs_reg(tcs, X1E_TCS_CONTROL));
++		const uint32_t enable = io->rd(io->ctx, x1e_tcs_reg(tcs, X1E_TCS_ENABLE));
++		if (tcs >= X1E_TCS_ACTIVE_N) {
++			rep->foreign |= enable ? 1u << tcs : 0u;
++			rep->busy |= control ? 1u << tcs : 0u;
++		} else if (control || enable || !(io->rd(io->ctx, x1e_tcs_reg(tcs, X1E_TCS_STATUS)) & 1u)) {
++			rep->busy |= 1u << tcs;
++		}
++	}
++	enum x1e_rpmh_result result = x1e_rpmh_build_plan(db, io, cmds, mask, &rep->plan);
++	if (not_cleared) {
++		result = X1E_RPMH_NOT_CLEARED;
++	} else if (io->rd(io->ctx, X1E_RSC_SOLVER) & (1u << 24)) {
++		result = X1E_RPMH_HW_SOLVER;
++	} else if (rep->busy) {
++		result = X1E_RPMH_BUSY;
++	} else if (rep->foreign && !(mask & X1E_RPMH_FOREIGN)) {
++		result = X1E_RPMH_ARMED_BEFORE;
++	}
++	if (result != X1E_RPMH_OK || (mask & X1E_RPMH_REHEARSE)) {
++		return rep->result = result;
++	}
++
++	/* Enable the wake sets first, so no sleep set is ever armed without its way back. */
++	rep->wrote = true;
++	bool ok = x1e_rpmh_clear_sets(io, rep);
++	for (uint32_t s = 0; ok && s < X1E_TCS_SET_N; s++) {
++		ok = x1e_rpmh_write_tcs(io, db, X1E_TCS_WAKE + s, &rep->plan.wake[s], rep->plan.wake_data, true, rep) &&
++		    x1e_rpmh_write_tcs(io, db, X1E_TCS_SLEEP + s, &rep->plan.sleep[s], rep->plan.sleep_data, false, rep);
++	}
++	for (uint32_t s = 0; ok && s < X1E_TCS_SET_N; s++) {
++		ok = x1e_rsc_write(io, x1e_tcs_reg(X1E_TCS_WAKE + s, X1E_TCS_ENABLE), (1u << rep->plan.wake[s].count) - 1u, rep);
++	}
++	for (uint32_t s = 0; ok && s < X1E_TCS_SET_N; s++) {
++		ok = x1e_rsc_write(io, x1e_tcs_reg(X1E_TCS_SLEEP + s, X1E_TCS_ENABLE), (1u << rep->plan.sleep[s].count) - 1u, rep);
++	}
++	if (!ok) {
++		(void)x1e_rpmh_clear_sets(io, rep);
++		return rep->result = X1E_RPMH_WRITE_FAILED;
++	}
++	rep->cleared = false;
++	rep->sleep_sent[0] = x1e_rpmh_count_sent(io, X1E_TCS_SLEEP, rep->plan.sleep);
++	rep->wake_sent[0] = x1e_rpmh_count_sent(io, X1E_TCS_WAKE, rep->plan.wake);
++	return rep->result = X1E_RPMH_OK;
++}
++
++/* Returns false if a set may still be armed. Nothing may be written after that. */
++static inline bool
++x1e_rpmh_disarm(const struct x1e_rsc_io *io, struct x1e_rpmh_report *rep)
++{
++	if (!rep->wrote) {
++		return true;
++	}
++	if (rep->result == X1E_RPMH_OK) {
++		rep->sleep_sent[1] = x1e_rpmh_count_sent(io, X1E_TCS_SLEEP, rep->plan.sleep);
++		rep->wake_sent[1] = x1e_rpmh_count_sent(io, X1E_TCS_WAKE, rep->plan.wake);
++	}
++	return x1e_rpmh_clear_sets(io, rep);
++}
++
++static inline size_t
++x1e_rpmh_format_names(char *buf, size_t len, size_t at, const char *what, uint32_t targets)
++{
++	const char *lead = what;
++	for (uint32_t t = 0; t < X1E_RPMH_TARGETS && at < len; t++) {
++		if (targets & (1u << t)) {
++			at += (size_t)snprintf(buf + at, len - at, "%s%s", lead, x1e_rpmh_targets[t].name);
++			lead = ",";
++		}
++	}
++	return at < len ? at : len - 1u;
++}
++
++/* One line. Votes read name=sleep>wake, "-" for a rail that nothing restores. */
++static inline size_t
++x1e_rpmh_format(const struct x1e_rpmh_report *rep, const char *what, char *buf, size_t len)
++{
++	const struct x1e_rpmh_plan *plan = &rep->plan;
++	if (len == 0u) {
++		return 0u;
++	}
++	size_t at = (size_t)snprintf(buf, len,
++	    "%s: mask=%#x result=%s wrote=%d cleared=%d cmds=%u+%u/%u+%u sent=%u>%u/%u>%u busy=%#x foreign=%#x writes=%u bad=%#x:%#x/%#x",
++	    what, rep->mask, x1e_rpmh_result_name(rep->result), rep->wrote, rep->cleared,
++	    plan->sleep[0].count, plan->sleep[1].count, plan->wake[0].count, plan->wake[1].count,
++	    rep->sleep_sent[0], rep->sleep_sent[1], rep->wake_sent[0], rep->wake_sent[1],
++	    rep->busy, rep->foreign, rep->writes, rep->bad_reg, rep->bad_seen, rep->bad_want);
++	for (uint32_t t = 0; t < X1E_RPMH_TARGETS && at < len; t++) {
++		if (!(plan->in_sleep & (1u << t))) {
++			continue;
++		}
++		at += (size_t)snprintf(buf + at, len - at, " %s=%x>", x1e_rpmh_targets[t].name, plan->sleep_data[t]);
++		if (at < len) {
++			at += (plan->in_wake & (1u << t)) ? (size_t)snprintf(buf + at, len - at, "%x", plan->wake_data[t]) :
++			    (size_t)snprintf(buf + at, len - at, "-");
++		}
++	}
++	at = at < len ? at : len - 1u;
++	at = x1e_rpmh_format_names(buf, len, at, " unknown=", plan->unknown);
++	at = x1e_rpmh_format_names(buf, len, at, " missing=", plan->missing);
++	return x1e_rpmh_format_names(buf, len, at, " unchanged=", plan->same);
++}
++
++#endif /* _ARM64_X1E_RPMH_SLEEP_H_ */
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -62,6 +62,11 @@
+ void x1e_sleep_system_up(void);
+ size_t x1e_sleep_format(char *buf, size_t len);
+ 
++/* RPMh votes for sleep, off unless a mask is set. The bits are in x1e_rpmh_sleep.h. */
++uint32_t x1e_sleep_rpmh_get_mask(void);
++bool x1e_sleep_rpmh_set_mask(uint32_t mask);
++size_t x1e_sleep_rpmh_format(char *buf, size_t len);
++
+ /* Everyday idle, called by cpu_idle() in place of WFI with interrupts masked. */
+ void x1e_idle_wait(void);
+ uint32_t x1e_idle_get_level(void);
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -57,6 +57,7 @@
+ #include <machine/machine_routines.h>
+ #include <os/atomic_private.h>
+ #include <pexpert/pexpert.h>
++#include <arm64/x1e_rpmh_sleep.h>
+ 
+ #if defined(__arm64__) && defined(BCM2837)
+ 
+@@ -874,7 +875,120 @@
+ }
+ 
+ /* ---- Boot CPU S2Idle loop & wake detection ---- */
++
++/* ---- RPMh votes for sleep ---- */
++
++static LCK_GRP_DECLARE(x1e_rpmh_grp, "x1e-rpmh");
++static LCK_MTX_DECLARE(x1e_rpmh_lock, &x1e_rpmh_grp);   /* maps, database and preview */
++static bool x1e_rpmh_allowed;                   /* this board was checked */
++static _Atomic uint32_t x1e_rpmh_mask;          /* 0: never touch the RSC. A checked board starts with 0x146. */
++static volatile uint32_t *x1e_rpmh_rsc;
++static struct x1e_rpmh_db x1e_rpmh_db;
++static struct x1e_rpmh_report x1e_rpmh_preview, x1e_rpmh_last;
++static bool x1e_rpmh_not_cleared;
++
++static uint32_t
++x1e_rpmh_rd(void *ctx, uint32_t offset)
++{
++	return ((volatile uint32_t *)ctx)[offset / 4u];
++}
+ 
++static void
++x1e_rpmh_wr(void *ctx, uint32_t offset, uint32_t value)
++{
++	((volatile uint32_t *)ctx)[offset / 4u] = value;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++x1e_rpmh_pause(void *ctx __unused)
++{
++	delay(1);
++}
++
++static struct x1e_rsc_io
++x1e_rpmh_io(void)
++{
++	return (struct x1e_rsc_io){ (void *)(uintptr_t)x1e_rpmh_rsc, x1e_rpmh_rd, x1e_rpmh_wr, x1e_rpmh_pause };
++}
++
++/* Thread context. Mapping the command database with interrupts off reset the machine. */
++static void
++x1e_rpmh_prepare(uint32_t mask)
++{
++	lck_mtx_lock(&x1e_rpmh_lock);
++	if (x1e_rpmh_rsc == NULL) {
++		x1e_rpmh_rsc = (volatile uint32_t *)ml_io_map(X1E_RSC_PHYS, X1E_RSC_SIZE);
++		volatile uint32_t *words = (volatile uint32_t *)ml_io_map(X1E_CMD_DB_PHYS, X1E_CMD_DB_SIZE);
++		(void)x1e_rpmh_parse_cmddb(&x1e_rpmh_db, words, X1E_CMD_DB_SIZE);
++	}
++	if (mask & X1E_RPMH_REHEARSE) {
++		const struct x1e_rsc_io io = x1e_rpmh_io();
++		(void)x1e_rpmh_arm(&io, &x1e_rpmh_db, mask, false, &x1e_rpmh_preview);
++	}
++	lck_mtx_unlock(&x1e_rpmh_lock);
++}
++
++/*
++ * Boot core, interrupts masked. With every other core off nobody can use the RSC
++ * until x1e_rpmh_after(). A request in flight when its kext thread was stopped
++ * still shows in its TCS, then nothing is written. Parked cores keep the CPU
++ * subsystem up, so the votes would never be sent.
++ */
++static void
++x1e_rpmh_before(uint32_t mask, bool alone)
++{
++	const struct x1e_rsc_io io = x1e_rpmh_io();
++	if (!alone) {
++		memset(&x1e_rpmh_last, 0, sizeof(x1e_rpmh_last));
++		x1e_rpmh_last.mask = mask;
++		x1e_rpmh_last.result = X1E_RPMH_CORES_UP;
++		return;
++	}
++	(void)x1e_rpmh_arm(&io, &x1e_rpmh_db, mask, x1e_rpmh_not_cleared, &x1e_rpmh_last);
++}
++
++/* Before anything else runs again, or the next idle CPU subsystem would send the sleep votes. */
++static void
++x1e_rpmh_after(void)
++{
++	const struct x1e_rsc_io io = x1e_rpmh_io();
++	if (!x1e_rpmh_disarm(&io, &x1e_rpmh_last)) {
++		x1e_rpmh_not_cleared = true;
++	}
++}
++
++uint32_t
++x1e_sleep_rpmh_get_mask(void)
++{
++	return os_atomic_load(&x1e_rpmh_mask, relaxed);
++}
++
++bool
++x1e_sleep_rpmh_set_mask(uint32_t mask)
++{
++	if (!x1e_rpmh_mask_ok(mask) || (mask != 0u && !x1e_rpmh_allowed)) {
++		return false;
++	}
++	os_atomic_store(&x1e_rpmh_mask, mask, relaxed);
++	if (mask & X1E_RPMH_REHEARSE) {
++		x1e_rpmh_prepare(mask);
++	}
++	return true;
++}
++
++/* The rehearsal made when the mask was set, then the last sleep. */
++size_t
++x1e_sleep_rpmh_format(char *buf, size_t len)
++{
++	size_t at = x1e_rpmh_format(&x1e_rpmh_preview, "preview", buf, len);
++	if (at + 1u < len) {
++		buf[at++] = '\n';
++		at += x1e_rpmh_format(&x1e_rpmh_last, "sleep", buf + at, len - at);
++	}
++	return at;
++}
++
+ static inline void
+ x1e_timer_in(uint64_t ticks)
+ {
+@@ -1045,6 +1159,11 @@
+ 	os_atomic_store(&acer_cluster_failed, 0u, relaxed);
+ 	os_atomic_store(&acer_cluster_rc, 0, relaxed);
+ 
++	const uint32_t rpmh_mask = os_atomic_load(&x1e_rpmh_mask, relaxed);
++	if (rpmh_mask != 0u) {
++		x1e_rpmh_prepare(0u);
++	}
++
+ 	int lid_base = x1e_read_tlmm_io(x1e_gpio92);
+ 	int kbd_base = x1e_read_tlmm_io(x1e_gpio67);
+ 	int tpad_base = x1e_read_tlmm_io(x1e_gpio3);
+@@ -1145,8 +1264,14 @@
+ 		for (unsigned i = 0; i < 10000u && (x1e_gicd[0] & (1u << 31)); i++) {
+ 			__asm__ volatile("yield");
+ 		}
++	}
++	if (rpmh_mask != 0u) {
++		x1e_rpmh_before(rpmh_mask, acer_offline != 0u && want == 0u);
+ 	}
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
++	if (rpmh_mask != 0u) {
++		x1e_rpmh_after();
++	}
+ 	if (acer_pon_line && reason == X1E_WAKE_IRQ && x1e_sleep_last_irq == ACER_PON_IRQ &&
+ 	    acer_latched_key() == 1) {
+ 		reason = X1E_WAKE_POWER_KEY;
+@@ -1219,6 +1344,11 @@
+ 		printf("[x1e-sleep] suspend %u woke after %llu.%03llu s (reason=%s, polls=%llu)\n",
+ 		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls);
+ 	}
++	if (rpmh_mask != 0u) {
++		printf("[x1e-sleep] suspend %u rpmh mask=%#x %s wrote=%d cleared=%d sent=%u/%u\n", n, rpmh_mask,
++		    x1e_rpmh_result_name(x1e_rpmh_last.result), x1e_rpmh_last.wrote, x1e_rpmh_last.cleared,
++		    x1e_rpmh_last.sleep_sent[1], x1e_rpmh_last.wake_sent[1]);
++	}
+ 
+ 	if (stuck != 0u) {
+ 		panic("[x1e-sleep] secondary CPUs %#x failed to unpark after suspend %u", stuck, n);
+@@ -1304,6 +1434,13 @@
+ 		PE_parse_boot_argn("acer-off", &acer_off_enabled, sizeof(acer_off_enabled));
+ 		x1e_retention_mask = 0xfff;
+ 		PE_parse_boot_argn("acer-ret", &x1e_retention_mask, sizeof(x1e_retention_mask));
++		/* Too early to map anything. The first sleep does that. */
++		uint32_t rpmh = X1E_RPMH_BUS | X1E_RPMH_DDR_OFF | X1E_RPMH_DISPLAY_BUS | X1E_RPMH_CORE_RAILS;
++		x1e_rpmh_allowed = true;
++		os_atomic_store(&x1e_rpmh_mask, rpmh, relaxed);
++		if (PE_parse_boot_argn("x1e-sleep-rpmh-mask", &rpmh, sizeof(rpmh)) && x1e_rpmh_mask_ok(rpmh)) {
++			os_atomic_store(&x1e_rpmh_mask, rpmh, relaxed);
++		}
+ 	}
+ 	uint32_t max_s = 0u;
+ 	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
+@@ -1480,6 +1616,9 @@
+ uint32_t x1e_idle_get_level(void) { return 0u; }
+ bool x1e_idle_set_level(uint32_t level __unused) { return false; }
+ size_t x1e_idle_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
++uint32_t x1e_sleep_rpmh_get_mask(void) { return 0u; }
++bool x1e_sleep_rpmh_set_mask(uint32_t mask) { return mask == 0u; }
++size_t x1e_sleep_rpmh_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
+ 
+ bool x1e_sleep_enabled(void) { return false; }
+ int  x1e_sleep_set_enabled(int enable __unused) { return 0; }
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -563,6 +563,45 @@
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     0, 0, sysctl_debug_x1e_sleep_max, "I",
+     "X1E80100 S2Idle auto-wake timeout seconds for testing (0=disabled)");
++
++extern uint32_t x1e_sleep_rpmh_get_mask(void);
++extern bool x1e_sleep_rpmh_set_mask(uint32_t mask);
++extern size_t x1e_sleep_rpmh_format(char *buf, size_t len);
++
++static int
++sysctl_debug_x1e_sleep_rpmh_mask SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int val = (int)x1e_sleep_rpmh_get_mask();
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	return x1e_sleep_rpmh_set_mask((uint32_t)val) ? 0 : EINVAL;
++}
++SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_rpmh_mask,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_sleep_rpmh_mask, "I",
++    "RPMh votes lowered in sleep (0=none, add 1 to rehearse without writing)");
++
++static int
++sysctl_debug_x1e_sleep_rpmh SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t len = 2048;
++	char *buf = kalloc_data(len, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t n = x1e_sleep_rpmh_format(buf, len);
++	int err = SYSCTL_OUT(req, buf, n + 1);
++	kfree_data(buf, len);
++	return err;
++}
++SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_rpmh,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_sleep_rpmh, "A",
++    "Last RPMh sleep vote plan and result");
+ #endif /* defined(__arm64__) && defined(BCM2837) */
+ 
+ 

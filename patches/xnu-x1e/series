@@ -52,4 +52,6 @@
 0053-x1e-sandbox-grant-by-signing-id.patch
 0054-x1e-acer-core-off-sleep.patch
 0055-x1e-everyday-deep-idle.patch
+0056-x1e-acer-sleep-rpmh-votes.patch
+0057-x1e-fix-gwdt-frames.patch
 0058-x1e-sandbox-grant-by-developer.patch
