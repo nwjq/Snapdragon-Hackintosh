@@ -1276,7 +1276,7 @@ static inline int apiDecConsumeRaw(uint32_t slot, uint32_t rawIdx, CopyFn copyFn
         rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
         DecSession &s = *gDecSess[slot];
         DecBufSlot &rb = s.raw[rawIdx];
-        cacheInvRange(rb.d.va, rb.d.bytes);
+        // The engine's writes snoop the caches (dma-coherent, and mapped so): nothing to invalidate before the read.
         rc = copyFn(rb.d.va, s.activeW, s.activeH, s.cropX, s.cropY, s.sz1.stride, s.sz1.uv_offset, s.cfg.bitDepth);
         (void)decFinishRawLocked(slot, rawIdx);
     }

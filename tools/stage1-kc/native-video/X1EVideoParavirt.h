@@ -224,6 +224,15 @@ static inline IOReturn callSurfMethod(IOUserClient *uc, uint32_t sel, uint32_t i
     return rc;
 }
 
+// All of the pages at once: a new mapping of a 4K picture otherwise faults on 3000 of them, for longer than the copy itself takes.
+static constexpr IOOptionBits kMapWhole = kIOMapAnywhere | kIOMapPrefault;
+
+static inline void copyCleanRows(uint8_t *dst, uint64_t dstStride, const uint8_t *src, uint64_t srcStride, uint32_t rowBytes, uint32_t rows)
+{
+    for (uint32_t r = 0; r < rows; ++r) memcpy(dst + r * dstStride, src + r * srcStride, rowBytes);
+    x1e_vpu33::cacheCleanRange(dst, rows * dstStride);
+}
+
 static inline IOReturn callSurfLock(IOUserClient *uc, uint32_t sel, uint32_t id,
                                     uint32_t opts, void *outBuf, uint32_t &outBytes) {
     const SurfWriteReq req = {id, opts, 0u};
@@ -272,6 +281,10 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
 
     IOUserClient *fSurfClient = nullptr;
     uint8_t *fSurfScratch = nullptr;
+    bool fSurfDirect = false;   // the last picture could only be written through the kernel's own table
+    // The pictures of the pool the decoder writes in turn, mapped: to wire and map one takes as long as to fill it.
+    struct { IOMemoryDescriptor *memory; IOMemoryMap *map; uint64_t offset; uint32_t used; } fViews[16] = {};
+    uint32_t fViewClock = 0;
 
     IOReturn ensureBuffersLocked(uint64_t reqSize, uint64_t *out) {
         if (reqSize > x1e_vtpv::kMaxSendBytes) return kIOReturnNoMemory;
@@ -327,6 +340,41 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
         }
     }
 
+    template <typename View> static void dropView(View &v) {
+        if (!v.memory) return;
+        OSSafeReleaseNULL(v.map);
+        v.memory->complete();
+        OSSafeReleaseNULL(v.memory);
+    }
+
+    void dropViewsLocked() {
+        for (auto &v : fViews) dropView(v);
+    }
+
+    uint8_t *surfaceViewLocked(IOMemoryDescriptor *memory, uint64_t offset, uint64_t size) {
+        ++fViewClock;
+        auto *into = &fViews[0];
+        for (auto &v : fViews) {
+            if (v.memory == memory && v.offset == offset && v.map->getLength() >= size) {
+                v.used = fViewClock;
+                return reinterpret_cast<uint8_t *>(v.map->getVirtualAddress());
+            }
+            if (v.memory && fViewClock - v.used > 64u) dropView(v);   // of a pool that is gone
+            if (into->memory && (!v.memory || v.used < into->used)) into = &v;
+        }
+        dropView(*into);
+        if (offset > memory->getLength() || size > memory->getLength() - offset || memory->prepare() != kIOReturnSuccess) return nullptr;
+        IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, x1e_vtpv::kMapWhole, offset, size);
+        if (!map || map->getLength() < size) {
+            OSSafeReleaseNULL(map);
+            memory->complete();
+            return nullptr;
+        }
+        memory->retain();
+        *into = {memory, map, offset, fViewClock};
+        return reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+    }
+
 public:
     uint32_t clientId() const { return fClientId; }
 
@@ -374,7 +422,7 @@ public:
                 IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(
                     base, allocSize, kIODirectionOut, fOwner);
                 if (mem && mem->prepare() == kIOReturnSuccess) {
-                    IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+                    IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, x1e_vtpv::kMapWhole | kIOMapReadOnly);
                     if (map && map->getLength() >= allocSize) {
                         memcpy(dstBuf, reinterpret_cast<const void *>(map->getVirtualAddress()), allocSize);
                         outInfo.surface_id   = surfaceId;
@@ -466,7 +514,7 @@ public:
         IOReturn rc = kIOReturnBadArgument;
         if (md && allocSize > 0u && allocSize <= dstCap && nPlanes <= 4u &&
             baseOff <= md->getLength() && allocSize <= md->getLength() - baseOff) {
-            IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly, baseOff, allocSize);
+            IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, x1e_vtpv::kMapWhole | kIOMapReadOnly, baseOff, allocSize);
             if (map && map->getLength() >= allocSize) {
                 memcpy(dstBuf, reinterpret_cast<const void *>(map->getVirtualAddress()), allocSize);
                 outInfo.surface_id    = surfaceId;
@@ -605,7 +653,7 @@ public:
                 IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(
                     base, allocSize, kIODirectionInOut, fOwner);
                 if (mem && mem->prepare() == kIOReturnSuccess) {
-                    IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+                    IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, x1e_vtpv::kMapWhole);
                     if (map && map->getLength() >= allocSize) {
                         uint8_t *dst = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
                         const int vrc = x1e_vpu33::apiDecConsumeRaw(
@@ -631,26 +679,8 @@ public:
                                                        static_cast<size_t>(cropX & ~1u) * bppY;
                                 uint8_t *dstY = dst + off0;
                                 uint8_t *dstUV = dst + off1;
-                                for (uint32_t r = 0; r < activeH; ++r) {
-                                    memcpy(dstY + static_cast<size_t>(r) * bpr0,
-                                           srcY + static_cast<size_t>(r) * srcStride, rowBytesY);
-                                }
-                                for (uint32_t r = 0; r < uvRows; ++r) {
-                                    memcpy(dstUV + static_cast<size_t>(r) * bpr1,
-                                           srcUV + static_cast<size_t>(r) * srcStride, rowBytesUV);
-                                }
-                                uint64_t ctr = 0;
-                                asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
-                                const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15u);
-                                auto cleanSpan = [&](const uint8_t *p, uint64_t len) {
-                                    const uintptr_t end = uintptr_t(p) + len;
-                                    for (uintptr_t a = uintptr_t(p) & ~(line - 1u); a < end; a += line) {
-                                        asm volatile("dc cvac, %0" :: "r"(a) : "memory");
-                                    }
-                                };
-                                cleanSpan(dstY, static_cast<uint64_t>(activeH) * bpr0);
-                                cleanSpan(dstUV, static_cast<uint64_t>(uvRows) * bpr1);
-                                asm volatile("dsb sy" ::: "memory");
+                                x1e_vtpv::copyCleanRows(dstY, bpr0, srcY, srcStride, rowBytesY, activeH);
+                                x1e_vtpv::copyCleanRows(dstUV, bpr1, srcUV, srcStride, rowBytesUV, uvRows);
                                 return 0;
                             });
                         copyRc = (vrc == 0) ? kIOReturnSuccess : kIOReturnBadArgument;
@@ -682,7 +712,7 @@ public:
         return copyRc;
     }
 
-    static IOReturn writeKernelSurfaceFallback(uint32_t surfaceId, uint32_t slotId, uint32_t rawIdx,
+    IOReturn writeKernelSurfaceFallback(uint32_t surfaceId, uint32_t slotId, uint32_t rawIdx,
                                                bool &outConsumed) {
         IOService *root = x1e_vtpv::findIOSurfaceRoot();
         if (!root) return kIOReturnNotFound;
@@ -721,61 +751,35 @@ public:
         const uint64_t bpr1      = (nPlanes >= 2u) ? x1e_vtpv::x1eVtSurfPlaneBpr(surf, 1u) : 0u;
 
         IOReturn rc = kIOReturnBadArgument;
-        if (md && allocSize > 0u && nPlanes >= 2u &&
-            baseOff <= md->getLength() && allocSize <= md->getLength() - baseOff &&
-            md->prepare() == kIOReturnSuccess) {
-            IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere, baseOff, allocSize);
-            if (map && map->getLength() >= allocSize) {
-                uint8_t *dst = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
-                const int vrc = x1e_vpu33::apiDecConsumeRaw(
-                    slotId, rawIdx,
-                    [&](const uint8_t *src, uint32_t activeW, uint32_t activeH,
-                        uint32_t cropX, uint32_t cropY, uint32_t srcStride,
-                        uint32_t srcUvOff, uint32_t bitDepth) -> int {
-                        outConsumed = true;
-                        const uint32_t bppY = (bitDepth == 10u) ? 2u : 1u;
-                        const uint32_t rowBytesY = activeW * bppY;
-                        const uint32_t uvRows = (activeH + 1u) / 2u;
-                        const uint32_t rowBytesUV = ((activeW + 1u) & ~1u) * bppY;
-                        if (h0 < activeH || h1 < uvRows || bpr0 < rowBytesY || bpr1 < rowBytesUV ||
-                            srcStride < rowBytesY ||
-                            off0 + static_cast<uint64_t>(activeH) * bpr0 > allocSize ||
-                            off1 + static_cast<uint64_t>(uvRows) * bpr1 > allocSize) {
-                            return -22;
-                        }
-                        const uint8_t *srcY = src + static_cast<size_t>(cropY) * srcStride +
-                                              static_cast<size_t>(cropX) * bppY;
-                        const uint8_t *srcUV = src + srcUvOff +
-                                               static_cast<size_t>(cropY / 2u) * srcStride +
-                                               static_cast<size_t>(cropX & ~1u) * bppY;
-                        uint8_t *dstY = dst + off0;
-                        uint8_t *dstUV = dst + off1;
-                        for (uint32_t row = 0; row < activeH; ++row) {
-                            memcpy(dstY + static_cast<size_t>(row) * bpr0,
-                                   srcY + static_cast<size_t>(row) * srcStride, rowBytesY);
-                        }
-                        for (uint32_t row = 0; row < uvRows; ++row) {
-                            memcpy(dstUV + static_cast<size_t>(row) * bpr1,
-                                   srcUV + static_cast<size_t>(row) * srcStride, rowBytesUV);
-                        }
-                        uint64_t ctr = 0;
-                        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
-                        const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15u);
-                        auto cleanSpan = [&](const uint8_t *p, uint64_t len) {
-                            const uintptr_t end = uintptr_t(p) + len;
-                            for (uintptr_t a = uintptr_t(p) & ~(line - 1u); a < end; a += line) {
-                                asm volatile("dc cvac, %0" :: "r"(a) : "memory");
-                            }
-                        };
-                        cleanSpan(dstY, static_cast<uint64_t>(activeH) * bpr0);
-                        cleanSpan(dstUV, static_cast<uint64_t>(uvRows) * bpr1);
-                        asm volatile("dsb sy" ::: "memory");
-                        return 0;
-                    });
-                rc = (vrc == 0) ? kIOReturnSuccess : kIOReturnBadArgument;
-            }
-            OSSafeReleaseNULL(map);
-            md->complete();
+        if (uint8_t *dst = md && allocSize > 0u && nPlanes >= 2u ? surfaceViewLocked(md, baseOff, allocSize) : nullptr) {
+            const int vrc = x1e_vpu33::apiDecConsumeRaw(
+                slotId, rawIdx,
+                [&](const uint8_t *src, uint32_t activeW, uint32_t activeH,
+                    uint32_t cropX, uint32_t cropY, uint32_t srcStride,
+                    uint32_t srcUvOff, uint32_t bitDepth) -> int {
+                    outConsumed = true;
+                    const uint32_t bppY = (bitDepth == 10u) ? 2u : 1u;
+                    const uint32_t rowBytesY = activeW * bppY;
+                    const uint32_t uvRows = (activeH + 1u) / 2u;
+                    const uint32_t rowBytesUV = ((activeW + 1u) & ~1u) * bppY;
+                    if (h0 < activeH || h1 < uvRows || bpr0 < rowBytesY || bpr1 < rowBytesUV ||
+                        srcStride < rowBytesY ||
+                        off0 + static_cast<uint64_t>(activeH) * bpr0 > allocSize ||
+                        off1 + static_cast<uint64_t>(uvRows) * bpr1 > allocSize) {
+                        return -22;
+                    }
+                    const uint8_t *srcY = src + static_cast<size_t>(cropY) * srcStride +
+                                          static_cast<size_t>(cropX) * bppY;
+                    const uint8_t *srcUV = src + srcUvOff +
+                                           static_cast<size_t>(cropY / 2u) * srcStride +
+                                           static_cast<size_t>(cropX & ~1u) * bppY;
+                    uint8_t *dstY = dst + off0;
+                    uint8_t *dstUV = dst + off1;
+                    x1e_vtpv::copyCleanRows(dstY, bpr0, srcY, srcStride, rowBytesY, activeH);
+                    x1e_vtpv::copyCleanRows(dstUV, bpr1, srcUV, srcStride, rowBytesUV, uvRows);
+                    return 0;
+                });
+            rc = (vrc == 0) ? kIOReturnSuccess : kIOReturnBadArgument;
         }
         found->release();
         return rc;
@@ -817,7 +821,11 @@ public:
 
         bool consumed = false;
         IOReturn rc = kIOReturnNotFound;
-        if (fSurfClient) {
+        if (fSurfDirect) {
+            rc = writeKernelSurfaceFallback(surfaceId, slotId, rawIdx, consumed);
+            fSurfDirect = rc == kIOReturnSuccess;
+        }
+        if (rc != kIOReturnSuccess && !consumed && fSurfClient) {
             rc = writeGuestSurfaceViaClient(fSurfClient, true, surfaceId, slotId, rawIdx, consumed);
         }
         if (rc != kIOReturnSuccess && !consumed && fPid > 0) {
@@ -854,6 +862,7 @@ public:
         }
         if (rc != kIOReturnSuccess && !consumed) {
             rc = writeKernelSurfaceFallback(surfaceId, slotId, rawIdx, consumed);
+            fSurfDirect = rc == kIOReturnSuccess;
         }
 
         IOLockUnlock(fSurfLock);
@@ -919,6 +928,7 @@ public:
             IOLockLock(fSurfLock);
             __atomic_store_n(&fClosed, true, __ATOMIC_RELEASE);
             closeSurfClientLocked();
+            dropViewsLocked();
             IOLockUnlock(fSurfLock);
         }
         if (fLock) {
@@ -937,6 +947,7 @@ public:
     }
 
     void free() override {
+        dropViewsLocked();
         if (fSurfScratch) {
             IOFree(fSurfScratch, x1e_vtpv::kSurfResultBytes);
             fSurfScratch = nullptr;
