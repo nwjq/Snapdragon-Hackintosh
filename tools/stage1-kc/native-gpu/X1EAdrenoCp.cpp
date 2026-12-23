@@ -1348,6 +1348,14 @@ static bool recoverHungGpuLocked(const char *reason)
     return false;
 }
 
+// A changed fault count tells every client that its GPU memory is gone, and it then refuses all of its buffers for good.
+// A reset keeps the page tables, BOs and queues and is counted in suspends, so only a failed reset is a fault.
+static void markContextLostLocked()
+{
+    __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+    updateSharedStatus();
+}
+
 static void initPreemptPagesLocked();
 static void servicePreemptLocked();
 
@@ -2370,14 +2378,13 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     gCp.ringSubmits[r]++;
     if (gCp.fenceRingMap)
         gCp.fenceRingMap->record(f32, r);
-    if (usePreempt) {
-        if (gCp.queueTracker)
-            gCp.queueTracker->record(queueId, r, f32);
-        if (gCp.statusLock && gCp.dualRing) {
-            IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gCp.statusLock);
-            gCp.dualRing->onSubmit(r, f32);
-            IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
-        }
+    if (usePreempt && gCp.queueTracker)
+        gCp.queueTracker->record(queueId, r, f32);
+    // Also when preemption is dead: the status page takes its retired fences from here.
+    if (gCp.preemptAllocated && gCp.statusLock && gCp.dualRing) {
+        IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gCp.statusLock);
+        gCp.dualRing->onSubmit(r, f32);
+        IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
     }
     x1eAdrenoRecordSurfaceWrites(writePages, writeCount, writesComplete, fence, r);
     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
@@ -2476,11 +2483,9 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                           asleep ? 1 : 0);
                     if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                         IOLockLock(gCp.lock);
-                        if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                            updateSharedStatus();
-                            recoverHungGpuLocked("fence-timeout-irq");
-                        }
+                        if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 &&
+                            !recoverHungGpuLocked("fence-timeout-irq"))
+                            markContextLostLocked();
                         IOLockUnlock(gCp.lock);
                     }
                 }
@@ -2545,11 +2550,9 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                       asleep ? 1 : 0);
                 if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                     IOLockLock(gCp.lock);
-                    if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                        __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                        updateSharedStatus();
-                        recoverHungGpuLocked("fence-timeout-poll");
-                    }
+                    if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 &&
+                        !recoverHungGpuLocked("fence-timeout-poll"))
+                        markContextLostLocked();
                     IOLockUnlock(gCp.lock);
                 }
             }

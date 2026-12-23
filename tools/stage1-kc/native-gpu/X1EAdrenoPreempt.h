@@ -223,7 +223,7 @@ private:
 
 class DualRingFenceState {
 public:
-    static constexpr uint32_t kCap = 256u;
+    static constexpr uint32_t kCap = 512u;   // a 32 KiB ring holds up to 327 submits of 25 dwords (preemption off)
     static constexpr uint32_t kMask = kCap - 1u;
 
     void reset(uint32_t baseSeq = 0u)
