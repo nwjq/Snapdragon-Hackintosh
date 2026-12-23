@@ -1047,6 +1047,41 @@ void testDpuMirror()
             assert(mdp[(kMdpVig2 + 0x14) / 4] == 0x22000000u && mdp[(kMdpVig3 + 0x14) / 4] == 0x22000000u);
         }
     }
+    // Its own desktop at the monitor's size goes to DMA_2 and DMA_3, a video beneath it comes and goes, the cursor stays.
+    const uint32_t plain = independent | kPlainPipes;
+    dpuExternalCursorLayer(mdp, independent, true);
+    mdp[(kMdpVig2 + 0x1a00) / 4] = 3u;
+    mdp[(kMdpVig3 + 0x1d00) / 4] = 0x100u;
+    assert(!dpuExternalGeometry(mdp, plain, 3840, 2400));
+    assert(dpuExternalGeometry(mdp, plain, 2560, 1600));
+    assert(mdp[(kMdpDma2 + kSsppSrcSize) / 4] == 0x06400500u && mdp[(kMdpDma3 + kSsppSrcXy) / 4] == 1280u);
+    assert(mdp[(kMdpDma3 + kSsppOutXy) / 4] == 1280u && !mdp[(kMdpDma2 + 0xa04) / 4]);
+    assert(mirrorPipeFlush(plain) == 3u << 24);
+    const uint32_t ctlAndMixers = 1u << 17 | 3u << 8, vigs = 1u << 2 | 1u << 18, dmas = 3u << 24;
+    assert(dpuExternalStage(mdp, plain, false) == (ctlAndMixers | vigs | dmas));       // VIG_2 and VIG_3 leave
+    assert(mdp[(kMdpCtl1 + kCtlLayerLm2) / 4] == 0x01c00000u && mdp[(kMdpCtl1 + 0xc) / 4] == 0x01c00000u);
+    assert(mdp[(kMdpCtl1 + kCtlLayerExt2Lm2) / 4] == 0x22u && mdp[(kMdpCtl1 + 0x7c) / 4] == 0x22u);
+    assert(mdp[(kMdpCtl1 + kCtlFetchActive) / 4] == 0xeu);
+    assert(dpuExternalStage(mdp, plain, false) == (ctlAndMixers | dmas));              // not to touch a video elsewhere
+    assert(dpuExternalStage(mdp, plain, true) == (ctlAndMixers | vigs | dmas));
+    assert(mdp[(kMdpCtl1 + kCtlLayerLm2) / 4] == 0x09c00080u && mdp[(kMdpCtl1 + kCtlLayerExt2Lm2) / 4] == 0x33u);
+    assert(mdp[(kMdpCtl1 + kCtlFetchActive) / 4] == 0xc000eu);
+    assert(mdp[(kMdpLm2 + 0x20) / 4] == 0x100u && mdp[(kMdpLm3 + 0x38) / 4] == 0x600u);
+    dpuExternalCursorLayer(mdp, plain, false);
+    assert(mdp[(kMdpCtl1 + kCtlLayerLm2) / 4] == 0x09000080u && mdp[(kMdpCtl1 + kCtlFetchActive) / 4] == 0xc000cu);
+    assert(dpuExternalStage(mdp, plain, false) == (ctlAndMixers | vigs | dmas));
+    // Unplugged now, a video of the panel keeps its pipes: none of theirs is flushed.
+    dpuMirrorDetach(mdp, dual);
+    assert(!(mdp[(kMdpCtl1 + kCtlFlush) / 4] & vigs) && !mdp[(kMdpCtl1 + kCtlLayerExt2Lm2) / 4]);
+    // A scaled one goes back to VIG_2 and VIG_3, without the colours of a video.
+    dpuMirrorEnable(mdp, vbif, m, dual, rep);
+    assert(!mdp[(kMdpVig2 + 0x1a00) / 4] && !mdp[(kMdpVig3 + 0x1d00) / 4]);
+    assert(dpuExternalGeometry(mdp, plain, 2560, 1600) && dpuExternalStage(mdp, plain, true));
+    mdp[(kMdpVig2 + 0x1a00) / 4] = 3u;
+    assert(dpuExternalGeometry(mdp, independent, 3840, 2400) && !mdp[(kMdpVig2 + 0x1a00) / 4]);
+    assert(dpuExternalStage(mdp, independent, true) == (ctlAndMixers | vigs | dmas));  // no video with it
+    assert(mdp[(kMdpCtl1 + kCtlLayerLm2) / 4] == 0x09000080u && !mdp[(kMdpCtl1 + kCtlLayerExt2Lm2) / 4]);
+    assert(mdp[(kMdpCtl1 + kCtlFetchActive) / 4] == 0xc0000u);
     dpuExternalCursorLayer(mdp, independent, false);
     assert(!(mdp[(kMdpCtl1 + kCtlFetchActive) / 4] & 2u));
     assert(mdp[(kMdpCtl0 + kCtlFetchActive) / 4] & 1u);

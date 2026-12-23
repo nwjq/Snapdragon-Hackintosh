@@ -47,6 +47,11 @@ bool XnuDisplay::startExternalHead(IOService *provider)
     fDpuVigOrigUbwc = fPanel->fDpuVigOrigUbwc;
     fDpuVigOrigFetch = fPanel->fDpuVigOrigFetch;
     fDpuFlipMode = 2u;
+    if (fPanel->fOverlay && gX1ESecondPort && (fOverlay = static_cast<Overlay *>(IOMallocZero(sizeof(Overlay))))) {
+        fOverlay->table = fPanel->fOverlay->table + kVideoTables;
+        fOverlay->layer = UINT32_MAX;
+        fOverlay->slot = fOverlay->prevSlot = -1;
+    }
     fDpuSmmuReady = fDpuCursorReady = true;
     fScanoutLock = IOLockAlloc();
     fSwCursor = static_cast<uint32_t *>(IOMalloc(65536u));
@@ -68,6 +73,8 @@ bool XnuDisplay::startExternalHead(IOService *provider)
     }
     if (fScanoutLock) IOLockFree(fScanoutLock);
     if (fSwCursor) IOFree(fSwCursor, 65536u);
+    if (fOverlay) IOFree(fOverlay, sizeof(Overlay));
+    fOverlay = nullptr;
     return false;
 }
 
@@ -264,16 +271,38 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
     const uint32_t options = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) || !fPanel->fDpuSmmuReady)
         return false;
-    if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
-        if (!dpuExternalGeometry(fDpuMdp, options, width, height, fPanelWidth, fPanelHeight)) return false;
+    // A desktop of the monitor's own size needs no scaler and leaves VIG_2 and VIG_3 to the videos of either display.
+    const bool plain = width == fPanelWidth && height == fPanelHeight;
+    const uint32_t now = (options & ~kPlainPipes) | kIndependentFetch | (plain ? kPlainPipes : 0u);
+    const bool moves = !(options & kIndependentFetch) || now != options;
+    if (moves || width != fExternalWidth || height != fExternalHeight) {
+        if (!externalSurface(width, height, fPanelWidth, fPanelHeight)) return false;
+        XnuDisplay *video = plain ? nullptr : gX1EVideoOwner;
+        if (video) {
+            video->videoEvictLocked();
+            if (video != this) IOSleep(kVideoLeaveMs);  // off that display before it comes on this one
+        }
+        if (!dpuExternalGeometry(fDpuMdp, now, width, height, fPanelWidth, fPanelHeight)) return false;
         fExternalWidth = width;
         fExternalHeight = height;
         dpuExternalCursorLayer(fDpuMdp, options, false);
     }
+    fExternalPipe = plain ? kMdpDma2 : kMdpVig2;
+    if (moves && plain) {
+        for (uint32_t pipe = kMdpDma2; pipe <= kMdpDma3; pipe += 0x2000u) {
+            fDpuMdp[(pipe + kSsppClkCtrl) / 4u] = fDpuMdp[(kMdpVig0 + kSsppClkCtrl) / 4u];
+            for (uint32_t offset : kSsppQosRegs) fDpuMdp[(pipe + offset) / 4u] = fDpuMdp[(kMdpVig0 + offset) / 4u];
+        }
+        dpuVbifClient(9);
+        dpuVbifClient(13);
+    }
     programVig01LinearLocked(iova, stride, fmt, unpack);
+    __atomic_store_n(&gX1EDp0Mirror, now, __ATOMIC_RELEASE);
+    uint32_t flush = mirrorPipeFlush(now);
+    if (moves) flush |= dpuExternalStage(fDpuMdp, now, fVideoLayers != 0u);
+    if (fVideoNew) flush |= videoStageLocked();
     __asm__ volatile("dsb sy" ::: "memory");
-    fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] = mirrorPipeFlush(options);
+    fDpuMdp[(kMdpCtl1 + kCtlFlush) / 4u] = flush;
     __asm__ volatile("dsb sy" ::: "memory");
-    __atomic_store_n(&gX1EDp0Mirror, options | kIndependentFetch, __ATOMIC_RELEASE);
     return true;
 }

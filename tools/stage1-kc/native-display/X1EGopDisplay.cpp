@@ -800,13 +800,16 @@ private:
     DpuFlipSlot fDpuSlots[kDpuSmmuSlots];
 
     // A video in a layer of its own, on VIG_2 and VIG_3 beneath the desktop (X1EDpuVideo.h). The swap says what to show, the
-    // copy thread shows it together with the swap's desktop.
+    // copy thread shows it together with the swap's desktop. One display at a time has the pipes, gX1EVideoOwner.
     struct VideoLayer {
         IOSurface *surface;
         x1e_dpu_video::Rect source, target;
         uint32_t desktopW, desktopH;
     };
-    static constexpr uint32_t kVideoSlots = 7, kVideoTables = kVideoSlots * kDpuSmmuSlotL3s;   // from IOVA 32 MiB
+    static constexpr uint32_t kVideoSlots = 7, kVideoTables = kVideoSlots * kDpuSmmuSlotL3s;
+    static constexpr uint32_t kVideoWindow = kDpuSmmuSlotBytes, kExternalVideoWindow = kExternalWindow + (kExternalTables << 21);
+    static_assert(kVideoWindow + (kVideoTables << 21) <= kDpuSmmuWindow && (kExternalVideoWindow >> 21) + kVideoTables <= 512u,
+                  "video slots");
     struct Overlay {
         struct { IOSurface *surface; IOMemoryDescriptor *mem; uint64_t bytes, used; } slots[kVideoSlots];
         VideoLayer swap, copy, shown;   // of the swap, with fCopyNext, on the panel
@@ -826,6 +829,14 @@ private:
     void videoUnmap(uint32_t slot);
     void videoPrepare();
     uint32_t videoStageLocked();
+    bool videoClaimLocked();
+    void videoEvictLocked();
+public:
+    void videoBlock();
+private:
+    static constexpr uint32_t kVideoLeaveMs = 34;   // two scans at 60 Hz
+    void dpuVbifClient(uint32_t client);
+    uint32_t fExternalPipe = 0x8000u;   // the first of the two its desktop is on
     uint64_t fDpuSlotClock = 0;
     int fDpuActiveSlot = -1;
     int fDpuPrevSlot = -1;
@@ -877,7 +888,6 @@ private:
 public:
     bool panelPhase(uint32_t *us, uint32_t *lines = nullptr, uint32_t to = 0);
     void panelFrame();           // a new frame
-    bool externalOnline() const { return fExternalHead && __atomic_load_n(&fExternalHead->fExternalOnline, __ATOMIC_ACQUIRE); }
     void panelActive();          // before a new frame, a cursor move or anything that expects the normal timing
     void panelStill_gated();
     IOReturn slewPanelPhase(uint32_t us);
@@ -1065,18 +1075,27 @@ static int x1eIdleRefreshSysctl(struct sysctl_oid *oidp, void *, int, struct sys
 }
 static int gX1EVideoLayer = 1;     // 0: never, 1: beneath the desktop, 2: above it
 static uint64_t gX1EVideoHeldMs = 0; // no layer before this uptime, the last video could not be shown in it
+static uint32_t gX1EVideoBusy = 0;   // times both displays wanted the pipes
+static uint32_t gX1EVideoBlocked = 0;    // a monitor is being connected
+static XnuDisplay *gX1EVideoOwner = nullptr;     // with fDpuCtlLock
 static char gX1EVideoLayerText[240];
+static bool videoPipesOffered()     // the external display's desktop may have them
+{
+    const uint32_t mirror = __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE);
+    return (!mirror || (mirror & x1e_typec_dp::kPlainPipes)) && !__atomic_load_n(&gX1EVideoBlocked, __ATOMIC_ACQUIRE);
+}
 static int videoLayerSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     // The Metal driver reads this with every few updates of the screen, and has the GPU draw the video while it is 0.
     int value = __atomic_load_n(&gX1EVideoLayer, __ATOMIC_ACQUIRE);
-    if (!req->newptr && (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) || (gX1EDisplay && gX1EDisplay->externalOnline()) || x1eUptimeMs() < __atomic_load_n(&gX1EVideoHeldMs, __ATOMIC_RELAXED)))
+    if (!req->newptr && (!videoPipesOffered() || x1eUptimeMs() < __atomic_load_n(&gX1EVideoHeldMs, __ATOMIC_RELAXED)))
         value = 0;
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value < 0 || value > 2) return EINVAL;
     __atomic_store_n(&gX1EVideoLayer, value, __ATOMIC_RELEASE);
     __atomic_store_n(&gX1EVideoHeldMs, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&gX1EVideoBusy, 0u, __ATOMIC_RELAXED);
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_video_layer, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -7209,7 +7228,7 @@ void XnuDisplay::program_hardware_gated()
     uint64_t area = 0, shape = layers;
     for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
         IOSurface *candidate = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
-        if (!candidate || (gX1EVideoLayer && !fPanel && x1e_dpu_video::supported(ioSurfacePixelFormat(candidate))))
+        if (!candidate || (gX1EVideoLayer && fOverlay && x1e_dpu_video::supported(ioSurfacePixelFormat(candidate))))
             continue;
         uint64_t width = ioSurfaceWidth(candidate), height = ioSurfaceHeight(candidate);
         shape = shape * 31 + width * 65537 + height;
@@ -8563,6 +8582,7 @@ void XnuDisplay::revertDpuSmmuToBypass(const char *reason, uint32_t fsr)
             fDpuCtlLayer1Cur = fDpuCtlLayer1Orig;
             fDpuCtlFetchActCur = fDpuCtlFetchActOrig;
             fVideoLayers = fVideoFetch = 0;
+            gX1EVideoOwner = nullptr;
             fDpuCursorReady = false;
             fDpuCursorLeftOn = fDpuCursorRightOn = false;
         }
@@ -8682,7 +8702,7 @@ void XnuDisplay::initDpuSmmuStage1()
 
     // Allocate 66 contiguous 4 KiB pages (264 KiB): page 0=L1, page 1=L2, pages 2..65=L3 (4 x 32 MiB slots).
     const uint32_t videoTable = kDpuSmmuTotalPages + (gX1ESecondPort ? kExternalTables : 0u);
-    const size_t ptBytes = (videoTable + kVideoTables) * 4096u;
+    const size_t ptBytes = (videoTable + kVideoTables * (gX1ESecondPort ? 2u : 1u)) * 4096u;
     fDpuPtDesc = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut) |
@@ -8724,8 +8744,11 @@ void XnuDisplay::initDpuSmmuStage1()
         for (uint32_t table = 0; table < kExternalTables; ++table)
             l2[(kExternalWindow >> 21) + table] = (fDpuPtPa + uint64_t(kDpuSmmuTotalPages + table) * 4096ULL) | 3ULL;
 
-    for (uint32_t table = 0; table < kVideoTables; ++table)
-        l2[kDpuSmmuSlotL3s + table] = (fDpuPtPa + uint64_t(videoTable + table) * 4096ULL) | 3ULL;
+    for (uint32_t table = 0; table < kVideoTables; ++table) {
+        l2[(kVideoWindow >> 21) + table] = (fDpuPtPa + uint64_t(videoTable + table) * 4096ULL) | 3ULL;
+        if (gX1ESecondPort)
+            l2[(kExternalVideoWindow >> 21) + table] = (fDpuPtPa + uint64_t(videoTable + kVideoTables + table) * 4096ULL) | 3ULL;
+    }
 
     // G4c: Allocate permanent 64 KiB cursor buffer (128x128 BGRA8) and map at IOVA 0x18000000 (L2[192] -> page 66).
     uint32_t wantCursor = (fDpuFlipMode >= 2u) ? 1u : 0u;
@@ -9147,7 +9170,8 @@ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
             ready = true;
         } else {
             const uint32_t control = fPanel ? x1e_typec_dp::kMdpCtl1 : x1e_typec_dp::kMdpCtl0;
-            const uint32_t pipes = fPanel ? x1e_typec_dp::mirrorPipeFlush(x1e_typec_dp::kMirOptDualFetch) : 3u;
+            const uint32_t pipes = !fPanel ? 3u : x1e_typec_dp::mirrorPipeFlush(x1e_typec_dp::kMirOptDualFetch |
+                (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kPlainPipes));
             ready = !fDpuMdp || !(fDpuMdp[(control + x1e_typec_dp::kCtlFlush) / 4u] & pipes);
             if (ready)
                 adrenoScanMark(0, 2u);   // F0-1: the previous buffer is off screen now
@@ -9259,7 +9283,7 @@ void XnuDisplay::programVig01LinearLocked(uint32_t iova, uint32_t stride, uint32
     const uint32_t unp = unpack ? unpack : fDpuVigOrigUnpack;
     static constexpr uint32_t kPipes[2] = {0x4000u, 0x6000u};
     for (uint32_t i = 0u; i < 2u; ++i) {
-        const uint32_t pipe = kPipes[i] + (fPanel ? 0x4000u : 0u);
+        const uint32_t pipe = fPanel ? fExternalPipe + i * 0x2000u : kPipes[i];
         fDpuMdp[(pipe + 0x14u) / 4u] = iova;
         fDpuMdp[(pipe + 0x1Cu) / 4u] = 0u;
         fDpuMdp[(pipe + 0x24u) / 4u] = stride;
@@ -9554,7 +9578,7 @@ bool XnuDisplay::videoMap(IOSurface *surface, uint64_t bytes)
     if (slot < 0) {
         slot = oldest;
         const uint32_t pages = kDpuSmmuSlotBytes >> 12;
-        if (!fDpuStagedMap) fDpuStagedMap = static_cast<uint64_t *>(IOMalloc(pages * sizeof(uint64_t)));
+        if (!fDpuStagedMap) fDpuStagedMap = static_cast<uint64_t *>(IOMalloc((slotBytes() >> 12) * sizeof(uint64_t)));
         // Not for reading alone, or the decoder could not write its next picture into it.
         if (mem->prepare() != kIOReturnSuccess) return false;
         const bool mapped = x1e_display::buildSlotMap(fDpuStagedMap, pages, mem->getLength(), base, bytes,
@@ -9614,9 +9638,17 @@ void XnuDisplay::videoPrepare()
             f.lumaStride = ioSurfacePlaneBytesPerRow(surface, 0);
             f.chromaStride = ioSurfacePlaneBytesPerRow(surface, 1);
         }
-        const uint32_t mixer = fDpuMdp[0x44004u / 4u];
+        const uint32_t mixer = fDpuMdp[(fPanel ? 0x46004u : 0x44004u) / 4u];
         const uint64_t bytes = x1e_dpu_video::frameBytes(f);
-        if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE)) error = "second screen";
+        // It may come from the other display, whose next flip lets go of the pipes.
+        bool claimed = false;
+        for (unsigned attempt = 0; attempt < 12u && !claimed && videoPipesOffered(); ++attempt) {
+            if (attempt) IOSleep(4);
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            claimed = videoClaimLocked();
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+        }
+        if (!claimed) error = "pipes in use";
         else if (!bytes) error = "frame layout";
         else if (!x1e_dpu_video::plan(f, fOverlay->shown.source, fOverlay->shown.target, fOverlay->shown.desktopW, fOverlay->shown.desktopH,
                                       (mixer & 0xffff) * 2, mixer >> 16, fOverlay->plan)) error = "placement";
@@ -9628,12 +9660,82 @@ void XnuDisplay::videoPrepare()
                  t.w, t.h, fOverlay->shown.desktopW, fOverlay->shown.desktopH, fOverlay->clock, fOverlay->flushes);
         if (error) {
             videoSet(fOverlay->shown, VideoLayer{});
-            __atomic_store_n(&gX1EVideoHeldMs, x1eUptimeMs() + 60000u, __ATOMIC_RELAXED);
+            // Soon again if the pipes were only taken away for a while. A video on each display stays that way for long: less
+            // and less often.
+            uint64_t wait = 60000u;
+            if (!claimed && !videoPipesOffered()) wait = 2000u;
+            else if (!claimed) {
+                const uint32_t times = __atomic_fetch_add(&gX1EVideoBusy, 1u, __ATOMIC_RELAXED);
+                wait <<= times < 6u ? times : 6u;
+            }
+            __atomic_store_n(&gX1EVideoHeldMs, x1eUptimeMs() + wait, __ATOMIC_RELAXED);
+            if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            if (gX1EVideoOwner == this && !fVideoLayers) gX1EVideoOwner = nullptr;
+            if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
         }
     } else if (!fVideoLayers) {   // gone since an earlier flip
         for (uint32_t slot = 0; slot < kVideoSlots; ++slot) videoUnmap(slot);
         fOverlay->slot = fOverlay->prevSlot = -1;
+        if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+        if (gX1EVideoOwner == this) gX1EVideoOwner = nullptr;
+        if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
     }
+}
+
+bool XnuDisplay::videoClaimLocked()
+{
+    XnuDisplay *owner = gX1EVideoOwner;
+    if (owner == this) return true;
+    if (!videoPipesOffered()) return false;
+    if (owner) {
+        const uint32_t control = owner->fPanel ? x1e_typec_dp::kMdpCtl1 : x1e_typec_dp::kMdpCtl0;
+        if (owner->fDpuIntfOff && !(fDpuMdp[(owner->fDpuIntfOff + x1e_typec_dp::kIntfTimingEn) / 4u] & 1u))
+            owner->videoEvictLocked();      // that display is off
+        else if (owner->fVideoLayers || (fDpuMdp[(control + 0x18u) / 4u] & x1e_dpu_video::kFlush))
+            return false;                   // on it, or until its next scan
+    }
+    gX1EVideoOwner = this;
+    return true;
+}
+
+// Take the pipes away, whatever the video does. Its place stays black until CoreAnimation has it drawn again.
+void XnuDisplay::videoEvictLocked()
+{
+    if (gX1EVideoOwner == this) gX1EVideoOwner = nullptr;
+    if (!fVideoLayers) return;
+    const uint32_t control = fPanel ? x1e_typec_dp::kMdpCtl1 : x1e_typec_dp::kMdpCtl0;
+    const uint32_t flush = videoStageLocked();
+    __asm__ volatile("dsb sy" ::: "memory");
+    fDpuMdp[(control + 0x18u) / 4u] = flush;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+// Have the pipes free, and keep them so until gX1EVideoBlocked is cleared.
+void XnuDisplay::videoBlock()
+{
+    __atomic_store_n(&gX1EVideoBlocked, 1u, __ATOMIC_RELEASE);
+    if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+    XnuDisplay *owner = gX1EVideoOwner;
+    if (owner) owner->videoEvictLocked();
+    if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
+    if (owner) IOSleep(kVideoLeaveMs);
+}
+
+// VBIF: the limit, priorities and clock of a pipe's client as client 0 has them. The firmware set up its own pipes only.
+void XnuDisplay::dpuVbifClient(uint32_t client)
+{
+    volatile uint32_t *v = dpuVbif();
+    if (!v) return;
+    const uint32_t shift = client % 4u * 8u, high = client / 8u * 4u, lane = client % 8u * 4u;
+    volatile uint32_t &limit = v[(0xb0u + client / 4u * 4u) / 4u];
+    limit = (limit & ~(0xffu << shift)) | (v[0xb0u / 4u] & 0xffu) << shift;
+    for (uint32_t base = 0x550u; base <= 0x590u; base += 0x40u)
+        for (uint32_t level = 0; level < 8; ++level) {
+            const uint32_t priority = v[(base + level * 8u) / 4u] & 7u;
+            volatile uint32_t &r = v[(base + level * 8u + high) / 4u];
+            r = (r & ~(7u << lane)) | priority << lane;
+        }
+    v[0x200u / 4u] = v[0x200u / 4u] & ~(1u << client);
 }
 
 // With the flip's registers: the video's pipes, and the mixer stage they need. The desktop lies over it by its alpha. Returns
@@ -9645,12 +9747,13 @@ uint32_t XnuDisplay::videoStageLocked()
     static constexpr uint32_t kQos[] = {0x48u, 0x60u, 0x64u, 0x68u, 0x6cu, 0x74u, 0x78u, 0x134u, 0x330u};
     auto reg = [this](uint32_t offset) -> volatile uint32_t & { return fDpuMdp[offset / 4u]; };
     fVideoNew = false;
-    const bool on = fOverlay->shown.surface != nullptr, above = gX1EVideoLayer == 2;
+    const bool on = fOverlay->shown.surface && gX1EVideoOwner == this, above = gX1EVideoLayer == 2 && !fPanel;
     if (!on && !fVideoLayers) return 0u;
     const uint32_t stage = above ? 4u : 2u;     // where the cursor is otherwise, which is drawn into the desktop now
     if (on) {
         for (unsigned i = 0; i < 2; ++i)
-            program(fOverlay->frame, fOverlay->plan.half[i], kDpuSmmuSlotBytes * static_cast<uint32_t>(fOverlay->slot + 1),
+            program(fOverlay->frame, fOverlay->plan.half[i],
+                    (fPanel ? kExternalVideoWindow : kVideoWindow) + kDpuSmmuSlotBytes * static_cast<uint32_t>(fOverlay->slot),
                     [&](uint32_t offset, uint32_t value) { reg(kPipe[i] + offset) = value; });
         if (!fVideoLayers) {
             for (unsigned i = 0; i < 2; ++i) {   // the firmware set up these for the desktop's pipes only
@@ -9658,18 +9761,18 @@ uint32_t XnuDisplay::videoStageLocked()
                     reg(kPipe[i] + offset) = reg(0x4000u + offset);
                 tone([&](uint32_t offset, uint32_t value) { reg(kPipe[i] + offset) = value; });
             }
-            if (volatile uint32_t *v = dpuVbif()) {   // clients 8 and 12, as client 0
-                const uint32_t limit = v[0xb0u / 4u] & 0xffu;
-                v[0xb8u / 4u] = (v[0xb8u / 4u] & ~0xffu) | limit;
-                v[0xbcu / 4u] = (v[0xbcu / 4u] & ~0xffu) | limit;
-                for (uint32_t base = 0x550u; base <= 0x590u; base += 0x40u)
-                    for (uint32_t level = 0; level < 8; ++level) {
-                        const uint32_t priority = v[(base + level * 8u) / 4u] & 7u;
-                        volatile uint32_t &r = v[(base + level * 8u + 4u) / 4u];
-                        r = (r & ~(7u | 7u << 16)) | priority | priority << 16;
-                    }
-                v[0x200u / 4u] = v[0x200u / 4u] & ~(1u << 8 | 1u << 12);
-            }
+            dpuVbifClient(8);
+            dpuVbifClient(12);
+        }
+    }
+    if (fPanel) {
+        const bool staged = (fVideoLayers != 0) == on;
+        fVideoLayers = fVideoFetch = on;    // only said, the cursor of this display leaves them alone
+        fVideoNew = !on;                    // the next flip gives the slots back
+        return kFlush | (staged ? 0u : x1e_typec_dp::dpuExternalStage(fDpuMdp, __atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE), on));
+    }
+    if (on) {
+        if (!fVideoLayers) {
             fOverlay->blend[0] = reg(kMixer[0] + kBlend + kDesktop * kStage);
             fOverlay->blend[1] = reg(kMixer[0] + kBlend + kDesktop * kStage + 4u);
             for (uint32_t mixer : kMixer) {
@@ -9956,6 +10059,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
     if (fPanel) {
         const uint32_t width = static_cast<uint32_t>(ioSurfaceWidth(surface));
         const uint32_t height = static_cast<uint32_t>(ioSurfaceHeight(surface));
+        if (fVideoNew) videoPrepare();
         IOLockLock(fDpuCtlLock);
         const bool shown = flipExternalLocked(iova, static_cast<uint32_t>(rowBytes), fmtInfo.srcFmt,
                                               fmtInfo.unpack, width, height);
@@ -10085,6 +10189,10 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         IOSleep(40);
         if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
         dpuMirrorDetach(fDpuMdp, st->activeOptions, hw);
+        if (fExternalHead) {
+            fExternalHead->fVideoLayers = fExternalHead->fVideoFetch = 0;
+            if (gX1EVideoOwner == fExternalHead) gX1EVideoOwner = nullptr;
+        }
         if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
         st->pipeActive = st->streamReady = st->desktopPrepared = false;
         st->activeOptions = 0u;
@@ -10104,6 +10212,8 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
         const uint32_t control = mirrorCtl(opts);
+        // It starts with the picture of the panel, scaled, which takes the pipes of a video there.
+        if (!on) videoBlock();
         const uint32_t internalFetch = fDpuMdp[(kMdpCtl0 + kCtlFetchActive) / 4u];
         const bool conflict = ((opts & (kMirOptDma1 | kMirOptCursor)) && (!(gX1ECursorFix & 8) ||
                               (internalFetch & 2u))) || ((opts & (kMirOptDualFetch | kMirOptCursor)) &&
@@ -10176,6 +10286,8 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             }
         }
     }
+    __atomic_store_n(&gX1EVideoBlocked, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gX1EVideoBusy, 0u, __ATOMIC_RELAXED);
     st->lastCtrl = cmd;
     st->lastRc = rc;
     if (st->lock) IOLockUnlock(st->lock);

@@ -1430,6 +1430,8 @@ static constexpr uint32_t kMdpCtl0           = 0x15000u;
 static constexpr uint32_t kMdpCtl1           = 0x16000u;
 static constexpr uint32_t kMdpCtl2           = 0x17000u;
 static constexpr uint32_t kMdpDma1           = 0x26000u;
+static constexpr uint32_t kMdpDma2           = 0x28000u;
+static constexpr uint32_t kMdpDma3           = 0x2A000u;
 static constexpr uint32_t kMdpVig0           = 0x4000u;
 static constexpr uint32_t kMdpVig2           = 0x8000u;
 static constexpr uint32_t kMdpVig3           = 0xA000u;
@@ -1540,6 +1542,7 @@ static constexpr uint32_t kMirOptCtl1        = 1u << 19;
 static constexpr uint32_t kMirOptDma1        = 1u << 20;
 static constexpr uint32_t kMirOptActive      = 1u << 21;
 static constexpr uint32_t kMirOptDualFetch   = 1u << 22;
+static constexpr uint32_t kPlainPipes = 1u << 28;    // of its own desktop: on DMA_2 and DMA_3, VIG_2 and VIG_3 are free
 static constexpr uint32_t kRetiming = 1u << 29;
 static constexpr uint32_t kIndependentFetch = 1u << 30;
 static constexpr uint32_t kDesktopOptions = kMirOptWideBus | kMirOptPeriphFlush | kMirOptMisr |
@@ -1552,6 +1555,7 @@ static inline uint32_t mirrorCtl(uint32_t opts)
 
 static inline uint32_t mirrorPipeFlush(uint32_t opts)
 {
+    if (opts & kPlainPipes) return 3u << 24;
     if (opts & kMirOptDma1) return 1u << 12;
     return kCtlFlushVig3 | ((opts & kMirOptDualFetch) ? (1u << 2) : 0u);
 }
@@ -1653,6 +1657,13 @@ static inline void dpuMirrorScaler(volatile uint32_t *mdp, uint32_t pipe, uint32
     scaler[1] = (1u << 31) | (3u << 16) | (1u << 14) | 1u;
 }
 
+/* What a video leaves in a VIG pipe and a desktop must not go through: the colour matrix and the curve behind it. */
+static inline void dpuPlainColours(volatile uint32_t *mdp, uint32_t pipe)
+{
+    mdp[(pipe + 0x1a00u) / 4u] = 0u;
+    mdp[(pipe + 0x1d00u) / 4u] = 0u;
+}
+
 /* Copy VIG_0's per-flip fetch state to VIG_3 and flush it on CTL_2.
  * Called after every internal flip while the mirror is on (CTL lock held). */
 static inline void dpuMirrorSyncFetch(volatile uint32_t *mdp, uint32_t opts = 0u)
@@ -1695,18 +1706,55 @@ static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, ui
         (opts & (kMirOptBorderOnly | kMirOptDma1))) return false;
     const uint32_t source = (height << 16) | (width / 2u);
     const uint32_t target = (outH << 16) | (outW / 2u);
+    const bool plain = (opts & kPlainPipes) != 0u;       // these cannot scale
+    if (plain && (width != outW || height != outH)) return false;
     for (uint32_t part = 0; part < 2; ++part) {
-        const uint32_t pipe = part ? kMdpVig3 : kMdpVig2;
+        const uint32_t pipe = plain ? (part ? kMdpDma3 : kMdpDma2) : part ? kMdpVig3 : kMdpVig2;
         mdp[(pipe + kSsppSrcSize) / 4u] = source;
         mdp[(pipe + kSsppImgSize) / 4u] = (height << 16) | width;
         mdp[(pipe + kSsppSrcXy) / 4u] = part * (width / 2u);
         mdp[(pipe + kSsppOutSize) / 4u] = target;
         mdp[(pipe + kSsppOutXy) / 4u] = part * (outW / 2u);
-        dpuMirrorScaler(mdp, pipe, source, target);
+        if (!plain) {
+            dpuMirrorScaler(mdp, pipe, source, target);
+            dpuPlainColours(mdp, pipe);
+        }
         for (uint32_t channel = 0; channel < 3u; ++channel)
             mdp[(pipe + 0x108u + channel * 0x10u) / 4u] = source;
     }
     return true;
+}
+
+/* The flush bits of fetching pipes. VIG_2 and VIG_3 may be on the other display, whose they are then to flush. */
+static inline uint32_t dpuFetchFlush(uint32_t fetch)
+{
+    return (fetch & 1u << 18 ? 1u << 2 : 0u) | (fetch & 1u << 19 ? kCtlFlushVig3 : 0u) | (fetch & 2u ? 1u << 12 : 0u) |
+           (fetch >> 2 & 3u) << 24;
+}
+
+/* What the external mixers show: its own desktop from the pipes kPlainPipes says, with a video on VIG_2 and VIG_3 beneath it.
+ * Leaves the cursor as it is. Returns the flush bits, of the pipes that leave too. */
+static inline uint32_t dpuExternalStage(volatile uint32_t *mdp, uint32_t opts, bool video)
+{
+    const uint32_t control = mirrorCtl(opts) / 4u;
+    const bool plain = (opts & kPlainPipes) != 0u;
+    video = video && plain;
+    const uint32_t desktop = video ? 3u : 2u, vig = plain ? (video ? 2u : 0u) : desktop;
+    for (uint32_t side = 0; side < 2; ++side) {
+        volatile uint32_t &layer = mdp[control + kCtlLayerLm2 / 4u + side];
+        layer = (layer & ~(7u << 6 | 7u << kCtlVig3Shift)) | vig << 6 | vig << kCtlVig3Shift;
+        mdp[control + kCtlLayerExt2Lm2 / 4u + side] = plain ? desktop | desktop << 4 : 0u;
+        const uint32_t mixer = side ? kMdpLm3 : kMdpLm2;
+        mdp[(mixer + 0x20u) / 4u] = 0x100u;             // the lowest is opaque
+        mdp[(mixer + 0x24u) / 4u] = 0x00ff0000u;
+        if (!video) continue;
+        mdp[(mixer + 0x38u) / 4u] = 0x600u;             // the desktop over it, premultiplied
+        mdp[(mixer + 0x3cu) / 4u] = 0x00ff0000u;
+    }
+    const uint32_t before = mdp[control + kCtlFetchActive / 4u];
+    const uint32_t fetch = (before & ~(3u << 18 | 3u << 2)) | (plain ? 3u << 2 : 0u) | (vig ? 3u << 18 : 0u);
+    mdp[control + kCtlFetchActive / 4u] = fetch;
+    return kCtlFlushControl | kCtlFlushLm2 | kCtlFlushLm2 << 1 | dpuFetchFlush((before | fetch) & ~2u);
 }
 
 static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts, uint32_t cursorSpace = 0)
@@ -1837,6 +1885,7 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
             for (uint32_t off : kSsppQosRegs) W(pipe + off, R(kMdpVig0 + off));
         dpuMirrorRect(mdp, pipe, srcSize, rep.imgSize, (rep.sy << 16) | (rep.sx + part * srcWidth),
                       outSize, left + part * dstWidth);
+        if (!dma) dpuPlainColours(mdp, pipe);
     }
 
     /* LM_2: LM_0's blend configuration, full-width output, left mixer */
@@ -1972,11 +2021,13 @@ static inline void dpuMirrorDetach(volatile uint32_t *mdp, uint32_t opts = 0u, c
         mdp[(hw.intfBase() + 0x180u) / 4u] = 0u;
         mdp[(kMdpLm2 + 0x310u) / 4u] = 0u;
     }
+    const uint32_t fetch = mdp[(C + kCtlFetchActive) / 4u];
     mdp[(C + kCtlLayerLm2) / 4u] = 0u;
+    for (uint32_t side = 0; side < 2; ++side) mdp[(C + kCtlLayerExt2Lm2) / 4u + side] = 0u;
     mdp[(C + kCtlFetchActive) / 4u] = 0u;
     mdp[(C + kCtlIntfActive) / 4u] = 0u;
     mdp[(C + kCtlIntfFlush) / 4u] = hw.intfMask();
-    mdp[(C + kCtlFlush) / 4u] = kCtlFlushControl | mirrorPipeFlush(opts) | kCtlFlushLm2 | kCtlFlushIntf | extra;
+    mdp[(C + kCtlFlush) / 4u] = kCtlFlushControl | dpuFetchFlush(fetch) | kCtlFlushLm2 | kCtlFlushIntf | extra;
 }
 
 /* Read-only snapshot of the display pipeline. withNew: also VIG_3/LM_2/INTF_0

@@ -1447,7 +1447,7 @@
      if (isUbwc) {
          programVig01UbwcLocked(iova, pixelOffset, static_cast<uint32_t>(rowBytes), metaStride);
          fDpuVigIsUbwc = true;
-@@ -9581,9 +10020,11 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
+@@ -10207,9 +10683,11 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
          char err[128] = {};
          uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
          const bool extend = __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && fExternalHead &&
@@ -1461,7 +1461,7 @@
 +        if ((extend || fit || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
              !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
          const uint32_t control = mirrorCtl(opts);
-         const uint32_t internalFetch = fDpuMdp[(kMdpCtl0 + kCtlFetchActive) / 4u];
+         // It starts with the picture of the panel, scaled, which takes the pipes of a video there.
 @@ -9591,7 +10032,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
                                (internalFetch & 2u))) || ((opts & (kMirOptDualFetch | kMirOptCursor)) &&
                                gX1ECursorPipe == 1) || ((opts & kMirOptDualFetch) && (internalFetch & (1u << 18)));
