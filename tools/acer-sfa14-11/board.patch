@@ -1946,7 +1946,7 @@
  #include <libkern/c++/OSArray.h>
  #include <libkern/c++/OSData.h>
  #include <libkern/libkern.h>
-@@ -56,8 +57,16 @@
+@@ -56,8 +57,16 @@ static constexpr X1EDwc3Desc kControllers[] = {
      { "usb-host0", 0x0A000000ULL, 1, 0x14A0u, 353u },
      { "usb-host1", 0x0A600000ULL, 2, 0x1420u, 355u },
      { "usb-host2", 0x0A800000ULL, 3, 0x1460u, 357u },
@@ -1963,13 +1963,14 @@
  static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
  static constexpr uint32_t kAppsSmmuBytes = 0x100000u; // 1 MiB (qcom,x1e80100-smmu-500)
  
-@@ -95,9 +104,17 @@ struct XhciTrb {
+@@ -95,9 +104,18 @@ struct XhciTrb {
  };
  static_assert(sizeof(XhciTrb) == 16, "XhciTrb must be 16 bytes");
  
 +#include "AcerUsbIr.h"
 +#include "AcerUsbResume.h"
 +#include "AcerUsbIdle.h"
++#include "AcerUsbHub.h"
 +
 +#define ACER_UVC_KERNEL
 +#include "AcerUvc.h"
@@ -1982,7 +1983,7 @@
  {
      IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kXhciWindowBytes, kIODirectionInOut);
      if (!md) return;
-@@ -120,15 +136,24 @@
+@@ -120,15 +138,24 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
      IOLog("[x1e-usb-probe] %s: hcs1=%#x hcs2=%#x hcc1=%#x(AC64=%u CSZ=%u) dbOff=%#x rtsOff=%#x scratch=%u\n",
            desc.name, hcs1, hcs2, hcc1, hcc1 & 1u, csz, dbOff, rtsOff, maxScratch);
  
@@ -2010,7 +2011,7 @@
      // Layout inside 64 KiB DMA pool:
      // +0x0000: DCBAA (4 KiB)
      // +0x1000: Command Ring (4 KiB)
-@@ -141,7 +166,7 @@
+@@ -141,7 +168,7 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
      // +0x8000: Scratchpad Array (4 KiB) + Scratchpad Pages (+0x9000..+0xF000, up to 7 pages)
      uint64_t *dcbaa = reinterpret_cast<uint64_t *>(v + 0x0000);
      XhciTrb *cmdRing = reinterpret_cast<XhciTrb *>(v + 0x1000);
@@ -2019,7 +2020,7 @@
      uint64_t *erst = reinterpret_cast<uint64_t *>(v + 0x3000);
      uint8_t *inCtx = v + 0x5000;
      XhciTrb *ep0Ring = reinterpret_cast<XhciTrb *>(v + 0x6000);
-@@ -166,11 +191,11 @@
+@@ -166,11 +193,11 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
      mmioWrite64HiLo(base, capLen + 0x30u, pa + 0x0000u); // DCBAAP
      mmioWrite64HiLo(base, capLen + 0x18u, (pa + 0x1000u) | 1ULL); // CRCR (RCS=1)
  
@@ -2034,7 +2035,7 @@
      mmioWrite64HiLo(base, ir0 + 0x10u, pa + 0x3000u); // ERSTBA
      mmioWrite32(base, ir0 + 0x00u, 2u); // IMAN.IE = 1
  
-@@ -185,13 +210,14 @@
+@@ -185,13 +212,14 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
                  volatile XhciTrb *e = &evtRing[evtIdx];
                  uint32_t ctrl = e->control;
                  if ((ctrl & 1u) != evtCycle) break;
@@ -2052,7 +2053,7 @@
                        type, cc, (copy.control >> 24) & 0xffu, (copy.control >> 16) & 0x1fu,
                        (unsigned long long)copy.param, copy.status);
                  if (type == wantType) { *out = copy; return true; }
-@@ -209,13 +235,14 @@
+@@ -209,13 +237,14 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
      bool ok = waitEvent(33u, &ev, 200);
      IOLog("[x1e-usb-probe] No-Op: %s (cc=%u)\n", ok ? "OK" : "TIMEOUT", (ev.status >> 24) & 0xffu);
  
@@ -2070,7 +2071,7 @@
      // Try USB2 port reset on port[1] if CCS=1 && PED=0
      if (maxPorts >= 1u) {
          uint32_t p1 = mmioRead32(base, capLen + 0x400u);
-@@ -245,6 +272,7 @@
+@@ -245,6 +274,7 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
          }
      }
  
@@ -2078,7 +2079,7 @@
      if (ok && targetPort > 0) {
          // 2. Enable Slot (type 9)
          cmdRing[cmdIdx++] = { 0, 0, (9u << 10) | 1u };
-@@ -272,21 +300,52 @@
+@@ -272,21 +302,52 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
              __asm__ volatile("dsb sy" ::: "memory");
              mmioWrite32(base, dbOff, 0u);
              if (waitEvent(33u, &ev, 1000) && ((ev.status >> 24) & 0xffu) == 1u) {
@@ -2145,7 +2146,7 @@
                  }
              } else {
                  IOLog("[x1e-usb-probe] Address Device failed: cc=%u\n", (ev.status >> 24) & 0xffu);
-@@ -297,10 +357,17 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
+@@ -297,20 +358,29 @@ static void runRawXhciProbe(const X1EDwc3Desc &desc)
      // Halt cleanly before handing over to AppleUSBXHCI
      mmioWrite32(base, capLen + 0x00u, 0u);
      for (int i = 0; i < 50 && !(mmioRead32(base, capLen + 0x04u) & 1u); i++) IOSleep(1);
@@ -2164,7 +2165,20 @@
  static uint64_t gXhciReads64 = 0;
  static uint64_t gXhciWrites64 = 0;
  static uint32_t gPortScWrLogCount = 0;
-@@ -322,6 +389,93 @@ static bool waitFlag(volatile uint32_t *flag, uint32_t ms)
+ 
+ // The guardian below looks every 5 ms while a root port is changing state, and rarely otherwise.
+-static volatile uint32_t gPortActivity = 0;
++static volatile uint32_t gPortActivity = 0, gHubActivity = 0;
+ static void portActivity()
+ {
+     __atomic_store_n(&gPortActivity, 1u, __ATOMIC_RELEASE);
+     thread_wakeup(event_t(&gPortActivity));
++    __atomic_store_n(&gHubActivity, 1u, __ATOMIC_RELEASE);
++    thread_wakeup(event_t(&gHubActivity));
+ }
+ 
+ // Returns early on a wake. The flag is set before the wakeup, so one that lands between the check and the wait is not lost.
+@@ -322,6 +392,136 @@ static bool waitFlag(volatile uint32_t *flag, uint32_t ms)
      thread_block(THREAD_CONTINUE_NULL);
      return __atomic_exchange_n(flag, 0u, __ATOMIC_ACQ_REL) != 0u;
  }
@@ -2232,6 +2246,49 @@
 +SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +                  nullptr, 0, cameraIdleSysctl, "I", "Suspend the camera's USB port while it is not used");
 +
++// Parks the laptop's own USB hub chip while nothing is plugged into it, see AcerUsbHub.h. usbHubThread runs it.
++// Bench builds: 2 moves it to the second socket and takes whatever is plugged in there for unused.
++static acer_usb::HubIdle hubIdle;
++static uint32_t hubIdleOn = 1, hubLane = 0;
++static bool hubParked(uint32_t lane) { return hubIdle.parked() && lane == __atomic_load_n(&hubLane, __ATOMIC_ACQUIRE); }
++
++// Before a request to a device behind it. May block for about 0.2 s.
++static void hubWake(uint32_t location)
++{
++    if (((location >> 20) & 1u) == (__atomic_load_n(&hubLane, __ATOMIC_ACQUIRE) & 1u)) return; // 0x041, 0x043: lane 0
++    for (unsigned n = 0; n < 500u && hubIdle.asleep(); ++n) {
++        if (!n) { hubIdle.want(); portActivity(); }
++        IOSleep(1);
++    }
++}
++
++static int hubIdleSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int value = static_cast<int>(hubIdleOn);
++    const int error = sysctl_handle_int(oidp, &value, 0, req);
++    if (error || !req->newptr) return error;
++#if X1E_POWER_LAB
++    if (value < 0 || value > 2) return EINVAL;
++#else
++    if (value != 0 && value != 1) return EINVAL;
++#endif
++    __atomic_store_n(&hubIdleOn, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
++    portActivity();
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_hub_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++                  nullptr, 0, hubIdleSysctl, "I", "Suspend the internal USB hub while nothing is plugged into it");
++
++static int hubStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++    char text[96];
++    snprintf(text, sizeof(text), "parked=%u naps=%u woken-by-device=%u failed=%u",
++             hubIdle.asleep(), hubIdle.naps, hubIdle.calls, hubIdle.fails);
++    return SYSCTL_OUT(req, text, strlen(text) + 1);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_hub_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++                  nullptr, 0, hubStatusSysctl, "A", "State of the internal USB hub");
++
 +// The two high-speed root ports enter U3 just before the host requests a
 +// descriptor. Let the guardian complete its two-phase resume outside the
 +// calling thread. Never delay unplug, reset, or an already active port.
@@ -2258,7 +2315,7 @@
  static IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
  static uint32_t gSmmuBank = ~0u;
  static uint32_t gSmmuPages = 0;
-@@ -330,19 +435,21 @@
+@@ -330,19 +530,21 @@ static uint32_t gSmmuPages = 0;
  // AppleUSBXHCIPort briefly suspends root ports to U3 (PLS=3) right after Address Device,
  // and without Apple Type-C PM resources the port remains stuck in PLS=3.
  //   - USB3 (port[2], index 1): write LWS=1, PLS=0 (U0) directly
@@ -2287,7 +2344,7 @@
          if (!md) continue;
          IOMemoryMap *m = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
          md->release();
-@@ -350,56 +506,76 @@ static void usbU3GuardianThread(void *, wait_result_t)
+@@ -350,56 +552,80 @@ static void usbU3GuardianThread(void *, wait_result_t)
          maps[i] = m;
          bases[i] = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
          capLens[i] = mmioRead32(bases[i], 0x00u) & 0xffu;
@@ -2340,6 +2397,10 @@
 +            const uint32_t lanes=kControllers[i].phys==0x0a400000ULL ? 2u : 1u;
 +            if(lanes==2u && (mmioRead32(base,4u)>>24)!=4u) continue;
 +            for(uint32_t lane=0;lane<lanes;lane++) {
++            if (lanes == 2u && hubParked(lane)) {
++                usb2Resume[i][lane] = {};
++                continue;
++            }
 +            // Port 1 (USB2): suspended long enough, then Resume (PLS=15), then U0
 +            const uint32_t p1Off = capLens[i] + 0x400u + 16u*lane;
 +            if (kControllers[i].phys == 0x0A200000ULL) {
@@ -2390,7 +2451,7 @@
          }
          if (waitFlag(&gPortActivity, settling ? 5u : 500u))
              settling = 400; // about two seconds
-@@ -585,6 +704,8 @@
+@@ -585,6 +811,8 @@ public:
      bool initWithController(const X1EDwc3Desc &desc);
      void free() override;
  
@@ -2399,7 +2460,7 @@
      IOReturn getInterruptType(int source, int *interruptType) override;
      IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon) override;
      IOReturn unregisterInterrupt(int source) override;
-@@ -672,7 +793,7 @@
+@@ -672,7 +900,7 @@ IOReturn X1EUsbXhciNub::getInterruptType(int source, int *interruptType)
      // Expose 3 PCI-Messaged (MSI) edge-triggered interrupt sources (IR[0]=primary, IR[1]=io, IR[2]=isoch)
      // so AppleUSBXHCI binds ioFilterInterrupt/ioInterrupt directly to source 1 instead of stalling IR[1]
      // until the 2.048 s MFINDEX Wrap event fires on IR[0].
@@ -2408,7 +2469,7 @@
          return kIOReturnNoInterrupt;
      *interruptType = 0x00010000; // kIOInterruptTypePCIMessaged | kIOInterruptTypeEdge
      return kIOReturnSuccess;
-@@ -680,7 +801,7 @@
+@@ -680,7 +908,7 @@ IOReturn X1EUsbXhciNub::getInterruptType(int source, int *interruptType)
  
  IOReturn X1EUsbXhciNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon)
  {
@@ -2417,7 +2478,7 @@
          return kIOReturnNoInterrupt;
      if (fIrq[source].handler)
          return kIOReturnNoResources;
-@@ -835,10 +956,28 @@
+@@ -835,10 +1063,28 @@ void X1EUsbXhciNub::pollLoop()
      bool woken = true;
  
      while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
@@ -2448,7 +2509,7 @@
                      uint32_t irBase = rtsOff + 0x20u + static_cast<uint32_t>(s) * 0x20u;
                      uint32_t iman = mmioRead32(base, irBase + 0x00u);
                      uint32_t erdpLo = mmioRead32(base, irBase + 0x18u);
-@@ -852,12 +991,27 @@
+@@ -852,12 +1098,27 @@ void X1EUsbXhciNub::pollLoop()
                  }
                  if (fire) {
                      if (!woken && s < 3) ++fLate[s];
@@ -2476,8 +2537,11 @@
                          ml_set_interrupts_enabled(prev);
                      }
                  }
-@@ -982,6 +1136,27 @@
+@@ -980,8 +1241,30 @@ public:
+     IOReturn deviceRequest(IOService *client, StandardUSB::DeviceRequest &request, void *buffer,
+                            uint32_t &transferred, uint32_t timeout) override
      {
++        if (hubIdle.asleep()) hubWake(usbProperty(this, "locationID"));
          auto *shared = x1ePlatformShared();
          const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
 +        if (client == this && buffer && request.bmRequestType==0x80 &&
@@ -2504,7 +2568,7 @@
          if (mode && client == this && buffer && request.bmRequestType == 0x80 &&
              request.bRequest == 6 && request.wValue == 0x100 && !request.wIndex &&
              request.wLength == 8 && isMonitorPort()) {
-@@ -995,14 +1170,14 @@
+@@ -995,14 +1278,14 @@ public:
          return IOUSBHostDevice::deviceRequest(client, request, buffer, transferred, timeout);
      }
  
@@ -2522,7 +2586,7 @@
          result = hub->deviceRequest(hub, resume, static_cast<void *>(nullptr), actual, 500);
          if (result) {
              IOLog("X1EUsbTouch: resume failed %x\n", result);
-@@ -1014,7 +1189,7 @@
+@@ -1014,7 +1297,7 @@ public:
              if (result || actual != 4 || !(data[0] & 4u)) break;
              IOSleep(10);
          }
@@ -2531,10 +2595,128 @@
                data[0], data[1], data[2], result);
      }
  
-@@ -1031,6 +1263,32 @@ public:
+@@ -1031,6 +1314,150 @@ public:
  static_assert(sizeof(IOUSBHostDevice) == 336u, "USB host device layout");
  OSDefineMetaClassAndStructors(X1EUsbTouchDevice, IOUSBHostDevice)
  
++// Both root ports that lead to the internal hub, and the devices behind them.
++struct HubPort {
++    volatile uint32_t *base;
++    uint32_t lane;
++    bool bench;
++    volatile uint32_t &port(bool usb3) { return base[(0x420u + 16u * lane + (usb3 ? 32u : 0u)) / 4u]; }
++    uint32_t read(bool usb3) { return port(usb3); }
++    void write(bool usb3, uint32_t value) { port(usb3) = value; __asm__ volatile("dsb sy" ::: "memory"); }
++    uint64_t now() { return usbClockMs(); }
++    void wait(unsigned ms) { IOSleep(ms); }
++
++    struct Devices {
++        static constexpr unsigned most = 8;
++        IOUSBHostDevice *item[most] = {};
++        uint32_t location[most] = {};
++        unsigned count = 0;
++        bool all = true;
++        ~Devices() { while (count) item[--count]->release(); }
++        // Ordered by location, so a hub comes before what is behind it.
++        explicit Devices(uint32_t lane)
++        {
++            OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
++            OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
++            OSSafeReleaseNULL(match);
++            all = it != nullptr;
++            while (OSObject *o = it ? it->getNextObject() : nullptr) {
++                auto *device = OSDynamicCast(IOUSBHostDevice, o);
++                const uint32_t at = device ? usbProperty(device, "locationID") : 0u;
++                if (at >> 20 != 0x041u + lane && at >> 20 != 0x043u + lane) continue;
++                if (count == most) { all = false; break; }
++                unsigned i = count++;
++                for (; i && location[i - 1] > at; --i) { location[i] = location[i - 1]; item[i] = item[i - 1]; }
++                device->retain();
++                location[i] = at;
++                item[i] = device;
++            }
++            if (it && !it->isValid()) all = false;
++            OSSafeReleaseNULL(it);
++        }
++    };
++
++    static bool isHub(IOUSBHostDevice *device) { return usbProperty(device, "bDeviceClass") == 9u; }
++
++    // Only the hub itself (Genesys 05e3) and the fingerprint reader (3274:9003), which has no driver yet.
++    bool unused()
++    {
++        Devices found(lane);
++        unsigned roots = 0;
++        for (unsigned i = 0; i < found.count; ++i) {
++            IOUSBHostDevice *device = found.item[i];
++            const bool root = !(found.location[i] & 0xfffffu);
++            if (device->isInactive()) return false;
++            if (isHub(device) && root && (bench || usbProperty(device, "idVendor") == 0x05e3u)) { ++roots; continue; }
++            if (bench) continue;
++            if (usbProperty(device, "idVendor") != 0x3274u || usbProperty(device, "idProduct") != 0x9003u || device->isOpen())
++                return false;
++        }
++        return found.all && roots && found.location[0] >> 20 == 0x041u + lane;
++    }
++
++    // The system stops the endpoints of a device before it counts as suspended, and starts them again afterwards.
++    // The hub has to be told to signal resume, separately on its two sides (USB 2.0 9.4.9, USB 3.2 9.4.9).
++    bool pause(bool on)
++    {
++        Devices found(lane);
++        bool ok = found.all;
++        for (unsigned n = 0; n < found.count; ++n) {
++            const unsigned i = on ? found.count - 1u - n : n;
++            IOUSBHostDevice *device = found.item[i];
++            if (device->isInactive()) continue;
++            const bool usb3 = found.location[i] >> 20 == 0x043u + lane;
++            auto remoteWake = [&] {
++                StandardUSB::DeviceRequest set{uint8_t(usb3 ? 1 : 0), 3, uint16_t(usb3 ? 0 : 1), uint16_t(usb3 && on ? 0x300 : 0), 0};
++                uint32_t bytes = 0;
++                return device->deviceRequest(device, set, static_cast<void *>(nullptr), bytes, 500);
++            };
++            IOReturn status = on && isHub(device) ? remoteWake() : kIOReturnSuccess;
++            if (!status) status = device->forcePower(on ? IOUSBHostDevice::kPowerStateSuspended : IOUSBHostDevice::kPowerStateOn, on, 1000);
++            if (!status && !on && usb3 && isHub(device)) status = remoteWake();
++            if (status) {
++                if (on || status != kIOReturnNoDevice)
++                    IOLog("[x1e-usb] hub %s: device %#x status %#x\n", on ? "suspend" : "resume", found.location[i], status);
++                ok = false;
++                if (on) break;
++            }
++        }
++        return ok;
++    }
++};
++
++static void usbHubThread(void *, wait_result_t)
++{
++    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(0x0a400000ULL, kDwc3ProbeBytes, kIODirectionInOut);
++    IOMemoryMap *map = memory ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    OSSafeReleaseNULL(memory);
++    if (!map) return;
++    HubPort port{reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()), 0, false};
++    // Two USB 2.0 ports, then two USB 3 ports.
++    if ((mmioRead32(port.base, 0u) & 0xffu) != 0x20u || mmioRead32(port.base, 4u) >> 24 != 4u) { map->release(); return; }
++    uint32_t naps = 0, fails = 0;
++    for (;;) {
++        const uint32_t mode = __atomic_load_n(&hubIdleOn, __ATOMIC_ACQUIRE);
++        const bool sleeping = acerUsbSleeping();
++        if (!hubIdle.parked()) {
++            port.lane = mode == 2u;
++            port.bench = mode == 2u;
++            __atomic_store_n(&hubLane, port.lane, __ATOMIC_RELEASE);
++        }
++        if (sleeping || (mmioRead32(port.base, 0x20u) & 1u))
++            hubIdle.tick(port, sleeping, mode == 1u + port.lane);
++        if (hubIdle.naps != naps && naps < 8u) IOLog("[x1e-usb] internal hub suspended\n");
++        if (hubIdle.fails > fails) IOLog("[x1e-usb] internal hub did not suspend or resume cleanly, %u in a row\n", hubIdle.fails);
++        naps = hubIdle.naps;
++        fails = hubIdle.fails;
++        waitFlag(&gHubActivity, 1000u);
++    }
++}
++
 +// The built-in camera without its status endpoint, so that its port can be suspended, see AcerUsbIdle.h.
 +class AcerCameraDevice : public IOUSBHostDevice {
 +    OSDeclareDefaultStructors(AcerCameraDevice)
@@ -2564,7 +2746,7 @@
  class X1EUsbTouchNative : public IOHIDDevice {
      OSDeclareDefaultStructors(X1EUsbTouchNative)
  
-@@ -1280,11 +1538,22 @@ class X1EUsbXhci : public AppleUSBXHCI {
+@@ -1280,11 +1707,22 @@ class X1EUsbXhci : public AppleUSBXHCI {
      OSDeclareDefaultStructors(X1EUsbXhci)
  
  public:
@@ -2588,7 +2770,7 @@
              if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
          }
          return AppleUSBXHCI::opaque299_226219(speed, address, flags);
-@@ -1315,6 +1498,18 @@
+@@ -1315,6 +1753,18 @@ public:
      uint32_t regRead32(uint64_t base, uint32_t offset) override
      {
          volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base));
@@ -2607,7 +2789,7 @@
          return r[offset / 4u];
      }
  
-@@ -1322,6 +1517,12 @@
+@@ -1322,6 +1772,12 @@ public:
      uint64_t XHCI_READ64(void *base, uint32_t offset) override
      {
          volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
@@ -2620,7 +2802,7 @@
          uint32_t lo = r[offset / 4u];
          uint32_t hi = r[(offset + 4u) / 4u];
          uint64_t val = (uint64_t)lo | ((uint64_t)hi << 32);
-@@ -1335,15 +1622,39 @@ public:
+@@ -1335,15 +1791,39 @@ public:
      // Slot 420: intercept 32-bit register writes to prevent DWC3 U3 suspend dead-end
      void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override
      {
@@ -2664,7 +2846,7 @@
                  value &= ~((1u << 16) | (0xfu << 5));
              }
              uint32_t n = __atomic_fetch_add(&gPortScWrLogCount, 1u, __ATOMIC_RELAXED);
-@@ -1361,6 +1581,30 @@
+@@ -1361,6 +1841,30 @@ public:
      void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override
      {
          volatile uint32_t *r = static_cast<volatile uint32_t *>(base);
@@ -2695,7 +2877,7 @@
          r[(offset + 4u) / 4u] = static_cast<uint32_t>(value >> 32);
          __asm__ volatile("dsb sy" ::: "memory");
          r[offset / 4u] = static_cast<uint32_t>(value & 0xffffffffu);
-@@ -1388,6 +1632,31 @@
+@@ -1388,6 +1892,31 @@ private:
  };
  OSDefineMetaClassAndStructors(X1EUsbManager, IOService)
  
@@ -2727,15 +2909,19 @@
  void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
  {
      X1EUsbManager *self = static_cast<X1EUsbManager *>(arg);
-@@ -1398,6 +1758,7 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
+@@ -1396,8 +1925,11 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
+     static bool registered = false;
+     if (!registered) {
          registered = true;
++        sysctl_register_oid(&sysctl__debug_x1e_usb_hub_idle);
++        sysctl_register_oid(&sysctl__debug_x1e_usb_hub_status);
          sysctl_register_oid(&sysctl__debug_x1e_usb_irq);
          sysctl_register_oid(&sysctl__debug_x1e_usb_poll_ms);
 +        sysctl_register_oid(&sysctl__debug_x1e_camera_idle);
      }
      for (int i = 0; i < 3; i++) {
          IOSleep(delaysSec[i] * 1000u);
-@@ -1409,6 +1770,10 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
+@@ -1409,6 +1941,10 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
  #endif
          self->logUsbDiagnostics(tags[i]);
      }
@@ -2746,7 +2932,7 @@
      self->release();
  }
  
-@@ -1419,6 +1692,7 @@
+@@ -1419,6 +1955,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
  
      // 1. Live xHCI controller state (USBCMD, USBSTS, DCBAAP, PORTSC)
      for (const auto &desc : kControllers) {
@@ -2754,7 +2940,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kXhciWindowBytes, kIODirectionInOut);
          if (!md) continue;
          IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
-@@ -1526,6 +1800,22 @@
+@@ -1526,6 +2063,22 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                        pid ? pid->unsigned32BitValue() : 0u,
                        prod ? prod->getCStringNoCopy() : "?",
                        e->getName());
@@ -2777,7 +2963,7 @@
                  usbCount++;
              }
              it->release();
-@@ -1561,6 +1851,10 @@
+@@ -1561,6 +2114,10 @@ bool X1EUsbManager::start(IOService *provider)
      if (!IOService::start(provider))
          return false;
  
@@ -2788,7 +2974,7 @@
      uint32_t enableHost = 1;
      uint32_t touchMode = 0;
      PE_parse_boot_argn("x1e-ets", &touchMode, sizeof(touchMode));
-@@ -1579,15 +1873,16 @@
+@@ -1579,15 +2136,16 @@ bool X1EUsbManager::start(IOService *provider)
      PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
      IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
  
@@ -2808,7 +2994,7 @@
          IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
          if (!md) {
              IOLog("[x1e-usb] %s @ %#llx: IOMemoryDescriptor failed\n", desc.name, (unsigned long long)desc.phys);
-@@ -1668,6 +1963,15 @@
+@@ -1668,6 +2226,15 @@ bool X1EUsbManager::start(IOService *provider)
                  }
                  IOLog("[x1e-usb]   %s halted for handoff: sts=%#x\n", desc.name, mmioRead32(base, capLen + 0x04u));
              }
@@ -2824,7 +3010,7 @@
              validMask[idx] = true;
              connectedMask[idx] = hasConnectedPort;
              validSids[validCount++] = desc.smmuSid;
-@@ -1678,7 +2074,22 @@ bool X1EUsbManager::start(IOService *provider)
+@@ -1678,7 +2245,22 @@ bool X1EUsbManager::start(IOService *provider)
  
      // Pass 2: enable Stage-1 Write-Back Inner-Shareable identity SMMU context for all halted USB controllers
      if (enableHost && enableSmmu && validCount > 0) {
@@ -2848,7 +3034,7 @@
      }
  
      // Pass 2.5: optional raw xHCI probe (default off now that hardware+SMMU are verified)
-@@ -1693,7 +2012,7 @@
+@@ -1693,11 +2275,13 @@ bool X1EUsbManager::start(IOService *provider)
          }
      }
  
@@ -2857,6 +3043,12 @@
      if (enableHost && validCount > 0) {
          thread_t wth = THREAD_NULL;
          if (kernel_thread_start(usbU3GuardianThread, nullptr, &wth) == KERN_SUCCESS)
+             thread_deallocate(wth);
++        if (kernel_thread_start(usbHubThread, nullptr, &wth) == KERN_SUCCESS)
++            thread_deallocate(wth);
+     }
+ 
+     // Pass 3: publish X1EUsbXhciNub for each valid controller
 --- a/NVMeAcer.cpp
 +++ b/NVMeAcer.cpp
 @@ -23,6 +23,7 @@
