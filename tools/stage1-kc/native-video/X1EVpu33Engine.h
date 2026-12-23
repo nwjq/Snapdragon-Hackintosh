@@ -321,6 +321,8 @@ static inline void vpuSyncBwFloor(bool &flag, bool want)
     X1EPlatformShared *shared = x1ePlatformShared();
     if (!shared) return;
     if (want) {
+        __atomic_store_n(&shared->videoMpps, ~0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&shared->videoFrameAbs, mach_absolute_time(), __ATOMIC_RELAXED);
         __atomic_add_fetch(&shared->vpuActiveCount, 1u, __ATOMIC_RELEASE);
     } else {
         uint32_t cur = __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_ACQUIRE);
@@ -328,6 +330,21 @@ static inline void vpuSyncBwFloor(bool &flag, bool want)
                !__atomic_compare_exchange_n(&shared->vpuActiveCount, &cur, cur - 1u,
                                             true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
     }
+}
+
+// With the engine's lock held.
+static inline void vpuNoteFrame(uint32_t width, uint32_t height)
+{
+    static x1e_power::VideoRate rate;
+    X1EPlatformShared *shared = x1ePlatformShared();
+    if (!shared) return;
+    const uint64_t now = mach_absolute_time();
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now, &ns);
+    uint32_t mpps = 0;
+    if (rate.frame(ns, static_cast<uint64_t>(width) * height, &mpps))
+        __atomic_store_n(&shared->videoMpps, mpps, __ATOMIC_RELAXED);
+    __atomic_store_n(&shared->videoFrameAbs, now, __ATOMIC_RELAXED);
 }
 
 static inline int32_t currentStage()
@@ -2397,6 +2414,7 @@ static int encodeFrameLocked(uint32_t slot, const uint8_t *ySrc, uint32_t yStrid
     outPicType = picType;
     s.framesOut++;
     __atomic_add_fetch(&gVpu.encFrames, 1ULL, __ATOMIC_RELAXED);
+    vpuNoteFrame(s.width, 2u * s.height); // also read as references of the next
     __atomic_add_fetch(&gVpu.encTotalUs, elapsedUs, __ATOMIC_RELAXED);
     gVpu.lastEncUs  = outUs;
     gVpu.lastEncSz  = dataSz;

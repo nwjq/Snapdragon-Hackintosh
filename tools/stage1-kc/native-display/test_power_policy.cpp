@@ -140,10 +140,17 @@ int main()
     assert(memoryMhz(normal, slow, none, false, true, false, false) == 1555);
     assert(memoryMhz(normal, slow, none, true, true, false, false) == 2092);
     assert(memoryMhz(saver, slow, none, false, false, false, true) == 4224);
+    assert(memoryMhz(normal, slow, none, false, true, 52, false) == 1555 && memoryMhz(normal, slow, none, false, true, 498, false) == 2092);
+    assert(memoryMhz(normal, slow, none, false, true, 995, false) == 2736 && memoryMhz(normal, slow, none, false, true, ~0u, false) == 2736);
+    VideoRate rate; uint32_t mpps = 0; unsigned news = 0;
+    for (uint64_t t = 1; t < 3000; t += 40) news += rate.frame(t * ms, 1920 * 1088, &mpps);
+    assert(news >= 5 && mpps >= 51 && mpps <= 54);
+    assert(!rate.frame(9000 * ms, 1, &mpps) && !rate.frame(9040 * ms, 1, &mpps));
+    assert(videoLoad(1, 52, 40 * ms) == 52 && !videoLoad(1, 52, 1000 * ms) && !videoLoad(0, 52, 0));
     for (unsigned bits = 0; bits < 64; ++bits) { // the saver never asks for more
         const uint32_t *clock = bits & 16 ? fast : slow, *used = bits & 32 ? full : one;
-        assert(memoryMhz(saver, clock, used, bits & 1, bits & 2, bits & 4, bits & 8) <=
-               memoryMhz(normal, clock, used, bits & 1, bits & 2, bits & 4, bits & 8));
+        assert(memoryMhz(saver, clock, used, bits & 1, bits & 2, bits & 4 ? 600 : 0, bits & 8) <=
+               memoryMhz(normal, clock, used, bits & 1, bits & 2, bits & 4 ? 600 : 0, bits & 8));
     }
     assert(gpuLoad(50, 550, 1250) == 22 && gpuLoad(50, 1250, 1250) == 50 && gpuLoad(50, 550, 0) == 50);
     MemoryHold hold;

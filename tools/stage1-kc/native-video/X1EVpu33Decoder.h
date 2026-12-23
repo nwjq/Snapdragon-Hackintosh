@@ -486,6 +486,7 @@ static void decHandleBufferLocked(DecSession &s, uint32_t port, const X1EHfiBuff
         ev.status    = 0;
         decPushOut(s, ev);
         __atomic_add_fetch(&gVpu.decFrames, 1ULL, __ATOMIC_RELAXED);
+        vpuNoteFrame(s.activeW, s.activeH);
         return;
     }
 

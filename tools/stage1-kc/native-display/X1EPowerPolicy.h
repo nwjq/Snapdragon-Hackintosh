@@ -173,15 +173,18 @@ struct GpuBudget {
 // a pause at a high clock, frames on screen get enough for the compositor, and a quiet machine keeps what the panel needs.
 // Scrolling with 1555 MHz keeps the CPU waiting and takes 0.5 W more in all than with 2092.
 // 2736 MHz takes 0.6 W more than 1555 MHz on an otherwise idle machine.
+// videoMpps is 125 for 1080p60, 500 for 4K60. A 25 frame 1080p video with 2736 MHz takes 0.6 to 0.9 W more than with the
+// clock its frames on screen ask for.
 inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t maxU[3], bool input, bool frames,
-                          bool video, bool npu)
+                          uint32_t videoMpps, bool npu)
 {
     const bool save = mode == saver;
     uint32_t want = 547;
     auto atLeast = [&](uint32_t v) { if (want < v) want = v; };
     if (frames) atLeast(save ? 768 : 1555);
     if (input) atLeast(save ? 1555 : 2092);
-    if (video) atLeast(save ? 2092 : 2736);
+    if (videoMpps > 500) atLeast(save ? 2092 : 2736);
+    else if (videoMpps > 130) atLeast(save ? 1555 : 2092);
     if (npu) atLeast(4224);
     for (unsigned c = 0; c < 3; ++c) {
         // A core at its lowest clocks cannot use more, and short housekeeping bursts land there all the time.
@@ -191,6 +194,32 @@ inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t m
         else atLeast(fast ? (save ? 1555 : 2092) : (save ? 768 : 1555));
     }
     return want;
+}
+
+// Pixels a second through the video block, measured over half a second.
+struct VideoRate {
+    uint64_t startNs = 0, pixels = 0;
+    // True with a new value in mpps.
+    bool frame(uint64_t nowNs, uint64_t count, uint32_t *mpps)
+    {
+        const uint64_t ns = nowNs - startNs;
+        if (!startNs || nowNs < startNs || ns > 1000000000ULL) { // the first after a pause ends no interval
+            startNs = nowNs;
+            pixels = 0;
+            return false;
+        }
+        pixels += count;
+        if (ns < 500000000ULL) return false;
+        *mpps = static_cast<uint32_t>(pixels * 1000 / ns);
+        startNs = nowNs;
+        pixels = 0;
+        return true;
+    }
+};
+// What to provide for: nothing once no frame has come for a second, as with a paused video.
+inline uint32_t videoLoad(uint32_t sessions, uint32_t mpps, uint64_t sinceFrameNs)
+{
+    return sessions && sinceFrameNs < 1000000000ULL ? mpps : 0;
 }
 
 // Raise at once, fall only after the demand has stayed low.

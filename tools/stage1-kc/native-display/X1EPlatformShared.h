@@ -16,6 +16,7 @@
 #include <kern/sched_prim.h>
 #include <libkern/c++/OSNumber.h>
 #include <stdint.h>
+#include "X1EPowerPolicy.h"
 
 static constexpr uint64_t kX1EPlatformSharedMagic = 0x5831455348524431ULL; // 'X1ESHRD1'
 
@@ -56,6 +57,8 @@ struct X1EPlatformShared {
     IOLock *rpmhLock;
     volatile uint32_t memoryVoteEpoch; // bumped by whoever else writes the SH0/MC0 votes, the CPU governor votes again
     volatile uint32_t gpuGovernorIdle; // set while the GPU governor waits on it with the GPU asleep, input and work wake it
+    volatile uint32_t videoMpps;       // million pixels a second through the video block, ~0 before the first measurement
+    volatile uint64_t videoFrameAbs;   // its last frame or opened session
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
@@ -84,6 +87,17 @@ static inline X1EPlatformShared *x1ePlatformShared()
     if (obj)
         obj->release();
     return p;
+}
+
+// Million pixels a second to provide memory for: 0 without video or with a paused one.
+static inline uint32_t x1eVideoMpps(const X1EPlatformShared *shared)
+{
+    if (!shared) return 0;
+    const uint64_t now = mach_absolute_time(), frame = __atomic_load_n(&shared->videoFrameAbs, __ATOMIC_RELAXED);
+    uint64_t ns = 0;
+    if (now > frame) absolutetime_to_nanoseconds(now - frame, &ns);
+    return x1e_power::videoLoad(__atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED),
+                                __atomic_load_n(&shared->videoMpps, __ATOMIC_RELAXED), ns);
 }
 
 static inline X1EPlatformShared *x1ePlatformSharedInit()

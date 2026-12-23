@@ -1442,7 +1442,7 @@ static void gpuDcvsThread(void *, wait_result_t)
             minBwIdx = 8u;
         if (ddrFloor != 0 &&
             ((cpuBw && !mode) ||
-             video || (shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED)) ||
+             (mode ? x1eVideoMpps(shared) > 500u : video) || (shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED)) ||
              cur >= 9u)) {
             if (minBwIdx < 8u)
                 minBwIdx = 8u;
