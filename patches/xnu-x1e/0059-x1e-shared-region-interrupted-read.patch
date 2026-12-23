@@ -1,0 +1,59 @@
+Subject: [PATCH] x1e: take a shared cache fault again when a neighbor read is interrupted
+
+A 16 KiB slide page is answered one 4 KiB VM page at a time, so the pager reads
+the neighbors of the requested page too. A signal during such a read, or a page
+that is busy, came back as MACH_SEND_INTERRUPTED or a memory error, and the
+caller turned both into KERN_MEMORY_ERROR: the process got a SIGBUS for a page
+that is fine. Pass both on, as the request for the page itself does, and the
+fault is taken again. Also hand vm_fault_page() a fresh fault range for each
+try, it shifts the range while it walks the shadow chain.
+
+Found by comparison with a report for the same pager in another port
+(GuangYiDing/UniXNU 67d8112).
+
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -515,15 +515,21 @@
+ 	vm_prot_t       prot;
+ 	kern_return_t   kr;
+ 	kern_return_t   error_code;
++	struct vm_object_fault_info page_info;
+ 
+ retry:
++	/* vm_fault_page() shifts the range while it walks the shadow chain: use a fresh copy each time */
++	page_info = *fault_info;
++	page_info.lo_offset = backing_offset;
++	page_info.hi_offset = backing_offset + PAGE_SIZE;
+ 	vm_object_lock(src_top_object);
+ 	vm_object_paging_begin(src_top_object);
+ 	error_code = 0;
+ 	prot = VM_PROT_READ;
+ 	src_page = VM_PAGE_NULL;
++	top_page = VM_PAGE_NULL;
+ 	kr = vm_fault_page(src_top_object, backing_offset, VM_PROT_READ, FALSE, FALSE,
+-	    &prot, &src_page, &top_page, NULL, &error_code, FALSE, fault_info, NULL);
++	    &prot, &src_page, &top_page, NULL, &error_code, FALSE, &page_info, NULL);
+ 	switch (kr) {
+ 	case VM_FAULT_SUCCESS:
+ 		break;
+@@ -536,6 +542,8 @@
+ 		return MACH_SEND_INTERRUPTED;
+ 	case VM_FAULT_INTERRUPTED:
+ 		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
+ 	case VM_FAULT_SUCCESS_NO_VM_PAGE:
+ 		vm_object_paging_end(src_top_object);
+ 		vm_object_unlock(src_top_object);
+@@ -829,6 +837,11 @@
+ 					shared_region_pager_slid++;
+ 				}
+ 				kfree_data(window_buffer, slide_info_page_size);
++				if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++					/* a signal or a busy page is no bad page: the fault is taken again */
++					retval = kr;
++					goto done;
++				}
+ 				if (kr != KERN_SUCCESS) {
+ 					shared_region_pager_slid_error++;
+ 					retval = KERN_MEMORY_ERROR;

@@ -55,3 +55,4 @@
 0056-x1e-acer-sleep-rpmh-votes.patch
 0057-x1e-fix-gwdt-frames.patch
 0058-x1e-sandbox-grant-by-developer.patch
+0059-x1e-shared-region-interrupted-read.patch
