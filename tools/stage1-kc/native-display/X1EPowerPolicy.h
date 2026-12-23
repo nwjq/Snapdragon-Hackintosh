@@ -171,15 +171,16 @@ struct GpuBudget {
 
 // Memory clock in MHz, one of the operating points of the chip. The CPU gets the full clock while a core computes without
 // a pause at a high clock, frames on screen get enough for the compositor, and a quiet machine keeps what the panel needs.
+// Scrolling with 1555 MHz keeps the CPU waiting and takes 0.5 W more in all than with 2092.
 // 2736 MHz takes 0.6 W more than 1555 MHz on an otherwise idle machine.
-inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t maxU[3], bool boost, bool frames,
+inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t maxU[3], bool input, bool frames,
                           bool video, bool npu)
 {
     const bool save = mode == saver;
     uint32_t want = 547;
     auto atLeast = [&](uint32_t v) { if (want < v) want = v; };
     if (frames) atLeast(save ? 768 : 1555);
-    if (boost) atLeast(1555);
+    if (input) atLeast(save ? 1555 : 2092);
     if (video) atLeast(save ? 2092 : 2736);
     if (npu) atLeast(4224);
     for (unsigned c = 0; c < 3; ++c) {

@@ -138,7 +138,7 @@ int main()
     assert(memoryMhz(normal, mid, one, false, false, false, false) == 1555);
     assert(memoryMhz(normal, mid, full, false, false, false, false) == 2736);
     assert(memoryMhz(normal, slow, none, false, true, false, false) == 1555);
-    assert(memoryMhz(normal, slow, none, true, true, false, false) == 1555);
+    assert(memoryMhz(normal, slow, none, true, true, false, false) == 2092);
     assert(memoryMhz(saver, slow, none, false, false, false, true) == 4224);
     for (unsigned bits = 0; bits < 64; ++bits) { // the saver never asks for more
         const uint32_t *clock = bits & 16 ? fast : slow, *used = bits & 32 ? full : one;

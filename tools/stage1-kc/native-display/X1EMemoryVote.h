@@ -41,7 +41,9 @@ static uint32_t encode(uint32_t mhz, unsigned which)
     const uint64_t bus = which ? 4u : 16u;                          // bytes per clock of the node
     const uint64_t y = (static_cast<uint64_t>(mhz) * 4000000u * gUnit[which].width) / bus / gUnit[which].unit;
     const uint32_t vote = y > 0x3fffu ? 0x3fffu : static_cast<uint32_t>(y ? y : 1u);
-    return 1u << 30 | 1u << 29 | vote << 14 | vote;
+    // The firmware adds up the averages of all voters and takes the highest peak. This vote is a clock, so it goes into the
+    // peak only: as an average it came on top of the GPU's and drove the memory one or two operating points too high.
+    return 1u << 30 | 1u << 29 | vote;
 }
 
 // Thread context. Returns without waiting for the memory controller beyond the two milliseconds of a normal switch.

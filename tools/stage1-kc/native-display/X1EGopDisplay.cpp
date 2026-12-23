@@ -2339,7 +2339,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 static x1e_power::MemoryHold hold;
                 const uint32_t mhz[3] = { kX1EOppKhz[nextL[0]] / 1000u, kX1EOppKhz[nextL[1]] / 1000u,
                                           kX1EOppKhz[nextL[2]] / 1000u };
-                const uint32_t want = x1e_power::memoryMhz(mode, mhz, maxU, inputBoost || animBoost, uiActive,
+                const uint32_t want = x1e_power::memoryMhz(mode, mhz, maxU, inputBoost, uiActive || animBoost,
                     shared && __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED),
                     shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED));
                 const uint32_t fixed = __atomic_load_n(&x1e_memory_vote::gFixedMhz, __ATOMIC_RELAXED);
