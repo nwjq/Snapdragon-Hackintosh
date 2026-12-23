@@ -244,6 +244,7 @@ private:
         const uint64_t end = lba + nblks - 1;
         for (unsigned i = 0; i < write_range_count_; i++) {
             if (lba >= write_ranges_[i].first_lba && end <= write_ranges_[i].last_lba) {
+    bool write_klog(uint32_t begin, uint32_t end);
                 return true;
             }
         }
@@ -336,17 +337,17 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     OSWriteLittleInt32(klog_page_, 16, kLogRingBodyCap);
     OSWriteLittleInt32(klog_page_, 20, cur_pos > kLogRingBodyCap ? 1u : 0u);
 
-    const uint32_t max_chunk_blks = (uint32_t)(kBounceBytes / block_size_);
-    const uint32_t total_blks = kLogRingTotalBytes / (uint32_t)block_size_;
-    uint32_t done_blks = 0;
-    while (done_blks < total_blks) {
-        const uint32_t chunk = (total_blks - done_blks < max_chunk_blks) ? (total_blks - done_blks) : max_chunk_blks;
-        const uint32_t bytes = chunk * (uint32_t)block_size_;
-        memcpy(bounce_.va, klog_page_ + done_blks * block_size_, bytes);
-        if (rw_blocks_locked(true, kLogRingFirstLba + done_blks, chunk) != 0) {
-            break;
+    // The header, then what was logged since the last time, with some overlap for a line that was still being copied.
+    const uint32_t old_pos = klog_last_pos_ > 512 ? klog_last_pos_ - 512 : 0, added = cur_pos - old_pos;
+    if (panic_ctx || klog_seq_ == 1 || added >= kLogRingBodyCap) {
+        write_klog(0, kLogRingTotalBytes);
+    } else {
+        const uint32_t at = kLogRingHdrBytes + old_pos % kLogRingBodyCap, left = kLogRingTotalBytes - at;
+        write_klog(at, at + (added < left ? added : left));
+        if (added > left) {
+            write_klog(kLogRingHdrBytes, kLogRingHdrBytes + added - left);
         }
-        done_blks += chunk;
+        write_klog(0, kLogRingHdrBytes);
     }
     if (panic_ctx) {
         SQE fl = {};
@@ -375,6 +376,22 @@ extern "C" void
 x1e_klog_flush_now(void)
 {
     if (X1ENVMeBlock::s_instance_) {
+bool
+X1ENVMeBlock::write_klog(uint32_t begin, uint32_t end)
+{
+    begin &= ~(uint32_t)(kPageSize - 1);
+    end = (end + (uint32_t)kPageSize - 1) & ~(uint32_t)(kPageSize - 1);
+    while (begin < end) {
+        const uint32_t bytes = end - begin < kBounceBytes ? end - begin : (uint32_t)kBounceBytes;
+        memcpy(bounce_.va, klog_page_ + begin, bytes);
+        if (rw_blocks_locked(true, kLogRingFirstLba + begin / block_size_, bytes / (uint32_t)block_size_) != 0) {
+            return false;
+        }
+        begin += bytes;
+    }
+    return true;
+}
+
         X1ENVMeBlock::s_instance_->flush_klog(false);
     }
 }
