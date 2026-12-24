@@ -34,6 +34,8 @@
 #include "X1EVpu33Hfi.h"
 
 extern "C" {
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 int  x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size);
 int  x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void x1e_adsp_fw_close(void *handle);
@@ -313,6 +315,16 @@ static inline EngineState *vpuState()
 }
 
 #define gVpu (*x1e_vpu33::vpuState())
+
+/* Whether the firmware's messages raise an interrupt here. Otherwise the wrapper keeps them masked, and waits poll. */
+static bool gVpuIrqOn, gVpuIrqTried;
+
+static uint32_t maskIntrLocked()
+{
+    const uint32_t both = X1E_VPU_INTR_A2H | X1E_VPU_INTR_A2HWD, raw = gVpu.vpu.rd32(X1E_VPU_INTR_MASK);
+    gVpu.vpu.wr32(X1E_VPU_INTR_MASK, gVpuIrqOn ? raw & ~both : raw | both);
+    return raw;
+}
 
 static inline void vpuSyncBwFloor(bool &flag, bool want)
 {
@@ -966,8 +978,7 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
     gVpu.vcc.upd32(kVccMvs0Cbcr, (1u << 1), (1u << 1)); /* HW_CTL (videocc-sm8550 video_cc_mvs0_clk hwcg bit 1) */
     (void)enableBranch(gVpu.vcc, kVccMvs0ShiftCbcr, true);
     /* Only mask A2H + A2HWD bits (preserve other wrapper bits instead of writing 0xFFFFFFFF) */
-    const uint32_t rawMask = gVpu.vpu.rd32(X1E_VPU_INTR_MASK);
-    gVpu.vpu.wr32(X1E_VPU_INTR_MASK, rawMask | X1E_VPU_INTR_A2H | X1E_VPU_INTR_A2HWD);
+    const uint32_t rawMask = maskIntrLocked();
     gVpu.vpu.wr32(X1E_VPU_CORE_CLK_CFG, 0u); /* CORE_CLK_RUN (preset before PAS auth) */
 
     gVpu.clocksUp = true;
@@ -1500,8 +1511,7 @@ static int dumpPreCtrlInitLocked()
         if (rc != 0) return rc;
     }
 
-    const uint32_t rawMask = gVpu.vpu.rd32(X1E_VPU_INTR_MASK);
-    gVpu.vpu.wr32(X1E_VPU_INTR_MASK, rawMask | X1E_VPU_INTR_A2H | X1E_VPU_INTR_A2HWD);
+    (void)maskIntrLocked();
     gVpu.vpu.wr32(X1E_VPU_CORE_CLK_CFG, 0u); /* CORE_CLK_RUN */
 
     gVpu.vpu.wr32(X1E_VPU_UC_REGION_ADDR, gVpu.qctx.base_iova);
@@ -1545,9 +1555,8 @@ static int triggerCtrlInitLocked()
         if (rc != 0) return rc;
     }
 
-    /* Only mask A2H + A2HWD bits in polling mode (preserve remaining wrapper bits) */
-    const uint32_t rawMask = gVpu.vpu.rd32(X1E_VPU_INTR_MASK);
-    gVpu.vpu.wr32(X1E_VPU_INTR_MASK, rawMask | X1E_VPU_INTR_A2H | X1E_VPU_INTR_A2HWD);
+    /* Preserve remaining wrapper bits */
+    (void)maskIntrLocked();
     gVpu.vpu.wr32(X1E_VPU_CORE_CLK_CFG, 0u); /* CORE_CLK_RUN */
 
     gVpu.vpu.wr32(X1E_VPU_UC_REGION_ADDR, gVpu.qctx.base_iova);
@@ -1681,6 +1690,45 @@ static void mboxUnregisterLocked(uint32_t sid)
     }
 }
 
+/* GIC SPI 174. The firmware raises it for each message, as rx_req in the queue header asks. The handler leaves the block
+ * alone, which may be without power once the lock is free: it masks the line and wakes whoever waits, and the next wait
+ * unmasks it. The line drops when dispatchHfiOnceLocked() clears A2H. */
+static constexpr uint32_t kVpuIntid = 32u + 174u;
+static uint8_t gVpuEvent;
+static volatile uint32_t gVpuIrqs;
+
+static void vpuIrq(void *)
+{
+    (void)armcpu_spi_set_enabled(kVpuIntid, false);
+    __atomic_add_fetch(&gVpuIrqs, 1u, __ATOMIC_RELAXED);
+    thread_wakeup(reinterpret_cast<event_t>(&gVpuEvent));
+}
+
+static bool messageIrqLocked()
+{
+    if (!gVpuIrqTried) {
+        gVpuIrqTried = true;
+        uint32_t readback = 0;
+        uint64_t router = 0;
+        const IOReturn rc = armcpu_spi_attach(kVpuIntid, false, vpuIrq, nullptr, &readback, &router);
+        gVpuIrqOn = rc == kIOReturnSuccess;
+        maskIntrLocked();
+        IOLog("[x1e-vpu33] message interrupt %s rc=%#x\n", gVpuIrqOn ? "on" : "not available, polling", rc);
+    }
+    return gVpuIrqOn;
+}
+
+/* Gives up the lock until a message may have come, or until the deadline. The wait is armed before the line is, so an
+ * interrupt in between is not lost. */
+static void waitMessageLocked(uint64_t until)
+{
+    assert_wait_deadline(reinterpret_cast<event_t>(&gVpuEvent), THREAD_UNINT, until);
+    if (gVpuIrqOn) (void)armcpu_spi_set_enabled(kVpuIntid, true);
+    IOLockUnlock(gVpu.lock);
+    thread_block(THREAD_CONTINUE_NULL);
+    IOLockLock(gVpu.lock);
+}
+
 static void mboxPushLocked(EngineState::HfiMailbox &mb, const uint8_t *raw, uint32_t len)
 {
     if (!mb.ring || len == 0u || len > X1E_HFI_MAX_PKT_BYTES) return;
@@ -1765,6 +1813,7 @@ static int dispatchHfiOnceLocked()
 
         if (auto *mb = mboxFindOrAllocLocked(hdr.session_id, hdr.session_id == 0u)) {
             mboxPushLocked(*mb, raw, len);
+            if (gVpuIrqOn) thread_wakeup(reinterpret_cast<event_t>(&gVpuEvent)); /* it may be another session's */
         } else {
             IOLog("[x1e-vpu33] orphan HFI msg sid=%#x len=%u\n", hdr.session_id, len);
         }
@@ -2823,18 +2872,18 @@ static inline void formatStatus(char *buf, size_t cap)
     EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
     if (!p) {
         snprintf(buf, cap,
-                 "st=0 err=0 cb=0 mvs0=0MHz ctrl=0 sysErr=0 rst=0 fw='-' enc=0 avgUs=0 lastUs=0 lastSz=0 stOk=0 dec=0 decOk=0 [idle]");
+                 "st=0 err=0 cb=0 mvs0=0MHz ctrl=0 sysErr=0 rst=0 fw='-' enc=0 avgUs=0 lastUs=0 lastSz=0 stOk=0 dec=0 decOk=0 irq=0 [idle]");
         return;
     }
     const uint64_t f = p->encFrames;
     const uint32_t avgUs = f ? static_cast<uint32_t>(p->encTotalUs / f) : 0u;
     snprintf(buf, cap,
-             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u [%s]",
+             "st=%d err=%d cb=%u mvs0=%uMHz ctrl=%#x sysErr=%#x rst=%u fw='%s' enc=%llu avgUs=%u lastUs=%u lastSz=%u stOk=%u dec=%llu decOk=%u irq=%u [%s]",
              p->stage, p->lastErr, p->smmuBank, p->mvs0Mhz, p->ctrlStatus, p->sysErrCode,
              __atomic_load_n(&p->resetCount, __ATOMIC_RELAXED),
              p->fwVersion[0] ? p->fwVersion : "-",
              (unsigned long long)f, avgUs, p->lastEncUs, p->lastEncSz,
-             p->selfTestOk, (unsigned long long)p->decFrames, p->decSelfTestOk,
+             p->selfTestOk, (unsigned long long)p->decFrames, p->decSelfTestOk, gVpuIrqs,
              p->detail);
 }
 
