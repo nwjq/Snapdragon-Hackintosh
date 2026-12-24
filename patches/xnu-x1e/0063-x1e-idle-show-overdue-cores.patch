@@ -1,0 +1,35 @@
+Subject: [PATCH] x1e: show which cores are in a deep idle state and which should have woken
+
+The totals of the idle statistics cannot tell a core that never came back from
+one that has nothing to do. The desktop once froze process by process while the
+kernel kept running, and nothing could say whether a core was missing. Two masks
+now follow the totals: the cores in C4 or deeper at this moment, and those whose
+timer passed more than 2 ms ago. The second should always be 0.
+---
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -1675,6 +1675,7 @@
+ /*
+  * Totals since boot, subtract two readings. Cores: waits/ms in WFI, waits/ms/ended early in C4 or deeper.
+  * Clusters k0-k2, all four cores in C4: times/ms with only that, then times/ms/ended early in CL4 and in CL5.
++ * Masks of the cores that are in C4 or deeper right now, and of those that should have woken 2 ms ago for their timer.
+  */
+ size_t
+ x1e_idle_format(char *buf, size_t len)
+@@ -1696,7 +1697,16 @@
+ 		const struct x1e_idle_cluster *all = &x1e_idle_clusters[c];
+ 		n += (size_t)scnprintf(buf + n, len - n, " k%u=%u/%llu/%u/%llu/%u/%u/%llu/%u", c, all->count[1], all->ticks[1] / ms,
+ 		    all->count[2], all->ticks[2] / ms, all->early[2], all->count[3], all->ticks[3] / ms, all->early[3]);
++	}
++	const uint64_t before = x1e_cntvct() - 2u * ms;
++	const uint32_t waiting = os_atomic_load(&x1e_idle_waiting, acquire);
++	uint32_t overdue = 0;
++	for (uint32_t c = 0; c < 12u; c++) {
++		if ((waiting & (1u << c)) && os_atomic_load(&x1e_idle_cpus[c].timer, relaxed) < before) {
++			overdue |= 1u << c;
++		}
+ 	}
++	n += (size_t)scnprintf(buf + n, len - n, " waiting=%03x overdue=%03x", waiting, overdue);
+ 	return n;
+ }
+ 
