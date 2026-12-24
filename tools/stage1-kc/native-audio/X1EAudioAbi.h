@@ -28,7 +28,8 @@ enum {
 
 typedef struct {
     uint32_t magic, version;
-    uint32_t rate, out_channels, in_channels, period_frames, ring_frames, lead_frames;
+    uint32_t rate, out_channels, in_channels, period_frames, ring_frames;
+    uint32_t lead_frames; /* the driver takes samples this far ahead of their time */
     volatile uint32_t state;
     uint32_t reserved0;
     uint64_t ticks_per_frame_q32;
@@ -40,6 +41,8 @@ typedef struct {
     volatile uint64_t in_written;
     volatile uint64_t out_written_host;
     volatile uint32_t out_holes;
+    volatile uint32_t out_latency_frames;  /* sample time to the speaker, 0 if unknown */
+    volatile uint32_t in_latency_frames;   /* microphone to sample time, 0 if unknown */
 } X1EAudioControl;
 
 #define X1E_AUDIO_DIAG_OFFSET   2048u

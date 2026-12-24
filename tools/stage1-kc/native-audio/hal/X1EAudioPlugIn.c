@@ -10,6 +10,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -59,6 +60,12 @@ static Boolean  gMuted            = false;
 static Float64  gHostTicksPerFrame = 0.0;
 static uint64_t gZeroOrigin       = 0;
 static uint64_t gZeroSeed         = 0;
+
+// What the audio server has been told. It may only change in PerformDeviceConfigurationChange.
+typedef struct {
+    UInt32 outLatency, inLatency, safety;
+} Timing;
+static Timing gTiming = {X1E_AUDIO_PERIOD_FRAMES, X1E_AUDIO_PERIOD_FRAMES, 6u * X1E_AUDIO_PERIOD_FRAMES};
 
 /* ---- Kernel service connection ------------------------------------------ */
 
@@ -137,8 +144,15 @@ static AudioStreamBasicDescription makeFormat(UInt32 channels) {
     return f;
 }
 
-static UInt32 latencyFrames(void) {
-    return (gControl && gControl->lead_frames) ? gControl->lead_frames : (2u * X1E_AUDIO_PERIOD_FRAMES);
+// Latency: how long after its sample time a sample is heard, or before it was spoken. Players delay the picture by this.
+// Safety: how far ahead the audio server has to write, or behind to read. This is room for the driver, not a delay of
+// the sound: what the driver itself takes ahead, and two periods to spare.
+static Timing driverTiming(void) {
+    Timing t = gTiming;
+    if (gControl->out_latency_frames) t.outLatency = gControl->out_latency_frames;
+    if (gControl->in_latency_frames)  t.inLatency  = gControl->in_latency_frames;
+    if (gControl->lead_frames)        t.safety     = gControl->lead_frames + 2u * X1E_AUDIO_PERIOD_FRAMES;
+    return t;
 }
 
 static Float32 toDb(Float32 scalar) {
@@ -186,11 +200,41 @@ static ULONG Release(void *self) {
 
 /* ---- Plug-in lifecycle -------------------------------------------------- */
 
+static void serviceArrived(void *context, io_iterator_t services) {
+    (void)context;
+    io_object_t service;
+    while ((service = IOIteratorNext(services))) IOObjectRelease(service);
+    pthread_mutex_lock(&gLock);
+    const Timing now = connectService() == 0 ? driverTiming() : gTiming;
+    const Boolean changed = memcmp(&now, &gTiming, sizeof(now)) != 0;
+    pthread_mutex_unlock(&gLock);
+    if (changed) gHost->RequestDeviceConfigurationChange(gHost, kDevice, 0, NULL);
+}
+
+// The driver's service appears once the DSP is up. At boot that is after the audio server has asked for our timing,
+// and it does not ask again by itself.
+static void watchService(void) {
+    IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!port) return;
+    IONotificationPortSetDispatchQueue(port, dispatch_queue_create("com.x1e.audio.hal.service", DISPATCH_QUEUE_SERIAL));
+    io_iterator_t services = IO_OBJECT_NULL;
+    if (IOServiceAddMatchingNotification(port, kIOMatchedNotification, IOServiceMatching(X1E_AUDIO_CLASS),
+                                         serviceArrived, NULL, &services) != KERN_SUCCESS) {
+        os_log_error(OS_LOG_DEFAULT, "X1EAudioHAL: cannot watch for '%{public}s'", X1E_AUDIO_CLASS);
+        IONotificationPortDestroy(port);
+        return;
+    }
+    io_object_t service; // The notification is armed once the iterator is empty.
+    while ((service = IOIteratorNext(services))) IOObjectRelease(service);
+}
+
 static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRef host) {
     (void)d;
     gHost = host;
     pthread_mutex_lock(&gLock);
+    watchService();
     const int rc = connectService();
+    if (rc == 0) gTiming = driverTiming();
     pthread_mutex_unlock(&gLock);
     os_log(OS_LOG_DEFAULT, "X1EAudioHAL: Initialize done (service %{public}s)", rc == 0 ? "connected" : "deferred");
     return 0;
@@ -221,7 +265,13 @@ static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o
 
 static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o,
                                                  UInt64 a, void *i) {
-    (void)d; (void)o; (void)a; (void)i;
+    (void)d; (void)a; (void)i;
+    if (o != kDevice) return kAudioHardwareBadObjectError;
+    pthread_mutex_lock(&gLock);
+    if (gControl) gTiming = driverTiming();
+    os_log(OS_LOG_DEFAULT, "X1EAudioHAL: latency out %u in %u, safety offset %u frames",
+           (unsigned)gTiming.outLatency, (unsigned)gTiming.inLatency, (unsigned)gTiming.safety);
+    pthread_mutex_unlock(&gLock);
     return 0;
 }
 
@@ -396,8 +446,9 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         case kAudioDevicePropertyDeviceIsRunning:            REPLY(UInt32, gIoUsers > 0 ? 1u : 0u);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:   REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
-        case kAudioDevicePropertyLatency:                    REPLY(UInt32, latencyFrames());
-        case kAudioDevicePropertySafetyOffset:               REPLY(UInt32, latencyFrames() + 2u * X1E_AUDIO_PERIOD_FRAMES);
+        case kAudioDevicePropertyLatency:
+            REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? gTiming.inLatency : gTiming.outLatency);
+        case kAudioDevicePropertySafetyOffset:               REPLY(UInt32, gTiming.safety);
         case kAudioDevicePropertyNominalSampleRate:          REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: {
             AudioValueRange r = {kRate, kRate};

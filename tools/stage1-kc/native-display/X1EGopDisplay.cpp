@@ -4288,6 +4288,17 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_status, CTLTYPE_STRING | CTLFLAG_R
             nullptr, 0, x1eAudioStatusSysctl, "A",
             "X1E Track B: AudioReach + SoundWire WSA884x + VA DMIC status");
 
+static int x1eAudioSyncSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    char out[384];
+    x1e_audio::formatSync(out, sizeof(out));
+    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_sync, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAudioSyncSysctl, "A",
+            "X1E: how far playback and capture are ahead of the host clock, and the latency told to CoreAudio");
+
 static int x1eAudioCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -5059,6 +5070,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_als_status);
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_sync);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
     x1e_audio::startIfEnabled();
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);

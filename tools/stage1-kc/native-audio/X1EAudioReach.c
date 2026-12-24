@@ -26,6 +26,7 @@
 #define PROP_PORT_INFO          0x08001015u
 #define PARAM_HW_EP_MF          0x08001017u
 #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
+#define PARAM_PATH_DELAY        0x08001119u  /* apm_api.h of AudioReach/audioreach-graphservices */
 #define PARAM_CODEC_DMA_INTF    0x08001063u
 #define PARAM_HW_EP_POWER_MODE  0x08001176u
 
@@ -459,6 +460,22 @@ uint32_t x1e_ar_prm_vote(uint8_t *out, uint32_t cap, uint32_t port, uint32_t tok
     return finish(&w);
 }
 
+uint32_t x1e_ar_path_delay(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                           uint32_t from, uint32_t to)
+{
+    W w;
+    begin(&w, out, cap, port, X1E_AR_APM_IID, token, X1E_AR_OP_GET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, X1E_AR_APM_IID, PARAM_PATH_DELAY);
+    put32(&w, 1u);                      /* one path; port 0 lets the DSP pick */
+    put32(&w, from); put32(&w, 0u);
+    put32(&w, to);   put32(&w, 0u);
+    put32(&w, 0u);                      /* the answer, in microseconds */
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 int x1e_ar_parse(const uint8_t *in, uint32_t length, X1EArAnswer *a)
 {
     X1EGprPacket p;
@@ -484,6 +501,15 @@ int x1e_ar_parse(const uint8_t *in, uint32_t length, X1EArAnswer *a)
         if (p.payload_bytes < 4u) return X1EArBad;
         a->status = le32(d);
         return X1EArFrameworkState;
+    case X1E_AR_OP_GET_CFG_DONE:
+        /* status, {module, parameter, size, error}, count, {from, port, to, port, microseconds} */
+        if (p.payload_bytes < 4u) return X1EArBad;
+        a->status = le32(d);
+        if (a->status) return X1EArPathDelay;
+        if (p.payload_bytes < 44u || le32(d + 8u) != PARAM_PATH_DELAY || !le32(d + 20u)) return X1EArBad;
+        a->status = le32(d + 16u);
+        a->delay_us = le32(d + 40u);
+        return X1EArPathDelay;
     case X1E_AR_OP_MEM_MAP_DONE:
         if (p.payload_bytes < 4u) return X1EArBad;
         a->handle = le32(d);

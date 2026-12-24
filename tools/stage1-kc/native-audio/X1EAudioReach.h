@@ -25,11 +25,13 @@ extern "C" {
 #define X1E_AR_OP_GRAPH_STOP        0x01001003u
 #define X1E_AR_OP_GRAPH_CLOSE       0x01001004u
 #define X1E_AR_OP_SET_CFG           0x01001006u
+#define X1E_AR_OP_GET_CFG           0x01001007u
 #define X1E_AR_OP_MEM_MAP           0x0100100Cu
 #define X1E_AR_OP_MEM_UNMAP         0x0100100Du
 #define X1E_AR_OP_PRM_REQUEST       0x0100100Fu
 #define X1E_AR_OP_PRM_RELEASE       0x01001010u
 
+#define X1E_AR_OP_GET_CFG_DONE      0x02001000u
 #define X1E_AR_OP_MEM_MAP_DONE      0x02001001u
 #define X1E_AR_OP_PRM_REQUEST_DONE  0x02001002u
 #define X1E_AR_OP_PRM_RELEASE_DONE  0x02001003u
@@ -111,6 +113,9 @@ uint32_t x1e_ar_write(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
                       uint64_t address, uint32_t handle, uint32_t bytes);
 uint32_t x1e_ar_read(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
                      uint64_t address, uint32_t handle, uint32_t bytes);
+/* Asks how long a sample takes between two modules of prepared graphs */
+uint32_t x1e_ar_path_delay(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
+                           uint32_t from, uint32_t to);
 uint32_t x1e_ar_prm_clock(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
                           uint32_t clock_id, uint32_t hz, uint32_t attribute);
 uint32_t x1e_ar_prm_vote(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
@@ -122,6 +127,7 @@ typedef struct {
     uint32_t handle;
     uint64_t address;
     uint32_t data_bytes;
+    uint32_t delay_us;
 } X1EArAnswer;
 
 enum {
@@ -132,6 +138,7 @@ enum {
     X1EArReadDone = 4,
     X1EArFrameworkState = 5,
     X1EArPrmDone = 6,
+    X1EArPathDelay = 7,
     X1EArBad = -1
 };
 

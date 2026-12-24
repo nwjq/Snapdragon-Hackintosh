@@ -88,6 +88,10 @@ clang++ -std=c++17 -I"$display" tools/acer-sfa14-11/test-adsp-standby.cpp "$out/
 audio=tools/stage1-kc/native-audio
 clang++ -std=c++17 "$audio/test_audio_standby.cpp" -o "$out/test-audio-standby"
 "$out/test-audio-standby"
+clang++ -std=c++17 "$audio/test_audio_periods.cpp" -o "$out/test-audio-periods"
+"$out/test-audio-periods"
+clang -std=c11 -I"$audio" "$audio/test_audioreach_host.c" "$audio/X1EAudioReach.c" "$audio/X1EGpr.c" -o "$out/test-audioreach"
+"$out/test-audioreach" | tail -1
 clang++ -std=c++17 tools/acer-sfa14-11/test-blank.cpp -o "$out/test-blank"
 "$out/test-blank"
 clang++ -std=c++17 tools/acer-sfa14-11/test-battery.cpp -o "$out/test-battery"

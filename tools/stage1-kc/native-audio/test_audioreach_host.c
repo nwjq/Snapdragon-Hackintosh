@@ -125,6 +125,33 @@ int main(void)
     n = x1e_gpr_encode(pkt, sizeof(pkt), &rp, pl, 16u);
     assert(x1e_ar_parse(pkt, n, &timestamped) == X1EArBad);
 
+    /* The delay of a path: the question and the answer have the same layout after the headers */
+    n = x1e_ar_path_delay(pkt, sizeof(pkt), 0x2001u, 21u, X1E_AR_IID_PLAY_SHMEM, X1E_AR_IID_SPK_DMA);
+    assert(n == 24u + 16u + 16u + 24u);
+    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.opcode == X1E_AR_OP_GET_CFG &&
+           dec.dst_port == X1E_AR_APM_IID && dec.token == 21u);
+    uint8_t delay[44];
+    memset(delay, 0, sizeof(delay));
+    put32(delay + 4, X1E_AR_APM_IID);
+    put32(delay + 8, 0x08001119u);
+    put32(delay + 12, 24u);
+    put32(delay + 20, 1u);
+    put32(delay + 24, X1E_AR_IID_PLAY_SHMEM);
+    put32(delay + 32, X1E_AR_IID_SPK_DMA);
+    put32(delay + 40, 3125u);
+    rp.opcode = X1E_AR_OP_GET_CFG_DONE;
+    rp.token = 21u;
+    n = x1e_gpr_encode(pkt, sizeof(pkt), &rp, delay, sizeof(delay));
+    assert(x1e_ar_parse(pkt, n, &ans) == X1EArPathDelay && !ans.status && ans.delay_us == 3125u && ans.token == 21u);
+    n = x1e_gpr_encode(pkt, sizeof(pkt), &rp, delay, 40u);
+    assert(x1e_ar_parse(pkt, n, &ans) == X1EArBad);
+    put32(delay + 16, 2u);
+    n = x1e_gpr_encode(pkt, sizeof(pkt), &rp, delay, sizeof(delay));
+    assert(x1e_ar_parse(pkt, n, &ans) == X1EArPathDelay && ans.status == 2u);
+    put32(delay, 7u);
+    n = x1e_gpr_encode(pkt, sizeof(pkt), &rp, delay, 4u);
+    assert(x1e_ar_parse(pkt, n, &ans) == X1EArPathDelay && ans.status == 7u && !ans.delay_us);
+
     printf("ALL X1E AUDIOREACH HOST TESTS PASSED!\n");
     return 0;
 }

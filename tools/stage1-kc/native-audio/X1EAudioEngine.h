@@ -85,7 +85,7 @@ static constexpr uint32_t kRingFrames     = X1E_AUDIO_RING_FRAMES;     // 65536
 static constexpr uint32_t kSlots          = 8u;
 static constexpr uint32_t kCapOffset      = 64u * 1024u;
 static constexpr uint32_t kInFlight       = 4u;
-static constexpr uint32_t kLeadFrames     = 12u * kPeriodFrames; // 120 ms lead
+static constexpr uint32_t kLeadFrames     = kInFlight * kPeriodFrames; // How far ahead we take samples
 
 // Safe low-amplitude 750 Hz sine table (max ~-24 dBFS = 2048/32767) for optional test tone
 static const int16_t kSafeSine64[64] = {
@@ -372,7 +372,11 @@ struct EngineState {
     uint64_t ticksPerSec = 24000000ULL;
     uint64_t ticksPerFrameQ32 = 0;
     uint64_t playNext = 0;
+    uint64_t playFrame = 0;             // where the next period starts on the host timeline
     uint64_t capPos = 0, capAsked = 0;
+    AudioLead playLead, capLead;
+    int64_t playSlack = INT32_MAX;      // least frames the plug-in had written past a period when it was taken
+    uint32_t playDelayUs = 0, capDelayUs = 0;
     AudioPeriods<kSlots> playback;
     AudioPeriods<kSlots> capture;
     AudioProbes probes;
@@ -591,6 +595,10 @@ static bool sendCmdWait(const uint8_t *pkt, uint32_t len, uint32_t expectOp, uin
         }
         if (expectOp == X1E_AR_OP_PRM_RELEASE && a.opcode == X1E_AR_OP_PRM_RELEASE_DONE) {
             if (outVal) *outVal = a.status;
+            return a.status == 0u;
+        }
+        if (expectOp == X1E_AR_OP_GET_CFG && a.opcode == X1E_AR_OP_GET_CFG_DONE) {
+            if (outVal) *outVal = a.delay_us;
             return a.status == 0u;
         }
         if (a.opcode == X1E_GPR_OP_BASIC_RESULT && a.result_opcode == expectOp) {
@@ -1246,13 +1254,34 @@ static bool micGraphsCmd(uint32_t op)
            sendCmdWait(pkt, x1e_ar_graph_cmd(pkt, sizeof(pkt), kGprPort, ++gEng.token, op, second), op);
 }
 
+static void clearRing(int16_t *ring, uint64_t from, uint64_t frames)
+{
+    if (!ring) return;
+    if (frames > kRingFrames) frames = kRingFrames;
+    const uint64_t at = from % kRingFrames;
+    const uint64_t head = kRingFrames - at < frames ? kRingFrames - at : frames;
+    memset(ring + at * 2u, 0, head * 4u);
+    memset(ring, 0, (frames - head) * 4u);
+}
+
+// The plug-in should have written past every period the DSP is given. Counts the periods that came too early for it.
+static void noteSlack()
+{
+    if (!gEng.ctl || gEng.toneMode || !(__atomic_load_n(&gEng.halWant, __ATOMIC_ACQUIRE) & 1u)) return;
+    const uint64_t last = gEng.ctl->out_written_host;
+    if (mach_absolute_time() - last > gEng.ticksPerSec / 10u) return; // not playing
+    const int64_t slack = (int64_t)(gEng.ctl->out_written - gEng.playFrame - kPeriodFrames);
+    if (slack < gEng.playSlack) gEng.playSlack = slack;
+    if (slack < 0) __atomic_add_fetch(&gEng.ctl->out_late, 1u, __ATOMIC_RELAXED);
+}
+
 static bool submitPlayPeriod(uint64_t n)
 {
     uint8_t pkt[X1E_GPR_MAX_PACKET];
     const uint32_t slot = (uint32_t)(n % kSlots);
     if (!gEng.dmaVa || !gEng.playback.available((uint32_t)n)) return false;
-    const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames);
-    const uint32_t head = (kRingFrames - at < kPeriodFrames) ? (kRingFrames - at) : kPeriodFrames;
+    const uint32_t at = (uint32_t)(gEng.playFrame % kRingFrames);
+    noteSlack();
     int16_t *dst = reinterpret_cast<int16_t *>(gEng.dmaVa + slot * kDspOutPeriodBytes);
     if (gEng.toneMode) {
         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
@@ -1287,11 +1316,8 @@ static bool submitPlayPeriod(uint64_t n)
     const uint32_t len = x1e_ar_write(pkt, sizeof(pkt), kGprPort, (uint32_t)n,
                                       kDspDmaAddr + slot * kDspOutPeriodBytes, gEng.memHandle, kDspOutPeriodBytes);
     if (!len || !x1eAudioGlinkSend(pkt, len)) return false;
-    if (gEng.outRing) {
-        memset(gEng.outRing + at * kOutCh, 0, head * kOutCh * 2u);
-        if (head < kPeriodFrames)
-            memset(gEng.outRing, 0, (kPeriodFrames - head) * kOutCh * 2u);
-    }
+    clearRing(gEng.outRing, gEng.playFrame, kPeriodFrames);
+    gEng.playFrame += kPeriodFrames;
     if (nonzero)
         __atomic_add_fetch(&gEng.nonzeroPeriods, 1u, __ATOMIC_RELAXED);
     gEng.writeSent = gEng.writeSent + 1u;
@@ -1326,9 +1352,9 @@ static void startOutputPath()
 {
     if (gEng.spkRunning || !gEng.spkGraphOk) return;
     if (!spkGraphsCmd(X1E_AR_OP_GRAPH_PREPARE) || !spkGraphsCmd(X1E_AR_OP_GRAPH_START)) return;
-    const uint64_t first = (framesNow() + kPeriodFrames - 1u) / kPeriodFrames;
-    if (first > gEng.playNext)
-        gEng.playNext = first;
+    // The DSP plays the first period at once, so it is the one whose time is now.
+    gEng.playFrame = framesNow();
+    gEng.playLead.start();
     gEng.playback = {};
     gEng.spkRunning = 1u;
     if (gEng.ctl) __atomic_or_fetch(&gEng.ctl->state, X1EAudioOutputRunning, __ATOMIC_ACQ_REL);
@@ -1353,6 +1379,7 @@ static void startInputPath()
     if (gEng.micRunning || !gEng.micGraphOk) return;
     if (!micGraphsCmd(X1E_AR_OP_GRAPH_PREPARE) || !micGraphsCmd(X1E_AR_OP_GRAPH_START)) return;
     gEng.capPos = framesNow();
+    gEng.capLead.start();
     gEng.capture = {};
     gEng.micRunning = 1u;
     if (gEng.ctl) __atomic_or_fetch(&gEng.ctl->state, X1EAudioInputRunning, __ATOMIC_ACQ_REL);
@@ -1409,6 +1436,43 @@ static void handleCaptureAnswer(const X1EArAnswer &a)
     }
 }
 
+// A DSP that ran dry, or a clock that runs off, shifts the sound against the picture until playback stops. Put it back.
+static constexpr int64_t kSlipFrames = 2 * (int64_t)kPeriodFrames;
+
+static void syncPlayback()
+{
+    const int64_t slip = gEng.playLead.note((int64_t)(gEng.playFrame - framesNow()), kSlipFrames);
+    if (!slip) return;
+    if (slip < 0) clearRing(gEng.outRing, gEng.playFrame, (uint64_t)-slip); // skipped, the plug-in adds to what is there
+    gEng.playFrame -= (uint64_t)slip;
+    IOLog("X1EAudio: playback was %lld frames off, set back\n", slip);
+}
+
+static void syncCapture()
+{
+    const int64_t slip = gEng.capLead.note((int64_t)(gEng.capPos - framesNow()), kSlipFrames);
+    if (!slip) return;
+    if (slip < 0) clearRing(gEng.inRing, gEng.capPos, (uint64_t)-slip);
+    gEng.capPos -= (uint64_t)slip;
+    IOLog("X1EAudio: capture was %lld frames off, set back\n", slip);
+}
+
+// What a player has to add to a sample's time to know when it is heard, and a recorder to know when it was spoken.
+// The answer to a period comes when the DSP has taken all of it.
+static uint32_t latencyFrames(int64_t behind, uint32_t delayUs)
+{
+    const int64_t frames = behind + (int64_t)delayUs * (kRate / 1000u) / 1000;
+    return (uint32_t)(frames < 1 ? 1 : frames > kRate / 10u ? kRate / 10u : frames);
+}
+
+static bool askPathDelay(uint32_t from, uint32_t to, uint32_t &us)
+{
+    uint8_t pkt[X1E_GPR_MAX_PACKET];
+    us = 0;
+    return sendCmdWait(pkt, x1e_ar_path_delay(pkt, sizeof(pkt), kGprPort, ++gEng.token, from, to),
+                       X1E_AR_OP_GET_CFG, &us, 300u);
+}
+
 static bool handlePeriodAnswer(const X1EArAnswer &answer)
 {
     if (answer.opcode == X1E_AR_OP_WRITE_DONE) {
@@ -1420,6 +1484,7 @@ static bool handlePeriodAnswer(const X1EArAnswer &answer)
                 cancelDout();
         } else {
             gEng.writeDone = gEng.writeDone + 1u;
+            syncPlayback();
             if (gEng.ctl)
                 __atomic_add_fetch(&gEng.ctl->out_frames, kPeriodFrames, __ATOMIC_RELAXED);
         }
@@ -1427,6 +1492,7 @@ static bool handlePeriodAnswer(const X1EArAnswer &answer)
         if (!gEng.micRunning || !gEng.capture.finish(answer.token))
             return true;
         handleCaptureAnswer(answer);
+        syncCapture();
     } else {
         return false;
     }
@@ -1520,6 +1586,7 @@ static bool runStepGraphsAndServe()
     if (gEng.spkGraphOk) {
         gEng.toneMode = (gEng.bootMode >= 4);
         startOutputPath();
+        const bool known = askPathDelay(X1E_AR_IID_PLAY_SHMEM, X1E_AR_IID_SPK_DMA, gEng.playDelayUs);
         const uint64_t endMs = nowMs() + 500ULL;
         while (nowMs() < endMs && !(__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) & 4u)) {
             X1EArAnswer answer;
@@ -1529,10 +1596,16 @@ static bool runStepGraphsAndServe()
                 fillPeriods();
         }
         gEng.toneMode = false;
+        const int64_t behind = (int64_t)(kInFlight - 1u) * kPeriodFrames - gEng.playLead.base;
+        if (known && gEng.playLead.settled())
+            gEng.ctl->out_latency_frames = latencyFrames(behind, gEng.playDelayUs);
+        IOLog("X1EAudio: speaker path delay %u us (known=%d), DSP %lld frames behind, latency %u frames\n",
+              gEng.playDelayUs, known, behind, gEng.ctl->out_latency_frames);
         stopOutputPath();
     }
     if (gEng.micGraphOk && !(__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) & 4u)) {
         startInputPath();
+        const bool known = askPathDelay(X1E_AR_IID_MIC_DMA, X1E_AR_IID_CAP_SHMEM, gEng.capDelayUs);
         const uint64_t endMs = nowMs() + 600ULL;
         while (nowMs() < endMs && !(__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) & 4u)) {
             X1EArAnswer answer;
@@ -1541,6 +1614,10 @@ static bool runStepGraphsAndServe()
             else
                 fillPeriods();
         }
+        if (known && gEng.capLead.settled())
+            gEng.ctl->in_latency_frames = latencyFrames(gEng.capLead.base, gEng.capDelayUs);
+        IOLog("X1EAudio: microphone path delay %u us (known=%d), samples stamped %lld frames ahead, latency %u frames\n",
+              gEng.capDelayUs, known, gEng.capLead.base, gEng.ctl->in_latency_frames);
         stopInputPath();
     }
     IOLog("X1EAudio: self-test spk(ok=%u wr=%u/%u) mic(ok=%u rd=%u/%u peak=%d mean=%d nz=%u)\n",
@@ -1804,6 +1881,18 @@ static inline void formatStatus(char *buf, size_t cap)
         __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.idleWaits, __ATOMIC_RELAXED), gPm.entries, gPm.exits, gPm.errors, gPm.offMs, gPm.onMs);
+}
+
+static inline void formatSync(char *buf, size_t cap)
+{
+    const AudioLead &p = gEng.playLead, &c = gEng.capLead;
+    snprintf(buf, cap,
+        "play lead=%lld now=%lld drift=%lld..%lld resync=%u slack=%lld late=%u delay=%u latency=%u | "
+        "mic lead=%lld now=%lld drift=%lld..%lld resync=%u delay=%u latency=%u",
+        p.base, p.best, p.driftMin, p.driftMax, p.resyncs, gEng.playSlack, gEng.ctl ? gEng.ctl->out_late : 0u,
+        gEng.playDelayUs, gEng.ctl ? gEng.ctl->out_latency_frames : 0u,
+        c.base, c.best, c.driftMin, c.driftMax, c.resyncs, gEng.capDelayUs,
+        gEng.ctl ? gEng.ctl->in_latency_frames : 0u);
 }
 
 static inline void startIfEnabled()

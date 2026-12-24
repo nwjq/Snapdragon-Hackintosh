@@ -55,9 +55,46 @@ static void checkDout()
     assert(!memcmp(registers, original, sizeof(original)));
 }
 
+// Answers come every 480 frames of host time, each handled up to 144 frames late. The DSP can fall behind by `lost`.
+static void checkLead()
+{
+    constexpr int64_t limit = 960;
+    AudioLead lead;
+    lead.start();
+    int64_t position = 1440, lost = 0, moved = 0;
+    unsigned slips = 0;
+    auto run = [&](unsigned periods, int64_t driftPer100) {
+        for (unsigned i = 0; i < periods; ++i) {
+            if (driftPer100 && i % 100 == 0) lost -= driftPer100;
+            const int64_t late = (i * 37u) % 145u;
+            const int64_t slip = lead.note(position - lost - late, limit);
+            if (slip) {
+                position -= slip;
+                moved -= slip;
+                ++slips;
+            }
+        }
+    };
+    run(400, 0);
+    assert(lead.settled() && !slips && lead.base > 1420 && lead.base <= 1440);
+    lost += 480;                        // one lost period is not worth a second glitch
+    run(100, 0);
+    assert(!slips && lead.driftMin <= -400);
+    lost += 960;                        // two more are
+    run(100, 0);
+    assert(slips == 1 && moved >= 1300 && moved <= 1500 && lead.resyncs == 1);
+    run(400, 0);
+    assert(slips == 1);
+    run(3000, 48);                      // a clock that runs off is caught as well
+    assert(slips == 2 && lead.driftMax > limit);
+    lead.start();
+    assert(!lead.settled() && lead.resyncs == 2);
+}
+
 int main()
 {
     checkDout();
+    checkLead();
     AudioProbes probes;
     assert(probes.demand(10, 3, 0) == 3);
     assert(probes.demand(410, 0, 0) == 2);
@@ -84,5 +121,5 @@ int main()
     output.submit(UINT32_MAX);
     output.submit(0);
     assert(output.finish(0) && output.finish(UINT32_MAX));
-    puts("PASS DOUT banks, second master failure, rollback, duplex periods, stop and stale tokens");
+    puts("PASS DOUT banks, second master failure, rollback, duplex periods, stop and stale tokens, lead");
 }
