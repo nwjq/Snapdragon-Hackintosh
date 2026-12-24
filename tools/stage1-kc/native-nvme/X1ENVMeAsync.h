@@ -2,6 +2,7 @@
  *
  * X1ENVMeAsync.h — a second I/O queue whose completions raise an interrupt. Commands address the caller's pages, up to 64 at a time.
  * The first queue stays as it is, one polled command at a time, for the kernel log, panics and buffers NVMe cannot address.
+ * A command that does not come back makes the owner restart the SSD, and everything that was out is sent once more.
  *
  * The SSD's MSI goes to the MSI receiver inside the PCIe controller, as the Wi-Fi's does, which raises SPI 773 for the PCIe 6a port.
  * Written from the NVMe Base Specification, the PCIe specification and the interrupt numbers in Linux's hamoa.dtsi.
@@ -17,15 +18,18 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)
 class X1ENVMeAsync {
 public:
     static constexpr uint32_t kSlots = 64, kEntries = 128, kMaxBytes = 1024 * 1024;
+    static constexpr uint32_t kLostMs = 10000, kUnmapMs = 60000, kSends = 4;
     static constexpr uint16_t kQueueID = 2;
     struct Stats {
-        uint64_t commands, irqs, bytes, errors, stalls;
+        uint64_t commands, irqs, bytes, errors, stalls, again;
         uint32_t most, waited;      // commands in flight at most, requests that found all slots taken
     };
 
-    // At most that many bytes in a command, by the SSD's own limit.
-    bool alloc(uint64_t limit)
+    // At most that many bytes in a command, by the SSD's own limit. lost is called in thread context, without locks.
+    bool alloc(uint64_t limit, void (*lost)(void *), void *owner)
     {
+        lost_ = lost;
+        owner_ = owner;
         if (limit < maxBytes_) maxBytes_ = (uint32_t)limit;
         lock_ = IOLockAlloc();
         reap_ = thread_call_allocate_with_options(reapEntry, this, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
@@ -98,8 +102,9 @@ public:
         return kIOReturnSuccess;
     }
 
-    // Any other command, sleeping until it is done. Returns the NVMe status, or -1.
-    int run(const SQE &command, uint32_t timeoutMs)
+    // Any other command, sleeping until it is done. Returns the NVMe status, or -1 after timeoutMs, and then what the
+    // command points to must stay. 0 waits for good, a lost command is sent again or fails.
+    int run(const SQE &command, uint32_t timeoutMs = 0)
     {
         Request *r = IONew(Request, 1);
         if (!r) return -1;
@@ -111,7 +116,8 @@ public:
         clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
         IOLockLock(lock_);
         while (!r->done)
-            if (IOLockSleepDeadline(lock_, r, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+            if (!timeoutMs) IOLockSleep(lock_, r, THREAD_UNINT);
+            else if (IOLockSleepDeadline(lock_, r, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
         const bool done = r->done;
         const int status = done ? r->status : -1;
         r->waited = false;          // a late completion frees it
@@ -121,6 +127,44 @@ public:
     }
 
     Stats stats() const { return stats_; }
+
+    // Whether a command is out for longer than any takes.
+    bool lost()
+    {
+        IOLockLock(lock_);
+        const bool result = lostLocked();
+        IOLockUnlock(lock_);
+        return result;
+    }
+
+    // Around a restart of the SSD, which forgets its queues. Nothing is sent or looked at in between. started: it has
+    // stopped, uses no buffer any more, and the queues exist again. Otherwise everything waits for the next try.
+    void hold() { IOLockLock(lock_); }
+    void release(bool started)
+    {
+        Request *finished = nullptr;
+        if (started) {
+            tail_ = head_ = 0;
+            phase_ = 1;
+            bzero(cq_.va, cq_.size);
+            for (Slot &slot : slots_) {
+                if (!slot.request) continue;
+                if (slot.sends < kSends) {
+                    send(slot);
+                    ++stats_.again;
+                } else {
+                    retire(slot, 0x7ffe, finished);
+                }
+            }
+        } else {
+            const uint64_t now = mach_absolute_time();
+            for (Slot &slot : slots_) slot.sentAt = now;
+        }
+        IOLockUnlock(lock_);
+        finish(finished);
+        pump();
+    }
+
 
 private:
     static constexpr uint32_t kListEntries = kPageSize / sizeof(uint64_t);
@@ -138,7 +182,10 @@ private:
     struct Slot {
         DMA list;
         Request *request = nullptr;
+        SQE command{};
+        uint64_t sentAt = 0;
         uint8_t turn = 0;           // tells a late completion from the command that has the slot now
+        uint8_t sends = 0;
     };
 
     static bool walk(X1ENVMePrp &prp, IOMemoryDescriptor *buffer, uint64_t at, uint64_t bytes)
@@ -174,7 +221,7 @@ private:
             while (slots_[i].request) ++i;
             Slot &slot = slots_[i];
             slot.request = r;
-            ++slot.turn;
+            slot.sends = 0;
             ++r->inFlight;
             if (++inFlight_ > stats_.most) stats_.most = inFlight_;
             const uint64_t at = r->sent, left = r->bytes - at, bytes = left < maxBytes_ ? left : maxBytes_;
@@ -183,8 +230,8 @@ private:
                 first_ = r->next;
                 if (!first_) last_ = nullptr;
             }
-            SQE command = r->command;
-            command.cdw0 |= (uint32_t)(i | slot.turn << 8) << 16;
+            SQE &command = slot.command;
+            command = r->command;
             if (r->buffer) {
                 X1ENVMePrp prp;
                 prp.list = static_cast<uint64_t *>(slot.list.va);
@@ -199,22 +246,75 @@ private:
                     command.cdw12 |= (uint32_t)(bytes / r->blockSize) - 1;
                     stats_.bytes += bytes;
                 } else {        // fits() said otherwise: flush instead, and fail
-                    command.cdw0 &= 0xffff0000u;
+                    command.cdw0 = 0;
                     command.cdw12 = 0;
                     r->status = 0x7fff;
                 }
             }
             ++stats_.commands;
-            static_cast<SQE *>(sq_.va)[tail_] = command;
-            tail_ = (tail_ + 1) % kEntries;
-            __builtin_arm_dsb(0xf);
-            bar_->w32(sqDoorbell_, tail_);
+            send(slot);
             if (!watching_) {
                 watching_ = true;
                 watchIn(1000);
             }
         }
         IOLockUnlock(lock_);
+    }
+
+    void send(Slot &slot)
+    {
+        ++slot.turn;
+        ++slot.sends;
+        slot.sentAt = mach_absolute_time();
+        slot.command.cdw0 = (slot.command.cdw0 & 0xffffu) | (uint32_t)((&slot - slots_) | slot.turn << 8) << 16;
+        static_cast<SQE *>(sq_.va)[tail_] = slot.command;
+        tail_ = (tail_ + 1) % kEntries;
+        __builtin_arm_dsb(0xf);
+        bar_->w32(sqDoorbell_, tail_);
+    }
+
+    bool lostLocked() const
+    {
+        const uint64_t now = mach_absolute_time();
+        for (const Slot &slot : slots_) {
+            uint64_t limit;
+            clock_interval_to_absolutetime_interval((slot.command.cdw0 & 0xff) == 0x09 ? kUnmapMs : kLostMs, kMillisecondScale, &limit);
+            if (slot.request && now > slot.sentAt && now - slot.sentAt > limit) return true;
+        }
+        return false;
+    }
+
+    void retire(Slot &slot, int status, Request *&finished)
+    {
+        Request *r = slot.request;
+        slot.request = nullptr;
+        --inFlight_;
+        --r->inFlight;
+        if (status) {
+            r->status = status;
+            ++stats_.errors;
+            IOLog("[x1e-nvme] opcode %#x lba=%llu failed, status %#x\n", r->command.cdw0 & 0xff, r->lba, r->status);
+        }
+        if (r->inFlight || !r->allSent()) return;
+        if (!r->buffer && r->waited) {
+            r->done = true;
+            IOLockWakeup(lock_, r, true);
+        } else {
+            r->next = finished;
+            finished = r;
+        }
+    }
+
+    static void finish(Request *finished)
+    {
+        while (Request *r = finished) {
+            finished = r->next;
+            if (r->buffer) {
+                r->buffer->complete();
+                IOStorage::complete(&r->completion, r->status ? kIOReturnIOError : kIOReturnSuccess, r->status ? 0 : r->bytes);
+            }
+            IODelete(r, Request, 1);
+        }
     }
 
     void reap()
@@ -232,45 +332,22 @@ private:
                 head_ = (head_ + 1) % kEntries;
                 if (!head_) phase_ ^= 1;
                 Slot &slot = slots_[(cid & 0xff) % kSlots];
-                Request *r = slot.request;
-                if ((cid & 0xff) >= kSlots || !r || slot.turn != cid >> 8) {
+                if ((cid & 0xff) >= kSlots || !slot.request || slot.turn != cid >> 8) {
                     IOLog("[x1e-nvme] completion %#x for no command\n", cid);
                     continue;
                 }
-                slot.request = nullptr;
-                --inFlight_;
-                --r->inFlight;
-                if (status >> 1) {
-                    r->status = (status >> 1) & 0x7fff;
-                    ++stats_.errors;
-                    IOLog("[x1e-nvme] opcode %#x lba=%llu failed, status %#x\n", r->command.cdw0 & 0xff, r->lba, r->status);
-                }
-                if (r->inFlight || !r->allSent()) continue;
-                if (!r->buffer && r->waited) {
-                    r->done = true;
-                    IOLockWakeup(lock_, r, true);
-                } else {
-                    r->next = finished;
-                    finished = r;
-                }
+                retire(slot, status >> 1, finished);
             }
             if (n) bar_->w32(cqDoorbell_, head_);
             seen_ += n;
             IOLockUnlock(lock_);
             if (!n) return;
             pump();
-            while (Request *r = finished) {
-                finished = r->next;
-                if (r->buffer) {
-                    r->buffer->complete();
-                    IOStorage::complete(&r->completion, r->status ? kIOReturnIOError : kIOReturnSuccess, r->status ? 0 : r->bytes);
-                }
-                IODelete(r, Request, 1);
-            }
+            finish(finished);
         }
     }
 
-    // Looks once a second while commands are out, in case an interrupt was lost.
+    // Looks once a second while commands are out, in case an interrupt or a command was lost.
     void watch()
     {
         IOLockLock(lock_);
@@ -280,8 +357,10 @@ private:
         if (watching_) watchIn(1000);
         if (stuck && !(stats_.stalls++ % 10))
             IOLog("[x1e-nvme] nothing completed in 1 s, %u commands out, CSTS=%#x\n", inFlight_, bar_->r32(kCSTS));
+        const bool gone = lostLocked();
         IOLockUnlock(lock_);
         if (stuck) thread_call_enter(reap_);
+        if (gone) lost_(owner_);
     }
     void watchIn(uint32_t ms)
     {
@@ -307,6 +386,8 @@ private:
     Slot slots_[kSlots];
     IOLock *lock_ = nullptr;
     thread_call_t reap_ = nullptr, watch_ = nullptr;
+    void (*lost_)(void *) = nullptr;
+    void *owner_ = nullptr;
     Request *first_ = nullptr, *last_ = nullptr;
     uint32_t inFlight_ = 0, tail_ = 0, head_ = 0;
     uint16_t phase_ = 1;

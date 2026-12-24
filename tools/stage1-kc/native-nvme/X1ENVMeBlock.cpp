@@ -142,7 +142,17 @@ struct Queue {
     DMA sq, cq;
     unsigned entries = 0, tail = 0, head = 0;
     uint16_t phase = 1, qid = 0, next_cid = 1;
+    bool lost = false;          // a command never came back, so its buffers still belong to the SSD
 
+    // For an SSD that has just let go of it.
+    void restart() {
+        tail = head = 0;
+        phase = 1;
+        lost = false;
+        bzero(cq.va, cq.size);
+        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)cq.va, cq.size);
+        __builtin_arm_dsb(0xf);
+    }
     void release() {
         sq.release();
         cq.release();
@@ -215,6 +225,7 @@ private:
     uint64_t copied_ = 0, unmapped_ = 0;
     DMA unmap_list_;
     IOLock *unmap_lock_ = nullptr;
+    uint32_t restarts_ = 0;
     void start_async();
     Mapping bar_;
     uint32_t dstrd_ = 0;
@@ -269,6 +280,11 @@ private:
         return false;
     }
     bool wait_ready(bool ready);
+    bool enable_controller();
+    bool create_queue(uint16_t qid, uint32_t entries, uint64_t cq, uint64_t sq, bool interrupt);
+    bool create_polled_queue();
+    bool restart_controller(const char *why);
+    static void asyncLost(void *owner);
     uint32_t doorbell(uint16_t qid, bool cq) const { return 0x1000u + (2u * qid + (cq ? 1u : 0u)) * (4u << dstrd_); }
     int submit(Queue &q, SQE cmd, uint32_t *dw0_out);
     bool adopt_controller();
@@ -291,6 +307,7 @@ constexpr uint32_t kLogRingTotalBytes = 512 * 1024;   // 1024 LBAs = 512 KiB
 constexpr uint32_t kLogRingHdrBytes = 64;
 constexpr uint32_t kLogRingBodyCap = kLogRingTotalBytes - kLogRingHdrBytes;
 } // namespace
+
 
 void
 X1ENVMeBlock::setup_klog_ring()
@@ -369,8 +386,13 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     }
     if (panic_ctx) {
         panicking_ = true;
+        io_.lost = false;       // the last chance
     } else {
         IOLockLock(io_lock_);
+        if (io_.lost && !restart_controller("not ready for the log")) {
+            IOLockUnlock(io_lock_);
+            return;
+        }
     }
     klog_seq_++;
     memcpy(klog_page_, "X1ELOG01", 8);
@@ -381,16 +403,17 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     OSWriteLittleInt32(klog_page_, 24, klog_boot_);
 
     // The header, then what was logged since the last time, with some overlap for a line that was still being copied.
+    bool written = true;
     const uint32_t old_pos = klog_last_pos_ > 512 ? klog_last_pos_ - 512 : 0, added = cur_pos - old_pos;
     if (panic_ctx || klog_seq_ == 1 || added >= kLogRingBodyCap) {
-        write_klog(0, kLogRingTotalBytes);
+        written = write_klog(0, kLogRingTotalBytes);
     } else {
         const uint32_t at = kLogRingHdrBytes + old_pos % kLogRingBodyCap, left = kLogRingTotalBytes - at;
-        write_klog(at, at + (added < left ? added : left));
-        if (added > left) {
-            write_klog(kLogRingHdrBytes, kLogRingHdrBytes + added - left);
+        written = write_klog(at, at + (added < left ? added : left));
+        if (written && added > left) {
+            written = write_klog(kLogRingHdrBytes, kLogRingHdrBytes + added - left);
         }
-        write_klog(0, kLogRingHdrBytes);
+        written = written && write_klog(0, kLogRingHdrBytes);
     }
     if (panic_ctx) {
         SQE fl = {};
@@ -398,7 +421,7 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
         fl.nsid = 1;
         submit(io_, fl, nullptr);
     }
-    klog_last_pos_ = cur_pos;
+    klog_last_pos_ = written ? cur_pos : 0;
     if (!panic_ctx) {
         IOLockUnlock(io_lock_);
     }
@@ -452,14 +475,14 @@ X1ENVMeBlock::wait_ready(bool ready)
 {
     for (uint32_t ms = 0; ms <= timeout_ms_; ms++) {
         const uint32_t csts = bar_.r32(kCSTS);
-        if (csts == 0xffffffffu || (csts & kCSTS_CFS)) {
+        if (csts == 0xffffffffu || (ready && (csts & kCSTS_CFS))) {     // stopping is what clears a fatal error
             IOLog("[x1e-nvme] CSTS=0x%08x (fatal) while waiting for RDY=%d\n", csts, ready);
             return false;
         }
         if (((csts & kCSTS_RDY) != 0) == ready) {
             return true;
         }
-        IODelay(1000);
+        IOSleep(1);
     }
     IOLog("[x1e-nvme] timeout (%u ms) waiting for RDY=%d, CSTS=0x%08x\n", timeout_ms_, ready, bar_.r32(kCSTS));
     return false;
@@ -468,6 +491,9 @@ X1ENVMeBlock::wait_ready(bool ready)
 int
 X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
 {
+    if (q.lost) {
+        return -1;
+    }
     const uint16_t cid = q.next_cid++;
     cmd.cdw0 |= (uint32_t)cid << 16;
     SQE *sq = static_cast<SQE *>(q.sq.va);
@@ -484,16 +510,18 @@ X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
         const uint16_t st = cq[q.head].status;
         if ((st & 1u) == q.phase) {
             const uint16_t got_cid = cq[q.head].cid;
-            if (dw0_out) {
-                *dw0_out = cq[q.head].dw0;
-            }
+            const uint32_t dw0 = cq[q.head].dw0;
             q.head = (q.head + 1) % q.entries;
             if (q.head == 0) {
                 q.phase ^= 1;
             }
             bar_.w32(doorbell(q.qid, true), q.head);
-            if (got_cid != cid) {
+            if (got_cid != cid) {       // of another command: taking it for ours would report data that is not there yet
                 IOLog("[x1e-nvme] completion cid %u != submitted %u\n", got_cid, cid);
+                continue;
+            }
+            if (dw0_out) {
+                *dw0_out = dw0;
             }
             return (st >> 1) & 0x7fff;
         }
@@ -507,7 +535,94 @@ X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
         }
     }
     IOLog("[x1e-nvme] command opc 0x%02x qid %u timed out, CSTS=0x%08x\n", cmd.cdw0 & 0xff, q.qid, bar_.r32(kCSTS));
+    q.lost = true;
     return -1;
+}
+
+// From any state to ready, with an empty admin queue. Once the SSD is not ready, it uses no memory any more.
+bool
+X1ENVMeBlock::enable_controller()
+{
+    bar_.w32(kCC, bar_.r32(kCC) & ~1u);
+    if (!wait_ready(false)) {
+        return false;
+    }
+    admin_.restart();
+    io_.restart();
+    admin_.entries = kAdminEntries;
+    bar_.w32(kAQA, ((kAdminEntries - 1) << 16) | (kAdminEntries - 1));
+    bar_.w64(kASQ, admin_.sq.pa);
+    bar_.w64(kACQ, admin_.cq.pa);
+    bar_.w32(kCC, (4u << 20) | (6u << 16) | 1u);
+    return wait_ready(true);
+}
+
+bool
+X1ENVMeBlock::create_queue(uint16_t qid, uint32_t entries, uint64_t cq, uint64_t sq, bool interrupt)
+{
+    SQE c = {};
+    c.cdw0 = 0x05;
+    c.prp1 = cq;
+    c.cdw10 = ((entries - 1) << 16) | qid;
+    c.cdw11 = interrupt ? 3 : 1;    // contiguous, interrupts on, vector 0
+    if (submit(admin_, c, nullptr) != 0) {
+        return false;
+    }
+    c = {};
+    c.cdw0 = 0x01;
+    c.prp1 = sq;
+    c.cdw10 = ((entries - 1) << 16) | qid;
+    c.cdw11 = ((uint32_t)qid << 16) | 1;
+    return submit(admin_, c, nullptr) == 0;
+}
+
+bool
+X1ENVMeBlock::create_polled_queue()
+{
+    // Set Features, Number of Queues: two of each, before the first is created.
+    SQE c = {};
+    uint32_t granted = 0;
+    c.cdw0 = 0x09;
+    c.cdw10 = 0x07;
+    c.cdw11 = 0x00010001;
+    two_queues_ = submit(admin_, c, &granted) == 0 && (granted & 0xffff) && (granted >> 16);
+    io_.entries = kIOEntries;
+    io_.qid = kIOQueueID;
+    return create_queue(kIOQueueID, kIOEntries, io_.cq.pa, io_.sq.pa, false);
+}
+
+// A command did not come back. Stop the SSD, which then forgets all of them, start it as at boot and send what was out
+// once more. Power saving of its own is a setting of the boot and stays off from here on. Caller holds io_lock_.
+bool
+X1ENVMeBlock::restart_controller(const char *why)
+{
+    IOLog("[x1e-nvme] %s, restarting the SSD, CSTS=%#x\n", why, bar_.r32(kCSTS));
+    if (async_on_) {
+        async_.hold();
+    }
+    const bool ok = enable_controller() && create_polled_queue() &&
+        (!async_on_ || create_queue(X1ENVMeAsync::kQueueID, X1ENVMeAsync::kEntries, async_.cqAddress(), async_.sqAddress(), true));
+    io_.lost = !ok;
+    restarts_++;
+    if (async_on_) {
+        async_.release(ok);
+    }
+    IOLog("[x1e-nvme] SSD restart %u %s\n", restarts_, ok ? "done" : "failed");
+    return ok;
+}
+
+void
+X1ENVMeBlock::asyncLost(void *owner)
+{
+    auto *self = static_cast<X1ENVMeBlock *>(owner);
+    if (!self->async_on_) {
+        return;
+    }
+    IOLockLock(self->io_lock_);
+    if (self->async_.lost()) {
+        self->restart_controller("a command got lost");
+    }
+    IOLockUnlock(self->io_lock_);
 }
 
 bool
@@ -563,16 +678,7 @@ X1ENVMeBlock::adopt_controller()
         goto out;
     }
 
-    bar_.w32(kCC, bar_.r32(kCC) & ~1u);
-    if (!wait_ready(false)) {
-        goto out;
-    }
-    admin_.entries = kAdminEntries;
-    bar_.w32(kAQA, ((kAdminEntries - 1) << 16) | (kAdminEntries - 1));
-    bar_.w64(kASQ, admin_.sq.pa);
-    bar_.w64(kACQ, admin_.cq.pa);
-    bar_.w32(kCC, (4u << 20) | (6u << 16) | 1u);
-    if (!wait_ready(true)) {
+    if (!enable_controller()) {
         goto out;
     }
 
@@ -622,36 +728,8 @@ X1ENVMeBlock::adopt_controller()
         }
     }
 
-    // Set Features, Number of Queues: two of each, before the first is created.
-    {
-        SQE c = {};
-        uint32_t granted = 0;
-        c.cdw0 = 0x09;
-        c.cdw10 = 0x07;
-        c.cdw11 = 0x00010001;
-        two_queues_ = submit(admin_, c, &granted) == 0 && (granted & 0xffff) && (granted >> 16);
-    }
-
-    // Create IO CQ & SQ
-    {
-        io_.entries = kIOEntries;
-        io_.qid = kIOQueueID;
-        SQE c = {};
-        c.cdw0 = 0x05;
-        c.prp1 = io_.cq.pa;
-        c.cdw10 = ((kIOEntries - 1) << 16) | kIOQueueID;
-        c.cdw11 = 1;
-        if (submit(admin_, c, nullptr) != 0) {
-            goto out;
-        }
-        c = {};
-        c.cdw0 = 0x01;
-        c.prp1 = io_.sq.pa;
-        c.cdw10 = ((kIOEntries - 1) << 16) | kIOQueueID;
-        c.cdw11 = ((uint32_t)kIOQueueID << 16) | 1;
-        if (submit(admin_, c, nullptr) != 0) {
-            goto out;
-        }
+    if (!create_polled_queue()) {
+        goto out;
     }
 
     discover_apfs_write_whitelist();
@@ -796,29 +874,13 @@ X1ENVMeBlock::start_async()
         failed = "off by x1e-nvme-async=0";
     } else if (!two_queues_) {
         failed = "the SSD grants one queue";
-    } else if (!async_.alloc(max_transfer_) || !root_.map_io(kEcamRootPort, 0x1000) || !card_.map_io(kEcamSSD, 0x1000) ||
+    } else if (!async_.alloc(max_transfer_, asyncLost, this) || !root_.map_io(kEcamRootPort, 0x1000) || !card_.map_io(kEcamSSD, 0x1000) ||
                !unmap_list_.alloc(kPageSize) || !(unmap_lock_ = IOLockAlloc())) {
         failed = "no memory";
     } else if ((rc = async_.connect(root_, card_, bar_, doorbell(qid, false), doorbell(qid, true))) != kIOReturnSuccess) {
         failed = "no interrupt";
-    } else {
-        SQE c = {};
-        c.cdw0 = 0x05;
-        c.prp1 = async_.cqAddress();
-        c.cdw10 = ((X1ENVMeAsync::kEntries - 1) << 16) | qid;
-        c.cdw11 = 3;                // contiguous, interrupts on, vector 0
-        if (submit(admin_, c, nullptr) != 0) {
-            failed = "no completion queue";
-        } else {
-            c = {};
-            c.cdw0 = 0x01;
-            c.prp1 = async_.sqAddress();
-            c.cdw10 = ((X1ENVMeAsync::kEntries - 1) << 16) | qid;
-            c.cdw11 = ((uint32_t)qid << 16) | 1;
-            if (submit(admin_, c, nullptr) != 0) {
-                failed = "no submission queue";
-            }
-        }
+    } else if (!create_queue(qid, X1ENVMeAsync::kEntries, async_.cqAddress(), async_.sqAddress(), true)) {
+        failed = "no queue";
     }
     if (!failed) {
         SQE c = {};
@@ -885,7 +947,7 @@ X1ENVMeBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 count, IOStora
         c.prp1 = unmap_list_.pa;
         c.cdw10 = n - 1;
         c.cdw11 = 4;
-        if (async_.run(c, 30000) != 0) {
+        if (async_.run(c) != 0) {   // the list is used again after this
             status = kIOReturnIOError;
         }
     }
@@ -896,11 +958,11 @@ X1ENVMeBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 count, IOStora
 bool
 X1ENVMeBlock::serializeProperties(OSSerialize *s) const
 {
-    char text[224];
+    char text[256];
     const auto n = async_.stats();
-    snprintf(text, sizeof(text), "async=%u commands=%llu irqs=%llu MiB=%llu most=%u waited=%u copied=%llu unmapped-MiB=%llu errors=%llu stalls=%llu polled=%llu/%llu",
+    snprintf(text, sizeof(text), "async=%u commands=%llu irqs=%llu MiB=%llu most=%u waited=%u copied=%llu unmapped-MiB=%llu errors=%llu stalls=%llu again=%llu restarts=%u polled=%llu/%llu",
              async_on_, n.commands, n.irqs, n.bytes >> 20, n.most, n.waited, copied_, (unmapped_ * block_size_) >> 20, n.errors, n.stalls,
-             read_ops_, write_ops_);
+             n.again, restarts_, read_ops_, write_ops_);
     const_cast<X1ENVMeBlock *>(this)->setProperty("X1ENVMeStats", text);
     return IOBlockStorageDevice::serializeProperties(s);
 }
@@ -914,13 +976,13 @@ X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
     if (async_on_) {
         SQE c = {};
         c.nsid = 1;
-        return async_.run(c, 30000) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+        return async_.run(c) == 0 ? kIOReturnSuccess : kIOReturnIOError;
     }
     IOLockLock(io_lock_);
     SQE c = {};
     c.cdw0 = 0x00;   // NVMe Flush
     c.nsid = 1;
-    int st = submit(io_, c, nullptr);
+    int st = io_.lost && !restart_controller("not ready for a flush") ? -1 : submit(io_, c, nullptr);
     IOLockUnlock(io_lock_);
     return (st == 0) ? kIOReturnSuccess : kIOReturnIOError;
 }
@@ -966,8 +1028,8 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
     if (status == kIOReturnSuccess) {
         IOLockLock(io_lock_);
         const uint32_t csts = bar_.r32(kCSTS);
-        if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
-            IOLog("[x1e-nvme] controller not ready on I/O (CSTS=0x%08x)\n", csts);
+        if ((io_.lost || csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) &&
+            !restart_controller("not ready for a transfer")) {
             IOLockUnlock(io_lock_);
             buffer->complete();
             IOStorage::complete(completion, kIOReturnIOError, 0);
@@ -1133,6 +1195,7 @@ X1ENVMeBlock::start(IOService *provider)
     }
     return true;
 }
+
 
 void
 X1ENVMeBlock::free()
