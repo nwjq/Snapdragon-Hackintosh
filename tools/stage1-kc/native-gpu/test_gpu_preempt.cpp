@@ -13,23 +13,42 @@ int main()
     s.beginSwitch(1, 1000);
     assert(s.checkInFlight(1100, true, false) == PreemptAction::Completed && s.loadedRing == 1 && s.lastSwitchUs == 100);
 
-    // A switch that does not start is nudged after 10 ms and after 50 ms, and given up after a second.
+    // One that does not start, looked at whenever the scheduler asks for it: nudged when the CP was idle on two looks, and given
+    // up well before anyone takes it for a hang of the machine.
+    auto run = [&s](uint64_t now, uint32_t *nudges) {
+        *nudges = 0;
+        for (;;) {
+            now += s.nextLookUs(now);
+            const PreemptAction act = s.checkInFlight(now, false, true);
+            if (act == PreemptAction::Nudge) ++*nudges;
+            if (act == PreemptAction::TimeoutDead) return now;
+        }
+    };
+    uint32_t nudges = 0;
     s.beginSwitch(0, 0);
-    assert(s.checkInFlight(9000, false, true) == PreemptAction::None);
-    assert(s.checkInFlight(11000, false, true) == PreemptAction::Nudge);
-    assert(s.checkInFlight(12000, false, true) == PreemptAction::None);
-    assert(s.checkInFlight(51000, false, true) == PreemptAction::Nudge);
-    assert(s.checkInFlight(1000000, false, true) == PreemptAction::TimeoutDead && s.dead);
+    assert(s.nextLookUs(0) == 4000);
+    assert(s.checkInFlight(4000, false, true) == PreemptAction::None && s.nextLookUs(4000) == 2000);
+    assert(s.checkInFlight(6000, false, true) == PreemptAction::Nudge);
+    const uint64_t end = run(6000, &nudges);
+    assert(nudges == 3 && s.dead && end > 60000 && end < 100000);
 
-    // Nobody looked for longer than that: the nudge still comes first, with another second to work.
+    // Nobody looked for a long time: the nudges still come first.
     s.reset(0);
     s.beginSwitch(1, 0);
-    assert(s.checkInFlight(3000000, false, true) == PreemptAction::Nudge && !s.dead);
-    assert(s.checkInFlight(3000100, false, true) == PreemptAction::None && !s.dead);
-    assert(s.checkInFlight(3000200, true, true) == PreemptAction::Completed && s.loadedRing == 1);
+    assert(s.checkInFlight(3000000, false, true) == PreemptAction::None && !s.dead);
+    assert(s.checkInFlight(3002000, false, true) == PreemptAction::Nudge && !s.dead);
+    assert(s.checkInFlight(3002100, true, true) == PreemptAction::Completed && s.loadedRing == 1 && s.nudgeCount == 1);
     s.beginSwitch(0, 4000000);
-    assert(s.checkInFlight(7000000, false, true) == PreemptAction::Nudge);
-    assert(s.checkInFlight(8000000, false, true) == PreemptAction::TimeoutDead);
+    assert(!s.nudgeCount && run(7000000, &nudges) < 7150000 && nudges == 4);
+
+    // Something still runs in between: not stuck.
+    s.reset(0);
+    s.beginSwitch(1, 0);
+    for (uint64_t now = 4000; now < 1000000; now += 4000)
+        assert(s.checkInFlight(now, false, now % 8000 == 0) == PreemptAction::None);
+    assert(s.nextLookUs(20000) == 10000 && s.nextLookUs(400000) == 50000);
+    assert(s.checkInFlight(1000000, true, false) == PreemptAction::Completed && s.timeoutsInRow == 0);
+    s.timeoutsInRow = 1;
 
     // Busy with something for seconds: nothing to nudge, it may still end.
     assert(s.timeoutsInRow == 1);

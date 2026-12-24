@@ -19,9 +19,13 @@ static constexpr uint32_t kSmmuInfoMagic          = 0x241350D5u;
 
 static constexpr uint32_t kPreemptAgingDefaultUs  = 20000u;    // 20 ms (avoid excessive Ring 0/1 thrashing)
 static constexpr uint32_t kPreemptAgingSliceUs    = 600u;      // 0.6 ms (5.26: cap Ring 1 hold-off against WindowServer)
-static constexpr uint32_t kPreemptNudge1Us        = 10000u;    // 10 ms
-static constexpr uint32_t kPreemptNudge2Us        = 50000u;    // 50 ms
-static constexpr uint32_t kPreemptSwitchTimeoutUs = 1000000u;  // 1 s, with nothing left to run before it
+// A switch takes 0.1 to 0.2 ms once the ring in front has nothing left to run. The interrupt tells when it is done, but not
+// when it never starts, so it gets looked at: after this long, and later ever less often.
+static constexpr uint32_t kPreemptLookUs          = 4000u;
+static constexpr uint32_t kPreemptLookMaxUs       = 50000u;
+static constexpr uint32_t kPreemptStuckUs         = 2000u;     // idle for this long with the switch still asked for: stuck
+static constexpr uint32_t kPreemptNudges          = 4u;
+static constexpr uint32_t kPreemptGiveUpUs        = 50000u;    // after the last nudge
 // A switch waits for the draw or dispatch that runs. One that takes this long will not end, and nothing else gets drawn
 // meanwhile. Windows gives the same chip 2 s.
 static constexpr uint32_t kPreemptHangUs = 5000000u;
@@ -315,6 +319,7 @@ public:
     bool     armed = false;
     bool     dead = false;
     uint64_t triggerUs = 0ULL;
+    uint64_t idleSinceUs = 0ULL;
     uint32_t nudgeCount = 0u;
     uint64_t ring1WaitSinceUs = 0ULL;
     uint64_t lowSliceUntilUs = 0ULL;
@@ -335,6 +340,7 @@ public:
         if (!keepDead)
             dead = false;
         triggerUs = 0ULL;
+        idleSinceUs = 0ULL;
         nudgeCount = 0u;
         ring1WaitSinceUs = 0ULL;
         lowSliceUntilUs = 0ULL;
@@ -404,6 +410,7 @@ public:
         nextRing = targetRing & 1u;
         armed = true;
         triggerUs = nowUs;
+        idleSinceUs = 0ULL;
         nudgeCount = 0u;
         triggers++;
         if (nextRing == 1u)
@@ -417,31 +424,46 @@ public:
         if (stopCleared) {
             loadedRing = nextRing;
             armed = false;
-            nudgeCount = 0u;
             const uint64_t dt = (nowUs > triggerUs) ? (nowUs - triggerUs) : 0ULL;
             lastSwitchUs = static_cast<uint32_t>(dt > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : dt);
             completions++;
             timeoutsInRow = 0u;
             return PreemptAction::Completed;
         }
-        const uint64_t elapsed = (nowUs > triggerUs) ? (nowUs - triggerUs) : 0ULL;
-        if (hwIdleAtWptr ? elapsed >= kPreemptSwitchTimeoutUs && nudgeCount : elapsed >= kPreemptHangUs) { // it may be the first look since the start
-            armed = false;
-            dead = true;
-            timeouts++;
-            timeoutsInRow++;
-            return PreemptAction::TimeoutDead;
+        bool lost = false;
+        if (!hwIdleAtWptr) {
+            idleSinceUs = 0ULL;
+            lost = nowUs > triggerUs && nowUs - triggerUs >= kPreemptHangUs;
+        } else if (!idleSinceUs) {
+            idleSinceUs = nowUs;
+        } else if (nudgeCount < kPreemptNudges) {
+            if (nowUs - idleSinceUs < kPreemptStuckUs)
+                return PreemptAction::None;
+            idleSinceUs = 0ULL;
+            nudgeCount++;
+            nudges++;
+            return PreemptAction::Nudge;
+        } else {
+            lost = nowUs - idleSinceUs >= kPreemptGiveUpUs;
         }
-        if (hwIdleAtWptr) {
-            if ((nudgeCount == 0u && elapsed >= kPreemptNudge1Us) ||
-                (nudgeCount == 1u && elapsed >= kPreemptNudge2Us)) {
-                if (elapsed >= kPreemptSwitchTimeoutUs) triggerUs = nowUs;
-                nudgeCount++;
-                nudges++;
-                return PreemptAction::Nudge;
-            }
-        }
-        return PreemptAction::None;
+        if (!lost)
+            return PreemptAction::None;
+        armed = false;
+        dead = true;
+        timeouts++;
+        timeoutsInRow++;
+        return PreemptAction::TimeoutDead;
+    }
+
+    // How long the switch that is under way can be left alone.
+    uint32_t nextLookUs(uint64_t nowUs) const
+    {
+        if (idleSinceUs || nudgeCount)
+            return kPreemptStuckUs;
+        const uint64_t elapsed = nowUs > triggerUs ? nowUs - triggerUs : 0ULL;
+        if (elapsed <= 2u * kPreemptLookUs)
+            return kPreemptLookUs;
+        return elapsed < 2u * kPreemptLookMaxUs ? static_cast<uint32_t>(elapsed / 2u) : kPreemptLookMaxUs;
     }
 };
 

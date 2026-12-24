@@ -1743,24 +1743,45 @@ static bool isHwIdleAtWptrLocked(uint32_t *outHwWptr)
     return true;
 }
 
-static void nudgePreemptYieldLocked(uint32_t hwWptr)
+static bool startSwitchLocked(uint32_t targetRing, uint32_t cntl);
+
+// The CP sits idle and does not see that a switch is asked for. Asking again is not enough, and the first yield after anything
+// else in the ring goes by without effect, so it gets both, with all that comes before a yield otherwise.
+static void nudgeSwitchLocked(uint32_t hwWptr)
 {
     const uint32_t r = gCp.preempt.loadedRing;
     constexpr uint32_t kRingDwords = kSizeRing / 4u;
     if (hwWptr >= kRingDwords)
         return;
-    if (gCp.wptr[r] != hwWptr) {
-        __asm__ volatile("dsb sy" ::: "memory");
-        writeWptrFenced(gCp.wptr[r]);
-        gCp.restoreWptr[r] = false;
-        return;
+    // At the level of bins first, as always, then the way that asks the least of the CP: only between submissions, in the end
+    // without the graphics memory.
+    static const uint32_t levels[x1e_gpu::kPreemptNudges] = { 0x341u, 0x341u, 0x301u, 0x201u };
+    preemptWr32(kRegCpCtxSwitchCntl, 0u);
+    IODelay(1);
+    startSwitchLocked(gCp.preempt.nextRing, levels[(gCp.preempt.nudgeCount - 1u) % x1e_gpu::kPreemptNudges]);
+    if (gCp.wptr[r] == hwWptr) {
+        const uint32_t used = (gCp.wptr[r] - gCp.memptrs[r].cpu[0]) & (kRingDwords - 1u);
+        if (kRingDwords - 1u - used < 40u)
+            return;
+        const uint64_t recIova = r ? kIovaPreemptRec1 : kIovaPreemptRec0;
+        const uint64_t postIova = (r ? kIovaMemptrs1 : kIovaMemptrs0) + 64u;
+        const uint32_t packets[32] = {
+            pm4Type7(0x17u, 1u), (1u << 31) | 1u, // CP_THREAD_CONTROL SYNC|BR
+            pm4Type7(0x56u, 12u),                 // CP_SET_PSEUDO_REG
+            0u, 0u, 0u,
+            1u, static_cast<uint32_t>(recIova), static_cast<uint32_t>(recIova >> 32),
+            3u, 0u, 0u,
+            4u, 0u, 0u,
+            pm4Type7(0x55u, 3u),                  // CP_SET_AMBLE
+            static_cast<uint32_t>(postIova), static_cast<uint32_t>(postIova >> 32), 11u | (3u << 20),
+            pm4Type7(0x17u, 1u), 3u,              // CP_THREAD_CONTROL BOTH
+            pm4Type7(0x65u, 1u), 1u,              // CP_SET_MARKER direct rendering
+            pm4Type7(0x65u, 1u), 0x101u,          // CP_SET_MARKER IFPC off
+            pm4Type7(0x65u, 1u), 0x100u,          // CP_SET_MARKER IFPC on
+            pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  // CP_CONTEXT_SWITCH_YIELD
+        };
+        ringEmitOn(r, packets, 32u);
     }
-    uint32_t rptr = gCp.memptrs[r].cpu[0];
-    uint32_t used = (gCp.wptr[r] - rptr) & (kRingDwords - 1u);
-    if (kRingDwords - 1u - used < 13u)
-        return;
-    uint32_t yieldPkt[5] = { pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u };
-    ringEmitOn(r, yieldPkt, 5u);
     __asm__ volatile("dsb sy" ::: "memory");
     writeWptrFenced(gCp.wptr[r]);
     gCp.restoreWptr[r] = false;
@@ -1785,6 +1806,31 @@ static void markPreemptDeadLocked(const char *why)
           static_cast<unsigned long long>(gCp.preempt.timeouts));
 }
 
+static bool startSwitchLocked(uint32_t targetRing, uint32_t cntl)
+{
+    const uint64_t infoIova = (targetRing == 0u) ? kIovaSmmuInfo0 : kIovaSmmuInfo1;
+    const uint64_t recIova  = (targetRing == 0u) ? kIovaPreemptRec0 : kIovaPreemptRec1;
+    // The first write wakes a collapsed core and goes through before the GMU is done with that. The switch interrupts the
+    // GMU, so it waits for it, as the vendor driver does.
+    if (!preemptWr32(kRegCpCtxSwitchSmmuInfo, static_cast<uint32_t>(infoIova)) ||
+        (x1eGmuIfpcOn() && !x1eGmuWaitActive()) ||
+        !preemptWr32(kRegCpCtxSwitchSmmuInfo + 1u, static_cast<uint32_t>(infoIova >> 32)) ||
+        !preemptWr32(kRegCpCtxSwitchPrivNs, static_cast<uint32_t>(recIova)) ||
+        !preemptWr32(kRegCpCtxSwitchPrivNs + 1u, static_cast<uint32_t>(recIova >> 32)))
+        return false;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return preemptWr32(kRegCpCtxSwitchCntl, cntl);
+}
+
+// The interrupt tells of a switch that is done. One that hangs tells nothing, so somebody has to look.
+static void watchSwitchLocked()
+{
+    if (!gCp.preemptTimerCall) return;
+    uint64_t at = 0ULL;
+    clock_interval_to_deadline(gCp.preempt.nextLookUs(nowUs()), NSEC_PER_USEC, &at);
+    thread_call_enter_delayed(gCp.preemptTimerCall, at);
+}
+
 static bool triggerSwitchLocked(uint32_t targetRing, bool usesGmem)
 {
     targetRing &= 1u;
@@ -1799,24 +1845,9 @@ static bool triggerSwitchLocked(uint32_t targetRing, bool usesGmem)
         gCp.wptr[targetRing]);
     __asm__ volatile("dsb sy" ::: "memory");
 
-    const uint64_t infoIova = (targetRing == 0u) ? kIovaSmmuInfo0 : kIovaSmmuInfo1;
-    const uint64_t recIova  = (targetRing == 0u) ? kIovaPreemptRec0 : kIovaPreemptRec1;
-    // The first write wakes a collapsed core and goes through before the GMU is done with that. The switch interrupts the
-    // GMU, so it waits for it, as the vendor driver does.
-    if (!preemptWr32(kRegCpCtxSwitchSmmuInfo, static_cast<uint32_t>(infoIova)) ||
-        (x1eGmuIfpcOn() && !x1eGmuWaitActive()) ||
-        !preemptWr32(kRegCpCtxSwitchSmmuInfo + 1u, static_cast<uint32_t>(infoIova >> 32)) ||
-        !preemptWr32(kRegCpCtxSwitchPrivNs, static_cast<uint32_t>(recIova)) ||
-        !preemptWr32(kRegCpCtxSwitchPrivNs + 1u, static_cast<uint32_t>(recIova >> 32))) {
-        x1eGmuNoteFault("ring switch");
-        gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
-        return false;
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-
     const uint32_t cntl = (1u << 0) | (1u << 6) | (1u << 9) | (usesGmem ? (1u << 8) : 0u); // 0x341
-    if (!preemptWr32(kRegCpCtxSwitchCntl, cntl)) {
-        x1eGmuNoteFault("ring switch start");
+    if (!startSwitchLocked(targetRing, cntl)) {
+        x1eGmuNoteFault("ring switch");
         gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
         return false;
     }
@@ -1824,6 +1855,7 @@ static bool triggerSwitchLocked(uint32_t targetRing, bool usesGmem)
     gCp.currentRing[0] = false;
     gCp.currentRing[1] = false;
     gCp.preempt.beginSwitch(targetRing, nowUs());
+    watchSwitchLocked();
     return true;
 }
 
@@ -1871,6 +1903,10 @@ static void servicePreemptLocked()
         const x1e_gpu::PreemptAction act = gCp.preempt.checkInFlight(nowUs(), stopCleared, idleAtWptr);
         if (act == x1e_gpu::PreemptAction::Completed) {
             const uint32_t loaded = gCp.preempt.loadedRing;
+            if (gCp.preemptTimerCall) thread_call_cancel(gCp.preemptTimerCall);
+            if (gCp.preempt.nudgeCount && gCp.preempt.nudges < 100u)
+                IOLog("[x1e-gpu] ring switch went on after nudge %u, %u us in all\n", gCp.preempt.nudgeCount,
+                      gCp.preempt.lastSwitchUs);
             gCp.currentRing[loaded] = true;
             gCp.currentRing[loaded ^ 1u] = false;
             if (gCp.restoreWptr[loaded]) {
@@ -1881,12 +1917,18 @@ static void servicePreemptLocked()
             gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
             __asm__ volatile("dsb sy" ::: "memory");
         } else if (act == x1e_gpu::PreemptAction::Nudge) {
-            nudgePreemptYieldLocked(hwWptr);
+            const uint32_t loaded = gCp.preempt.loadedRing;
+            if (gCp.preempt.nudges < 100u)
+                IOLog("[x1e-gpu] ring %u does not give way, nudge %u after %llu us: rptr=%u/%u wptr=%u/%u cntl=%#x cp=%#x\n",
+                      loaded, gCp.preempt.nudgeCount, static_cast<unsigned long long>(nowUs() - gCp.preempt.triggerUs),
+                      hwWptr, gpuRd(gCp.gpu, 0xA66u), hwWptr, gCp.wptr[loaded], cntl, gpuRd(gCp.gpu, 0x812u));
+            nudgeSwitchLocked(hwWptr);
         } else if (act == x1e_gpu::PreemptAction::TimeoutDead) {
             if (!gCp.recoverEnabled) markPreemptDeadLocked("switch-timeout");
             else if (!recoverHungGpuLocked("ring switch")) markContextLostLocked();
             return;
         }
+        if (gCp.preempt.armed) watchSwitchLocked();
     }
 
     if (!gCp.preempt.armed && !gCp.preempt.dead)
@@ -1991,7 +2033,7 @@ static bool runPreemptBringupSelftestLocked()
         uint32_t hwWptr = 0u;
         if (isHwIdleAtWptrLocked(&hwWptr)) {
             if (gCp.preempt.checkInFlight(nowUs(), false, true) == x1e_gpu::PreemptAction::Nudge)
-                nudgePreemptYieldLocked(hwWptr);
+                nudgeSwitchLocked(hwWptr);
         }
         IODelay(100);
     }
@@ -2032,7 +2074,7 @@ static bool runPreemptBringupSelftestLocked()
             uint32_t hwWptr = 0u;
             if (isHwIdleAtWptrLocked(&hwWptr)) {
                 if (gCp.preempt.checkInFlight(nowUs(), false, true) == x1e_gpu::PreemptAction::Nudge)
-                    nudgePreemptYieldLocked(hwWptr);
+                    nudgeSwitchLocked(hwWptr);
             }
             IODelay(100);
         }
