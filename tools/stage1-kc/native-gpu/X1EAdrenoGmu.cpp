@@ -1358,6 +1358,7 @@ static void gpuDcvsThread(void *, wait_result_t)
     uint64_t winTotalNs = 0;
     uint32_t consecutiveFails = 0;
     uint32_t slumberFails = 0;
+    uint64_t slumberFailedNs = 0;
     x1e_slumber::CpuFloor cpuFloor{};
     x1e_power::GpuBudget gpuBudget{};
 
@@ -1491,6 +1492,13 @@ static void gpuDcvsThread(void *, wait_result_t)
         const uint64_t lastIdleBaseNs = (lastSubmitNs > dcvsState.idleSinceNs) ? lastSubmitNs : dcvsState.idleSinceNs;
         const uint64_t idleDurationMs = (nowNs >= lastIdleBaseNs) ? ((nowNs - lastIdleBaseNs) / 1000000ULL) : 0ULL;
         const int32_t slumberMs = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_RELAXED);
+        // The GPU stays awake after some failures in a row, but not for good.
+        if (slumberFails && nowNs - slumberFailedNs > 60000000000ULL) slumberFails = 0;
+        auto noteSlumberFailure = [&] {
+            slumberFailedNs = nowNs;
+            if (++slumberFails == x1e_slumber::kMaxConsecutiveFailures)
+                IOLog("[x1e-gpu] no sleep for a minute after %u failures, %llu since boot\n", slumberFails, x1eGpuSlumberFailures());
+        };
 
         x1e_slumber::X1EGpuSlumberConfig sCfg = {
             dark ? x1e_slumber::kDisplayOffOnly : static_cast<uint32_t>(slumberMode),
@@ -1526,7 +1534,7 @@ static void gpuDcvsThread(void *, wait_result_t)
                     winTotalNs = 0;
                     x1eAdrenoServiceRefreshTelemetry();
                 } else {
-                    slumberFails++;
+                    noteSlumberFailure();
                 }
             } else if (winTotalNs >= 2000000000ULL) {
                 __atomic_store_n(&gGmu.busyPct, 0u, __ATOMIC_RELAXED);
@@ -1541,15 +1549,17 @@ static void gpuDcvsThread(void *, wait_result_t)
         }
 
         if (sAct == x1e_slumber::X1EGpuSlumberAction::kEnter) {
+            const uint64_t failures = x1eGpuSlumberFailures();
             if (x1eGpuTryEnterSlumber(false)) {
+                slumberFails = 0;
                 cur = 0u;
                 __atomic_store_n(&gGmu.busyPct, 0u, __ATOMIC_RELAXED);
                 winBusyNs = 0;
                 winTotalNs = 0;
                 x1eAdrenoServiceRefreshTelemetry();
                 continue;
-            } else {
-                slumberFails++;
+            } else if (x1eGpuSlumberFailures() != failures) {   // not just new work at the last moment
+                noteSlumberFailure();
             }
         }
 
@@ -1653,6 +1663,7 @@ static void gpuDcvsThread(void *, wait_result_t)
                 cur = want;
                 dcvsState.curOpp = cur;
                 dcvsState.downCount = 0u;
+                if (consecutiveFails >= 3u) IOLog("[x1e-gpu] clock changes work again after %u failures\n", consecutiveFails);
                 consecutiveFails = 0;
                 __atomic_add_fetch(&gGmu.dcvsChanges, 1ULL, __ATOMIC_RELAXED);
             } else {
@@ -1672,10 +1683,10 @@ static void gpuDcvsThread(void *, wait_result_t)
                         cur = __atomic_load_n(&gGmu.curOpp, __ATOMIC_ACQUIRE);
                         continue;
                     }
-                    IOLog("[x1e-gpu] DCVS paused after 3 consecutive HFI vote failures (holding OPP=%u %u MHz)\n",
-                          cur, kGpuOpps[cur].khz / 1000u);
-                    __atomic_store_n(&gGmu.dcvsEnabled, false, __ATOMIC_RELEASE);
-                    return;
+                    // This thread also puts the GPU to sleep, so it goes on, slowly.
+                    if (consecutiveFails == 3u)
+                        IOLog("[x1e-gpu] clock changes are refused, one try a second (holding OPP=%u %u MHz)\n", cur, kGpuOpps[cur].khz / 1000u);
+                    sleepDcvsSliceMs(1000u);
                 }
             }
         }

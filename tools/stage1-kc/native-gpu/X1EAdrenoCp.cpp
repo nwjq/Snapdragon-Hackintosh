@@ -1350,7 +1350,7 @@ static void startRingSwitchesLocked(volatile uint32_t *gpu, volatile uint32_t *s
     initPreemptPagesLocked();
 }
 
-static bool wakeFromSlumberLocked();
+static bool wakeOnceLocked();
 
 // The clock of the GPU while it is off, see x1eGpuReadTimestamp().
 static void keepAlwaysOnLocked()
@@ -1441,7 +1441,7 @@ static bool recoverHungGpuLocked(const char *reason)
         }
         // An app that hangs the GPU is no reason to stop saving power. The firmware not answering, or no end of hangs, is.
         haltGpuLocked(gx.on && gCp.recoveries < 3u);
-        ok = x1eGmuCutPower() && wakeFromSlumberLocked();
+        ok = x1eGmuCutPower() && wakeOnceLocked();
     }
 
     __atomic_add_fetch(ok ? &gCp.recoveries : &gCp.recoveryFailures, 1ULL, __ATOMIC_RELAXED);
@@ -1471,7 +1471,7 @@ static void servicePreemptLocked();
 
 // G-2a: Fast transparent resume from GMU Slumber power collapse (caller holds gCp.lock).
 // Does NOT touch faults/recoveryEpoch/poisoned and preserves monotonic gCp.seqno & completed fences.
-static bool wakeFromSlumberLocked()
+static bool wakeOnceLocked()
 {
     if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
         return true;
@@ -1555,6 +1555,21 @@ static bool wakeFromSlumberLocked()
     return true;
 }
 
+// A wake that stops halfway leaves part of the power on, and the next one would trip over it. Start again from off, as
+// after a hang. Nothing is lost, the GPU had no work.
+static bool wakeFromSlumberLocked()
+{
+    if (wakeOnceLocked()) return true;
+    if (!gCp.gpu || !gCp.smmu || !gCp.gmuCore) return false;
+    X1EGpuGxUse gx;
+    const uint64_t failures = __atomic_load_n(&gCp.slumberFailures, __ATOMIC_RELAXED);
+    x1eGmuNoteFault("wake");
+    haltGpuLocked(failures < 4u);
+    const bool ok = x1eGmuCutPower() && wakeOnceLocked();
+    if (failures < 20u) IOLog("[x1e-gpu] wake failed, starting again from power off %s\n", ok ? "worked" : "failed too");
+    return ok;
+}
+
 // G-2a: Drain/verify idle GPU and enter GMU Slumber (caller holds gCp.lock).
 static bool enterSlumberLocked(bool forceWaitIdle)
 {
@@ -1584,6 +1599,10 @@ static bool enterSlumberLocked(bool forceWaitIdle)
     const bool ifpc = x1eGmuIfpcOn();
     {
         X1EGpuGxUse gx;
+        if (!gx.on) {   // a read without power resets the machine
+            __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
+            return false;
+        }
         // Wait briefly for in-flight hardware execution to reach idle
         if (forceWaitIdle) {
             for (unsigned i = 0; i < 200u && (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u); i++)
@@ -1756,10 +1775,9 @@ static void markPreemptDeadLocked(const char *why)
     gCp.currentRing[0] = (gCp.preempt.loadedRing == 0u);
     gCp.currentRing[1] = (gCp.preempt.loadedRing == 1u);
     updateSharedStatus();
+    auto reg = [on = gx.on](uint32_t dw) { return on ? gpuRd(gCp.gpu, dw) : 0u; };
     IOLog("[x1e-gpu] PREEMPTION DISABLED (%s): loaded=%u cntl=%#x rbbm=%#x int0=%#x cp_flt=%#x trig=%llu comp=%llu tmo=%llu\n",
-          why, gCp.preempt.loadedRing, gpuRd(gCp.gpu, kRegCpCtxSwitchCntl),
-          gpuRd(gCp.gpu, kRegRbbmStatus), gpuRd(gCp.gpu, kRegRbbmInt0Status),
-          gpuRd(gCp.gpu, kRegCpHwFault),
+          why, gCp.preempt.loadedRing, reg(kRegCpCtxSwitchCntl), reg(kRegRbbmStatus), reg(kRegRbbmInt0Status), reg(kRegCpHwFault),
           static_cast<unsigned long long>(gCp.preempt.triggers),
           static_cast<unsigned long long>(gCp.preempt.completions),
           static_cast<unsigned long long>(gCp.preempt.timeouts));
@@ -2733,10 +2751,13 @@ uint64_t x1eGpuReadTimestamp()
         const uint64_t now = readCntvctEl0();
         if (!gCp.alwaysOnTicks) {
             X1EGpuGxUse gx;
-            gCp.alwaysOnTicks = readAlwaysOnRawLocked();
-            gCp.alwaysOnCntvct = readCntvctEl0();
+            if (gx.on) {
+                gCp.alwaysOnTicks = readAlwaysOnRawLocked();
+                gCp.alwaysOnCntvct = readCntvctEl0();
+            }
         }
-        ts = gCp.alwaysOnTicks + (now - gCp.alwaysOnCntvct);
+        ts = gCp.alwaysOnTicks ? gCp.alwaysOnTicks + (now - gCp.alwaysOnCntvct)
+                               : x1e_slumber::interpolateAlwaysOnCounter(gCp.savedAlwaysOnTicks, gCp.slumberEnterCntvct, now);
     } else {
         ts = readAlwaysOnRawLocked();
     }
@@ -3004,6 +3025,11 @@ void x1eGpuGetSlumberStats(X1EGpuSlumberStats *out)
 bool x1eGpuIsSlumbering()
 {
     return __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+}
+
+uint64_t x1eGpuSlumberFailures()
+{
+    return __atomic_load_n(&gCp.slumberFailures, __ATOMIC_RELAXED);
 }
 
 bool x1eGpuTryEnterSlumber(bool forceWaitIdle)
