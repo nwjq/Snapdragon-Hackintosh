@@ -1570,8 +1570,8 @@ static bool wakeFromSlumberLocked()
     return ok;
 }
 
-// G-2a: Drain/verify idle GPU and enter GMU Slumber (caller holds gCp.lock).
-static bool enterSlumberLocked(bool forceWaitIdle)
+// G-2a: Drain/verify idle GPU and enter GMU Slumber (caller holds gCp.lock). Work that still runs gets waitMs to end.
+static bool enterSlumberLocked(uint32_t waitMs)
 {
     if (!gCp.ready || !gCp.gpu || !gCp.gmuCore)
         return false;
@@ -1579,9 +1579,11 @@ static bool enterSlumberLocked(bool forceWaitIdle)
         return true;
 
     if (ringBusyLocked()) {
-        if (!forceWaitIdle)
+        if (!waitMs)
             return false;
-        for (unsigned i = 0; i < 500u && ringBusyLocked(); i++) {
+        uint64_t end = 0;
+        clock_interval_to_deadline(waitMs, kMillisecondScale, &end);
+        while (ringBusyLocked() && mach_absolute_time() < end) {
             if (gCp.preemptReady && !gCp.preempt.dead)
                 servicePreemptLocked();
             IOLockUnlock(gCp.lock);
@@ -1591,7 +1593,7 @@ static bool enterSlumberLocked(bool forceWaitIdle)
                 return true;
         }
         if (ringBusyLocked()) {
-            IOLog("[x1e-gpu] Slumber entry aborted: GPU ring still busy after 500ms drain\n");
+            IOLog("[x1e-gpu] Slumber entry aborted: GPU ring still busy after %u ms\n", waitMs);
             return false;
         }
     }
@@ -1604,7 +1606,7 @@ static bool enterSlumberLocked(bool forceWaitIdle)
             return false;
         }
         // Wait briefly for in-flight hardware execution to reach idle
-        if (forceWaitIdle) {
+        if (waitMs) {
             for (unsigned i = 0; i < 200u && (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u); i++)
                 IODelay(100);
         } else if (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u) {
@@ -2379,15 +2381,11 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         return kIOReturnBadArgument;
 
     IOLockLock(gCp.lock);
-    for (unsigned i = 0; i < 20u && __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE); i++) {
-        IOLockUnlock(gCp.lock);
-        IOSleep(5);
-        IOLockLock(gCp.lock);
-    }
-    if (__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE)) {
-        IOLockUnlock(gCp.lock);
-        return kIOReturnNotReady;
-    }
+again:
+    // Work that comes while the system goes to sleep waits for the wake, as the program that sent it does. Refused, it
+    // would count as failed: the graphics library does not ask twice.
+    while (__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE))
+        IOLockSleep(gCp.lock, const_cast<bool *>(&gCp.systemSleepBlocked), THREAD_UNINT);
     if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE)) {
         if (!wakeFromSlumberLocked()) {
             IOLockUnlock(gCp.lock);
@@ -2429,10 +2427,8 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         if (__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) != epoch ||
-            usePreempt != (gCp.preemptReady && !gCp.preempt.dead)) {
-            IOLockUnlock(gCp.lock);
-            return kIOReturnNotReady;
-        }
+            usePreempt != (gCp.preemptReady && !gCp.preempt.dead))
+            goto again;     // nothing is in the ring yet
     }
 
     const uint64_t mIova = (r == 0u) ? kIovaMemptrs0 : kIovaMemptrs1;
@@ -3038,7 +3034,7 @@ bool x1eGpuTryEnterSlumber(bool forceWaitIdle)
         return false;
     x1eGpuFlushPendingTlb();
     IOLockLock(gCp.lock);
-    bool ok = enterSlumberLocked(forceWaitIdle);
+    bool ok = enterSlumberLocked(forceWaitIdle ? 500u : 0u);
     IOLockUnlock(gCp.lock);
     return ok;
 }
@@ -3072,7 +3068,10 @@ void x1eGpuPrepareForSystemSleep()
     x1eGpuFlushPendingTlb();
     IOLockLock(gCp.lock);
     __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
-    bool ok = enterSlumberLocked(true);
+    bool ok = enterSlumberLocked(10000u);
+    // It would stay powered through the sleep, and wake the whole machine in the end.
+    if (!ok && ringBusyLocked() && gCp.recoverEnabled && recoverHungGpuLocked("no end before system sleep"))
+        ok = enterSlumberLocked(500u);
     IOLockUnlock(gCp.lock);
     IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d gxPowered=%d\n",
           ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
@@ -3084,6 +3083,7 @@ void x1eGpuResumeFromSystemSleep()
         IOLockLock(gCp.lock);
         bool ok = wakeFromSlumberLocked();
         __atomic_store_n(&gCp.systemSleepBlocked, false, __ATOMIC_RELEASE);
+        IOLockWakeup(gCp.lock, const_cast<bool *>(&gCp.systemSleepBlocked), false);
         IOLockUnlock(gCp.lock);
         IOLog("[x1e-gpu] ResumeFromSystemSleep -> wake=%d gxPowered=%d\n",
               ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
