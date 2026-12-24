@@ -59,8 +59,6 @@ struct X1EPlatformShared {
     volatile uint32_t gpuGovernorIdle; // set while the GPU governor waits on it with the GPU asleep, input and work wake it
     volatile uint32_t videoMpps;       // million pixels a second through the video block, ~0 before the first measurement
     volatile uint64_t videoFrameAbs;   // its last frame or opened session
-    volatile uint32_t usbSocketsParked; // USB-C sockets without a device whose SuperSpeed PHY is stopped, bit per connector
-    void (*volatile usbSocketHoldFn)(uint32_t connector, uint32_t step); // 1 clocks on and held, 2 PHY runs, 0 parked again
     void (*volatile loaderBusFn)(bool on); // keeps the crypto engine's way to memory open, see X1EPasBus.h
 };
 

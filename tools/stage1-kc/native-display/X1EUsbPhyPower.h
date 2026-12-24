@@ -11,7 +11,7 @@ constexpr unsigned kPartnerDfp = 1; // UCSI connector partner type: the other si
 
 struct Port {
     x1e_adsp_pas::Window regs{};
-    bool off = false, bad = false, held = false;
+    bool off = false, bad = false;
 };
 static Port gPorts[x1e_typec_dp::kPortCount];
 static int gEnabled = -1;
@@ -25,17 +25,6 @@ static bool needed(const x1e_batt::UcsiSession &ucsi, unsigned port)
     const auto *pan = x1eTypecState();
     if (pan && pan->ports[port].valid && pan->ports[port].mux >= 2u) return true;
     return ucsi.conn[port].connected && ucsi.conn[port].partnerType != kPartnerDfp;
-}
-
-// The USB driver rests the controller of a parked socket and stops its clocks. Hold them before touching the PHY again.
-static void clocks(unsigned index, bool on)
-{
-    X1EPlatformShared *shared = x1ePlatformShared();
-    if (!shared) return;
-    auto hold = __atomic_load_n(&shared->usbSocketHoldFn, __ATOMIC_ACQUIRE);
-    if (hold && gPorts[index].held != on) { hold(index, on); gPorts[index].held = on; }
-    if (on) __atomic_fetch_and(&shared->usbSocketsParked, ~(1u << index), __ATOMIC_ACQ_REL);
-    else __atomic_fetch_or(&shared->usbSocketsParked, 1u << index, __ATOMIC_ACQ_REL);
 }
 
 static void set(unsigned index, bool on)
@@ -53,21 +42,15 @@ static void set(unsigned index, bool on)
         wr(kPower, rd(kPower) & ~1u);
     } else {
         if (x1e_typec_dp::gRetimerPower) x1e_typec_dp::gRetimerPower(index, true);
-        clocks(index, true);
         wr(kPower, rd(kPower) | 1u);
         wr(kReset, rd(kReset) & ~1u);
         wr(kStart, rd(kStart) | kSerdesAndPcs);
         unsigned waited = 0;
         while ((rd(kStatus) & kNotReady) && waited < 10000u) { IODelay(20); waited += 20u; }
         if (rd(kStatus) & kNotReady) port.bad = true;
-        // The controller needs the clock of the PHY for its reset, so it wakes last.
-        if (port.held) __atomic_load_n(&x1ePlatformShared()->usbSocketHoldFn, __ATOMIC_ACQUIRE)(index, 2);
     }
     port.off = !on;
-    if (!on) {
-        clocks(index, false);
-        if (x1e_typec_dp::gRetimerPower) x1e_typec_dp::gRetimerPower(index, false);
-    }
+    if (!on && x1e_typec_dp::gRetimerPower) x1e_typec_dp::gRetimerPower(index, false);
     IOLog("[x1e-power] USB-C %u SuperSpeed PHY %s%s\n", index, on ? "on" : "off", port.bad ? ", not ready" : "");
 }
 

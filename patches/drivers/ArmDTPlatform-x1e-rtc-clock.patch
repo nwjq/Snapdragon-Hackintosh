@@ -8,11 +8,7 @@
  #include <IOKit/IOMemoryDescriptor.h>
  #include <IOKit/IOTimerEventSource.h>
  #include <IOKit/IOWorkLoop.h>
-@@ -43,12 +44,13 @@
-   OSDeclareDefaultStructors (ArmDTPlatform)
- public:
-   bool configure (IOService *provider) override;
--  void PMRegisterDevice (IOService *nub, IOService *device) override;
+@@ -47,8 +48,10 @@
    const char *deleteList (void) override;
    const char *excludeList (void) override;
    long getGMTTimeOfDay (void) override;
@@ -24,20 +20,12 @@
    IOMemoryMap *fBatteryMap = nullptr;
    DroidVMGoldfishBattery *fBattery = nullptr;
    bool hasNVRAMProxy (IOService *provider);
-@@ -308,16 +310,30 @@
-   return "()";
- }
- 
--void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)
--{
--  // Preserve the bus power hierarchy so a USB port keeps its controller powered.
--  for (IOService *parent = nub; parent != nullptr; parent = parent->getProvider ()) {
--    if (parent != device && parent->inPlane (gIOPowerPlane)) {
--      parent->addPowerChild (device);
--      return;
--    }
--  }
--  IODTPlatformExpert::PMRegisterDevice (nub, device);
+@@ -318,8 +321,34 @@
+     }
+   }
+   IODTPlatformExpert::PMRegisterDevice (nub, device);
++}
++
 +long ArmDTPlatform::getGMTTimeOfDay (void)
 +{
 +  uint64_t now = mach_absolute_time ();
@@ -54,18 +42,20 @@
 +  uint64_t ns = 0;
 +  absolutetime_to_nanoseconds (now - fClockBaseAbs, &ns);
 +  return fClockBaseSecs + static_cast<long> (ns / 1000000000ULL);
-+}
-+
+ }
+ 
 +void ArmDTPlatform::setGMTTimeOfDay (long secs)
 +{
 +  if (secs > 1577836800L) { // ignore bogus pre-2020 resets
 +    fClockBaseSecs = secs;
 +    fClockBaseAbs = mach_absolute_time ();
 +  }
- }
- 
++}
++
  bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
-@@ -364,13 +380,8 @@
+ {
+   IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);
+@@ -364,13 +393,8 @@
        nub->release ();
        continue;
      }
@@ -80,12 +70,10 @@
                 memcmp (compatible->getBytesNoCopy (), "google,goldfish-battery", sizeof ("google,goldfish-battery")) == 0) {
        nub->getResources ();
        if (fBatteryMap == nullptr) {
-@@ -384,15 +395,6 @@
-   iterator->release ();
-   armdt_platform_device_count = count;
+@@ -386,15 +410,6 @@
    return true;
--}
--
+ }
+ 
 -long ArmDTPlatform::getGMTTimeOfDay (void)
 -{
 -  if (fRTC == nullptr) { return IODTPlatformExpert::getGMTTimeOfDay (); }
@@ -93,6 +81,8 @@
 -  const uintptr_t address = fRTC->getVirtualAddress ();
 -  __asm__ volatile ("ldr %w0, [%1]" : "=r" (seconds) : "r" (address) : "memory");
 -  return seconds;
- }
-
+-}
+-
  static bool dtCompatibleMatches (IOService *provider, const char *needle)
+ {
+   if (provider == nullptr || needle == nullptr) {
