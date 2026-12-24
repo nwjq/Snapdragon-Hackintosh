@@ -267,7 +267,7 @@ sudo tools/deploy-esp.sh
 - **Metal 着色器 / Clang PCM 缓存排错**：沙盒浏览器会将编译后的 MSL/IR3 着色器持久化到 `<应用缓存>/com.apple.metal/x1e-nmv2-v1/`，并只读复用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查缓存问题，可设置 `NATIVE_METAL_DISABLE_RO_PCM=1` 关闭只读共享 PCM，或设置 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 禁用磁盘着色器缓存。
 
 - **macOS 卡住或黑屏**：长按电源键关机，再开机就会按原来的 BootOrder 回到 Windows 或 Linux。
-- **查看上一次启动的内核日志**：macOS 的驱动会把日志写到 iSC 分区尾部的 512 KiB 环形缓冲区。回到 Linux 后执行：
+- **查看上一次启动的内核日志**：macOS 的驱动会把日志写到 iSC 分区尾部，两次开机轮流用两个 512 KiB 的环形缓冲区。回到 Linux 后执行下面的命令，最近一次的日志写到输出文件，再前一次的写到同名的 `.previous` 文件。死机后又开过机的，看后者：
 
 ```bash
 sudo tools/fetch-xnu-log.sh

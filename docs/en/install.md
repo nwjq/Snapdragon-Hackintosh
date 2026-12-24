@@ -279,7 +279,7 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 - **Metal shader or Clang PCM cache troubleshooting**: sandboxed browsers store compiled MSL/IR3 shaders inside `<app cache>/com.apple.metal/x1e-nmv2-v1/` and reuse `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` read-only. Set `NATIVE_METAL_DISABLE_RO_PCM=1` to bypass the shared read-only PCM cache or `NATIVE_METAL_DISABLE_DISK_CACHE=1` to disable persistent shader caching for diagnostics.
 
 - **macOS hangs or the screen stays black**: hold the power button to switch off. The next power-on follows your normal BootOrder back to Windows or Linux.
-- **Read the kernel log from the last boot**: the macOS drivers write their log into a 512 KiB ring at the end of the iSC partition. From Linux:
+- **Read the kernel log from the last boot**: the macOS drivers write their log to the end of the iSC partition, into two 512 KiB rings that boots take turns with. From Linux, run the command below. It writes the latest log to the output file and the one before to the same name with `.previous`, which is the one to read if you booted again after a hang:
 
 ```bash
 sudo tools/fetch-xnu-log.sh

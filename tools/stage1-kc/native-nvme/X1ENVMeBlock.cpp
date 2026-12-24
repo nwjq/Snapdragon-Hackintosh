@@ -250,6 +250,8 @@ private:
     uint8_t *klog_page_ = nullptr;
     uint32_t klog_seq_ = 0;
     uint32_t klog_last_pos_ = 0;
+    uint32_t klog_boot_ = 0;
+    uint64_t klog_lba_ = 0;
     bool klog_ready_ = false;
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
@@ -283,7 +285,7 @@ X1ENVMeBlock *X1ENVMeBlock::s_instance_ = nullptr;
 #endif
 
 namespace {
-constexpr uint64_t kLogRingFirstLba = X1E_NVME_LOG_RING_LBA;  // last 1 MiB of the iSC partition (tail slack after the 500 MiB container)
+constexpr uint64_t kLogRingFirstLba = X1E_NVME_LOG_RING_LBA;  // last 1 MiB of the iSC partition (tail slack after the 500 MiB container), two rings
 constexpr uint32_t kLogRingTotalBytes = 512 * 1024;   // 1024 LBAs = 512 KiB
 constexpr uint32_t kLogRingHdrBytes = 64;
 constexpr uint32_t kLogRingBodyCap = kLogRingTotalBytes - kLogRingHdrBytes;
@@ -313,6 +315,26 @@ X1ENVMeBlock::setup_klog_ring()
             memcpy(klog_page_ + kLogRingHdrBytes, x1e_klog_early, copy_n);
         }
     }
+    // Boots take turns with two rings: the log of one that hung can still be read in the next.
+    constexpr uint64_t ringBlocks = kLogRingTotalBytes / 512;
+    klog_lba_ = kLogRingFirstLba;
+    if (is_write_allowed(kLogRingFirstLba + ringBlocks, ringBlocks)) {
+        IOLockLock(io_lock_);
+        for (unsigned i = 0; i < 2u; i++) {
+            const uint8_t *hdr = static_cast<const uint8_t *>(bounce_.va);
+            if (rw_blocks_locked(false, kLogRingFirstLba + i * ringBlocks, 1) != 0 || memcmp(hdr, "X1ELOG01", 8) != 0) {
+                continue;
+            }
+            const uint32_t boot = OSReadLittleInt32(hdr, 24);
+            if (boot >= klog_boot_) {
+                klog_boot_ = boot;
+                klog_lba_ = kLogRingFirstLba + (1u - i) * ringBlocks;
+            }
+        }
+        IOLockUnlock(io_lock_);
+    }
+    klog_boot_++;
+
     x1e_klog_buf = reinterpret_cast<char *>(klog_page_ + kLogRingHdrBytes);
     x1e_klog_cap = kLogRingBodyCap;
     x1e_klog_pos = copy_n;
@@ -351,6 +373,7 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     OSWriteLittleInt32(klog_page_, 12, cur_pos);
     OSWriteLittleInt32(klog_page_, 16, kLogRingBodyCap);
     OSWriteLittleInt32(klog_page_, 20, cur_pos > kLogRingBodyCap ? 1u : 0u);
+    OSWriteLittleInt32(klog_page_, 24, klog_boot_);
 
     // The header, then what was logged since the last time, with some overlap for a line that was still being copied.
     const uint32_t old_pos = klog_last_pos_ > 512 ? klog_last_pos_ - 512 : 0, added = cur_pos - old_pos;
@@ -384,7 +407,7 @@ X1ENVMeBlock::write_klog(uint32_t begin, uint32_t end)
     while (begin < end) {
         const uint32_t bytes = end - begin < kBounceBytes ? end - begin : (uint32_t)kBounceBytes;
         memcpy(bounce_.va, klog_page_ + begin, bytes);
-        if (rw_blocks_locked(true, kLogRingFirstLba + begin / block_size_, bytes / (uint32_t)block_size_) != 0) {
+        if (rw_blocks_locked(true, klog_lba_ + begin / block_size_, bytes / (uint32_t)block_size_) != 0) {
             return false;
         }
         begin += bytes;
