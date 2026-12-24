@@ -543,8 +543,9 @@ public:
         const uint64_t bpr       = x1e_vtpv::x1eVtSurfBytesPerRow(surf);
 
         IOReturn rc = kIOReturnBadArgument;
+        // kMapWhole can only map memory that is wired
         if (md && allocSize > 0u && allocSize <= dstCap && nPlanes <= 4u &&
-            baseOff <= md->getLength() && allocSize <= md->getLength() - baseOff) {
+            baseOff <= md->getLength() && allocSize <= md->getLength() - baseOff && md->prepare() == kIOReturnSuccess) {
             IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, x1e_vtpv::kMapWhole | kIOMapReadOnly, baseOff, allocSize);
             if (map && map->getLength() >= allocSize) {
                 memcpy(dstBuf, reinterpret_cast<const void *>(map->getVirtualAddress()), allocSize);
@@ -566,6 +567,7 @@ public:
                 rc = kIOReturnSuccess;
             }
             OSSafeReleaseNULL(map);
+            md->complete();
         }
         found->release();
         return rc;
