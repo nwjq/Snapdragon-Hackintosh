@@ -178,6 +178,7 @@ constexpr uint32_t supplyOn = 0x3c3, supplyOff = 0x001; // driven high, or input
 struct Panel {
     // One internal panel. Static, as the display class is at its size limit.
     inline static Sleep session;
+    inline static unsigned logged = 0;
     inline static IOMemoryMap *map = nullptr, *supply = nullptr, *hpd = nullptr;
 
     static IOMemoryMap *open(uint64_t address, uint64_t size)
@@ -255,6 +256,9 @@ struct Panel {
         IOLockLock(lock);
         bool ok = sleep ? session.suspend(io) : session.wake(io);
         IOLockUnlock(lock);
+        if (session.errors != logged)
+            IOLog("[x1e-dpu] panel %s failed at stage %u, %u since boot. It keeps its power from now on\n",
+                  sleep ? "sleep" : "wake", session.stage, logged = session.errors);
         if (!session.off) OSSafeReleaseNULL(map);
         char info[230];
         snprintf(info, sizeof(info), "off=%u ok=%u entries=%u exits=%u errors=%u power=%#x link=%#x lanes=%#x "
