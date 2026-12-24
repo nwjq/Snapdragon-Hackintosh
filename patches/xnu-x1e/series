@@ -59,3 +59,4 @@
 0059-x1e-shared-region-interrupted-read.patch
 0060-x1e-user-timebase.patch
 0061-x1e-idle-c4-first.patch
+0062-x1e-sleep-quiet-irqs.patch

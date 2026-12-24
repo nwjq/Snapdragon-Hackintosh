@@ -1,0 +1,138 @@
+Subject: [PATCH] x1e: SSD and Bluetooth no longer end a sleep, and a core that stays on no longer resets the machine
+
+Only the Wi-Fi interrupt was held back while the system sleeps. Bluetooth
+traffic nearby (838) ended two of five sleeps, after 0.1 and 5.3 seconds. The
+SSD (805) raises a level interrupt at the end of a write as well, and the
+threads that serve either cannot run then. That one was found by reading, no
+sleep was seen to end because of it. All three lines are held back now and
+served after the wake. A Bluetooth keyboard can therefore not wake the machine.
+
+When a core did not confirm its power-off, the cores that were already off came
+back and asked for C4 right after their start. That resets the machine, see
+0061. They now get 100 ms first. One such failure also left every later sleep
+until the next boot without its deepest state. It now takes three in a row.
+
+Tested on the SFA14-11 with failures injected at the seventh core: no reset,
+the next sleep tries again, the fourth one does not.
+---
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -67,9 +67,8 @@
+ #define X1E_INTID_VTIMER      27u
+ #define X1E_GICD_PHYS         0x17000000ULL
+ #define X1E_WIFI_INTID        173u /* PCIe4 iMSI, SPI 141 */
+-#define X1E_WIFI_MASK         (1u << (X1E_WIFI_INTID % 32u))
+-#define X1E_WIFI_SET          (0x100u / 4u + X1E_WIFI_INTID / 32u)
+-#define X1E_WIFI_CLEAR        (0x180u / 4u + X1E_WIFI_INTID / 32u)
++#define X1E_SSD_INTID         805u /* PCIe6a iMSI, SPI 773 */
++#define X1E_BT_INTID          838u /* UART14 to the Bluetooth controller */
+ #define X1E_INTID_SPI_IPI     1008u
+ 
+ #define X1E_TLMM_GPIO92_PHYS  0x0F15C000ULL /* Lid switch (active-low: 1=open, 0=closed) */
+@@ -641,6 +640,7 @@
+ static uint32_t acer_off_mask;          /* the same, kept for the last sleep */
+ static uint32_t acer_off_ms, acer_on_ms;
+ static uint32_t acer_off_enabled = 1u;
++static uint32_t acer_off_fails; /* in a row */
+ static int acer_system_rc;
+ 
+ static int32_t
+@@ -703,9 +703,15 @@
+ 	if (!acer_offline) {
+ 		armcpu_sleep_end();
+ 	} else if (!ok) {
+-		printf("[x1e-sleep] core refused to power off (off=%#x), parking instead\n", acer_offline);
+-		acer_off_enabled = 0;
++		/* Once may be chance. From the third time in a row on it is left alone. */
++		acer_off_enabled = ++acer_off_fails < 3u;
++		printf("[x1e-sleep] core refused to power off (off=%#x), parking instead, %u in a row\n",
++		    acer_offline, acer_off_fails);
+ 		acer_cores_up();
++		/* A core that asks for a deep state right after its start resets the machine, see x1e_idle_started(). */
++		delay(100000);
++	} else {
++		acer_off_fails = 0;
+ 	}
+ 	acer_off_mask = acer_offline;
+ 	acer_off_ms = (uint32_t)((x1e_cntvct() - start) * 1000u / __builtin_arm_rsr64("CNTFRQ_EL0"));
+@@ -1152,8 +1158,49 @@
+ 		} else if (id < 1020u && !x1e_intid_is_ipi(id)) {
+ 			x1e_sleep_last_irq = id;
+ 			return X1E_WAKE_IRQ;
++		}
++	}
++}
++
++/*
++ * The radios and the SSD stay on, and the threads that serve their level
++ * interrupts cannot run now. Hold those back: a Bluetooth beacon nearby or the
++ * end of a write must not end the sleep. The devices keep their status, and
++ * what is pending is served right after the wake. Returns which were enabled.
++ */
++static const uint16_t x1e_quiet_irqs[] = { X1E_WIFI_INTID, X1E_SSD_INTID, X1E_BT_INTID };
++
++static uint32_t
++x1e_quiet_irqs_hold(void)
++{
++	uint32_t held = 0u;
++
++	for (unsigned i = 0; x1e_gicd && i < sizeof(x1e_quiet_irqs) / sizeof(x1e_quiet_irqs[0]); i++) {
++		const uint32_t word = x1e_quiet_irqs[i] / 32u, bit = 1u << (x1e_quiet_irqs[i] % 32u);
++		if (x1e_gicd[0x100u / 4u + word] & bit) {
++			x1e_gicd[0x180u / 4u + word] = bit;
++			held |= 1u << i;
++		}
++	}
++	if (held) {
++		__builtin_arm_dsb(DSB_SY);
++		/* GICD_CTLR.RWP tracks completion of disable writes. */
++		for (unsigned i = 0; i < 10000u && (x1e_gicd[0] & (1u << 31)); i++) {
++			__asm__ volatile("yield");
++		}
++	}
++	return held;
++}
++
++static void
++x1e_quiet_irqs_release(uint32_t held)
++{
++	for (unsigned i = 0; held >> i; i++) {
++		if (held & (1u << i)) {
++			x1e_gicd[0x100u / 4u + x1e_quiet_irqs[i] / 32u] = 1u << (x1e_quiet_irqs[i] % 32u);
+ 		}
+ 	}
++	__builtin_arm_dsb(DSB_SY);
+ }
+ 
+ int
+@@ -1273,17 +1320,7 @@
+ 
+ 	/* 3. Low-power poll loop on boot CPU */
+ 	bool ipi = false;
+-	/* The Acer keeps PCIe4 live. Defer its level IRQ until the Wi-Fi
+-	 * worker can run, leaving MSI status and the pending bit intact. */
+-	bool wifi_irq = x1e_gicd && (x1e_gicd[X1E_WIFI_SET] & X1E_WIFI_MASK);
+-	if (wifi_irq) {
+-		x1e_gicd[X1E_WIFI_CLEAR] = X1E_WIFI_MASK;
+-		__builtin_arm_dsb(DSB_SY);
+-		/* GICD_CTLR.RWP tracks completion of disable writes. */
+-		for (unsigned i = 0; i < 10000u && (x1e_gicd[0] & (1u << 31)); i++) {
+-			__asm__ volatile("yield");
+-		}
+-	}
++	const uint32_t quiet_irqs = x1e_quiet_irqs_hold();
+ 	if (rpmh_mask != 0u) {
+ 		x1e_rpmh_before(rpmh_mask, acer_offline != 0u && want == 0u);
+ 	}
+@@ -1298,10 +1335,7 @@
+ 		acer_pon_line = 2;
+ 	}
+ 	acer_pon_irq_restore();
+-	if (wifi_irq) {
+-		x1e_gicd[X1E_WIFI_SET] = X1E_WIFI_MASK;
+-		__builtin_arm_dsb(DSB_SY);
+-	}
++	x1e_quiet_irqs_release(quiet_irqs);
+ 	const uint64_t cnt1 = x1e_cntvct();
+ 
+ 	/* 4. Rewind mach_absolute_time() so sleep is not billed as active uptime */
