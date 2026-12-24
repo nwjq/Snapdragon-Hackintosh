@@ -9,6 +9,7 @@ static QcomRpmhResource gSh0, gMc0;
 static struct Unit { uint32_t unit, width; } gUnit[2];
 static int gState; // 0 not looked up, 1 usable, -1 missing
 static uint32_t gFixedMhz, gVotedMhz, gEpoch, gVotes, gFailed;
+static uint64_t gRetryAt; // the last vote got no answer, so the memory may still run at another clock
 
 static bool lookup()
 {
@@ -54,7 +55,7 @@ static void set(uint32_t mhz)
     X1ERpmhLockGuard guard(0);
     if (!guard.locked) return;
     const uint32_t epoch = __atomic_load_n(&guard.shared->memoryVoteEpoch, __ATOMIC_ACQUIRE);
-    if (mhz == gVotedMhz && epoch == gEpoch) return;
+    if (gRetryAt ? mach_absolute_time() < gRetryAt : mhz == gVotedMhz && epoch == gEpoch) return;
     const uint32_t addrs[2] = { gSh0.address, gMc0.address }, vals[2] = { encode(mhz, 0u), encode(mhz, 1u) };
     const QcomRscLayout layout = qcom_rsc_layout(gRscW.rd32(0));
     constexpr unsigned kTcs = 1u;
@@ -73,7 +74,12 @@ static void set(uint32_t mhz)
     const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16u);
     for (unsigned i = 0; i < m; ++i) gRscW.wr32(kRscTcsOff + writes[i].offset, writes[i].value);
     ++gVotes;
-    if (!done) ++gFailed;
+    if (!done) {
+        if (++gFailed <= 20u) IOLog("[x1e-power] no answer to the vote for %u MHz of memory clock, %u of %u\n", mhz, gFailed, gVotes);
+        clock_interval_to_deadline(100, NSEC_PER_MSEC, &gRetryAt);
+    } else {
+        gRetryAt = 0;
+    }
     gVotedMhz = mhz;
     gEpoch = epoch;
 }
