@@ -87,6 +87,7 @@ static constexpr uint32_t kGmu2HostIntrClr        = 0x1F991u;
 static constexpr uint32_t kGmu2HostIntrInfo       = 0x1F992u;
 static constexpr uint32_t kGmu2HostIntrMask       = 0x1F993u;
 static constexpr uint32_t kHost2GmuIntrSet        = 0x1F994u;
+static constexpr uint32_t kHost2GmuIntrClr        = 0x1F995u;
 static constexpr uint32_t kGmuGeneral8            = 0x1F9CDu;
 static constexpr uint32_t kGmuGeneral9            = 0x1F9CEu;
 static constexpr uint32_t kGmuGeneral10           = 0x1F9CFu;
@@ -99,6 +100,7 @@ static constexpr uint32_t kGmuRbbmIntUnmaskedStat = 0x23B0Cu; // byte 0x8EC30
 static constexpr uint32_t kGmuAoGpuCxBusyMask     = 0x23B0Eu;
 static constexpr uint32_t kGmuAhbFenceCtrl        = 0x23B10u; // byte 0x8EC40
 static constexpr uint32_t kGmuAhbFenceRange0      = 0x23B11u;
+static constexpr uint32_t kGmuAhbFenceStatusClr   = 0x23B14u;
 
 // RSCC register dword offsets (relative to 0x03d50000)
 static constexpr uint32_t kRsccStatus0Drv0        = 0x0004u;
@@ -110,6 +112,9 @@ static constexpr uint32_t kRsccHiddenTcsAddr0     = 0x000Du;
 static constexpr uint32_t kRsccHiddenTcsData0     = 0x000Eu;
 static constexpr uint32_t kRsccOverrideStartAddr  = 0x0100u;
 static constexpr uint32_t kRsccSeqBusyDrv0        = 0x0101u; // byte 0x0404
+static constexpr uint32_t kRsccTcs0StatusA740     = 0x034Au; // bit 0: nothing on its way
+static constexpr uint32_t kRsccTcsStride          = 0x00A8u;
+static constexpr uint32_t kRsccNumTcs             = 10u;
 static constexpr uint32_t kRsccSeqMem0A740        = 0x0154u;
 
 // PDC register dword offsets (relative to 0x0b280000)
@@ -385,6 +390,7 @@ struct GmuBringupState {
     GmuBuf icache, dummy, debug, log, hfi;
     uint32_t hfiSeq = 0;
     IOLock *hfiLock = nullptr;
+    uint32_t hfiTimeouts = 0;   // messages in a row without any answer
     bool hfiReady = false;
     bool oobGpuSetHeld = false;
     bool tablesCached = false;
@@ -610,6 +616,7 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
             __asm__ volatile("dsb sy" ::: "memory");
 
             if (rId != 100u /* HFI_F2H_MSG_ERROR */ && retHdr == hdrWord) {
+                gGmu.hfiTimeouts = 0;
                 gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 1u);
                 if (verbose || errCode != 0) {
                     IOLog("[x1e-gpu] HFI[%s] ACK ok (id=%u seq=%u err=%#x time=%u00us)\n",
@@ -632,6 +639,7 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
           qCmd->read_index, qCmd->write_index,
           qRsp->read_index, qRsp->write_index,
           qDbg->read_index, qDbg->write_index);
+    ++gGmu.hfiTimeouts;
     if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
     return false;
 }
@@ -684,6 +692,8 @@ static bool bootGmuCm3AndHfi(bool reloadFirmware, bool verbose)
     gmuWr(gGmu.gmuCore.va, kGmu2HostIntrMask, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmuAoHostIntrClr, 0xFFFFFFFFu);
     gmuWr(gGmu.gmuCore.va, kGmuAoHostIntrMask, 0xFFFFFFFFu);
+    // A request that the last run never took up makes the firmware fault as soon as it starts.
+    gmuWr(gGmu.gmuCore.va, kHost2GmuIntrClr, 0xFFFFFFFFu);
 
     // FAL10 veto + TCM retention
     gmuWr(gGmu.gmuCore.va, kGmuCxFalNextIntf, 1u);
@@ -1627,6 +1637,12 @@ static void gpuDcvsThread(void *, wait_result_t)
                           want, kGpuOpps[want].khz / 1000u, nextOc);
                     consecutiveFails = 0;
                 } else if (++consecutiveFails >= 3u) {
+                    if (gGmu.hfiTimeouts >= 3u && x1eGpuRecoverSilentGmu()) {
+                        consecutiveFails = 0;
+                        lastBusy = readGmuBusyTicks();
+                        cur = __atomic_load_n(&gGmu.curOpp, __ATOMIC_ACQUIRE);
+                        continue;
+                    }
                     IOLog("[x1e-gpu] DCVS paused after 3 consecutive HFI vote failures (holding OPP=%u %u MHz)\n",
                           cur, kGpuOpps[cur].khz / 1000u);
                     __atomic_store_n(&gGmu.dcvsEnabled, false, __ATOMIC_RELEASE);
@@ -1847,6 +1863,36 @@ bool x1eGmuIsGxPowered()
         return false;
     uint32_t gdscr = rd32(gGmu.gpuccVa, kCcGxGdscr);
     return (gdscr != 0xFFFFFFFFu) && ((gdscr & 0x80000000u) != 0u);
+}
+
+void x1eGmuHalt()
+{
+    if (gGmu.hfiLock) IOLockLock(gGmu.hfiLock); // a message on its way gets its answer or gives up
+    gGmu.hfiReady = false;
+    if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
+    gGmu.oobGpuSetHeld = false;
+    // Its votes have to be through, and a closed fence swallows what is written to GX.
+    for (uint32_t tcs = 0; tcs < kRsccNumTcs; ++tcs)
+        for (unsigned us = 0; us < 1000u && !(rd32(gGmu.rscc.va, (kRsccTcs0StatusA740 + tcs * kRsccTcsStride) * 4u) & 1u); us += 10u)
+            IODelay(10);
+    gmuWr(gGmu.gmuCore.va, kGmuAhbFenceStatusClr, 7u);
+    gmuWr(gGmu.gmuCore.va, kGmuAhbFenceCtrl, 0u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    gmuWr(gGmu.gmuCore.va, kGmuCm3SysReset, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool x1eGmuCutPower()
+{
+    wr32(gGmu.gpuccVa, kCcGxGdscr, rd32(gGmu.gpuccVa, kCcGxGdscr) | 1u);
+    for (unsigned us = 0; us < 10000u && x1eGmuIsGxPowered(); us += 10u) IODelay(10);
+    const bool off = !x1eGmuIsGxPowered();
+    if (!off) IOLog("[x1e-gpu] GX does not go off, GX_GDSCR=%#x\n", rd32(gGmu.gpuccVa, kCcGxGdscr));
+    (void)gpuRscSleep();
+    wr32(gGmu.cxMisc.va, kCxMiscTcmRetCntl * 4u, 0u); // the wake loads the firmware again
+    __atomic_store_n(&gGmu.curOpp, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGmu.curBwIdx, 0u, __ATOMIC_RELEASE);
+    return off;
 }
 
 void x1eGmuPreSystemSleep()

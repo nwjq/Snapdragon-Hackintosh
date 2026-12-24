@@ -41,6 +41,9 @@ uint32_t x1eGmuGetCurMHz();
 bool     x1eGmuPowerDownToSlumber();
 bool     x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback = nullptr);
 bool     x1eGmuIsGxPowered();
+// After a hang, instead of x1eGmuPowerDownToSlumber: stop the firmware, with GX left as it is, then take the power away.
+void     x1eGmuHalt();
+bool     x1eGmuCutPower();
 void     x1eGmuPreSystemSleep();
 void     x1eGmuPostSystemWake();
 

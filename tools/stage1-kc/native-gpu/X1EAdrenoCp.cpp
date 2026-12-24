@@ -1141,8 +1141,7 @@ static void attachGpuIrq(volatile uint32_t *gpuVa)
 
 static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
                                        volatile uint32_t *smmuVa,
-                                       volatile uint32_t *gmuCoreVa,
-                                       bool isRecovery)
+                                       volatile uint32_t *gmuCoreVa)
 {
     // A740 / X1-85 hw_init
     gpuWr(gpuVa, kRegGbifHalt, 0); (void)gpuRd(gpuVa, kRegGbifHalt);
@@ -1166,10 +1165,8 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
         // Activate GPU-side LLCC system cache tagging (SCID=9 = LLCC_GPU) inside GX GPU MMIO.
         gpuWr(gpuVa, kRegGbifScacheCntl1, kGbifScacheCntl1Scid9);
         gpuWr(gpuVa, kRegGbifScacheCntl0, kGbifScacheCntl0Scid9);
-        if (!isRecovery) {
-            IOLog("[x1e-gpu] LLCC GPU SCID=9 active: GBIF_SCACHE_CNTL0=%#x CNTL1=%#x\n",
-                  gpuRd(gpuVa, kRegGbifScacheCntl0), gpuRd(gpuVa, kRegGbifScacheCntl1));
-        }
+        IOLog("[x1e-gpu] LLCC GPU SCID=9 active: GBIF_SCACHE_CNTL0=%#x CNTL1=%#x\n",
+              gpuRd(gpuVa, kRegGbifScacheCntl0), gpuRd(gpuVa, kRegGbifScacheCntl1));
     } else {
         gpuWr(gpuVa, kRegGbifScacheCntl1, 0u);
         gpuWr(gpuVa, kRegGbifScacheCntl0, 0u);
@@ -1260,11 +1257,11 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
         static_cast<uint32_t>(kIovaPwrup >> 32),
         1u << 31,
     };
-    if (!ringSubmitAndWait(gpuVa, smmuVa, cpInit, 10u, isRecovery ? "REC_ME_INIT" : "ME_INIT"))
+    if (!ringSubmitAndWait(gpuVa, smmuVa, cpInit, 10u, "ME_INIT"))
         return false;
 
     // Submit real hardware CP_MEM_WRITE (0x3d) into scratch buffer!
-    const uint32_t magic = isRecovery ? (0x5E9A7501u ^ static_cast<uint32_t>(gCp.recoveries + 1u)) : 0x5E9A7501u;
+    const uint32_t magic = 0x5E9A7501u;
     gCp.scratch.cpu[0] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     uint32_t wrCmd[4] = {
@@ -1273,12 +1270,12 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
         static_cast<uint32_t>(kIovaScratch >> 32),
         magic,
     };
-    if (!ringSubmitAndWait(gpuVa, smmuVa, wrCmd, 4u, isRecovery ? "REC_MEM_WRITE" : "MEM_WRITE"))
+    if (!ringSubmitAndWait(gpuVa, smmuVa, wrCmd, 4u, "MEM_WRITE"))
         return false;
 
     uint32_t got = gCp.scratch.cpu[0];
-    IOLog("[x1e-gpu] *** GPU HARDWARE PM4 EXECUTION (%s): scratch=%#x (expect %#x -> %s) ***\n",
-          isRecovery ? "RECOVERY" : "BOOT", got, magic, (got == magic) ? "MATCH!" : "MISMATCH");
+    IOLog("[x1e-gpu] *** GPU HARDWARE PM4 EXECUTION: scratch=%#x (expect %#x -> %s) ***\n",
+          got, magic, (got == magic) ? "MATCH!" : "MISMATCH");
     return (got == magic);
 }
 
@@ -1317,124 +1314,104 @@ static void startRingSwitchesLocked(volatile uint32_t *gpu, volatile uint32_t *s
     initPreemptPagesLocked();
 }
 
-// G2 Hang Recovery: snapshot GPU/SMMU state, halt GBIF, clear CB0 faults,
-// pulse RBBM_SW_RESET_CMD, re-initialize A740/X1-85 hardware & Ring 0, and
-// wake any waiters blocked on stale fences. Caller must hold gCp.lock.
+static bool wakeFromSlumberLocked();
+
+// The clock of the GPU while it is off, see x1eGpuReadTimestamp().
+static void keepAlwaysOnLocked()
+{
+    gCp.savedAlwaysOnTicks = readAlwaysOnRawLocked();
+    gCp.slumberEnterCntvct = readCntvctEl0();
+}
+
+static void waitBusHalted(uint32_t reg, uint32_t mask)
+{
+    for (unsigned us = 0; us < 50000u && (gpuRd(gCp.gpu, reg) & mask) != mask; us += 10u) IODelay(10);
+}
+
+// Stops everything where it is, so that the power can go.
+static void haltGpuLocked()
+{
+    volatile uint32_t *gpu = gCp.gpu;
+    // The registers of GX answer only with its power on, a read without it resets the machine.
+    const bool powered = x1eGmuIsGxPowered();
+    if (powered) {
+        keepAlwaysOnLocked();
+        gpuWr(gpu, kRegRbbmInt0Mask, 0u);
+        gpuWr(gpu, kRegCpSqeCntl, 0u);
+    }
+    // From here on nobody else looks at them.
+    __atomic_store_n(&gCp.slumbering, true, __ATOMIC_SEQ_CST);
+    x1eGmuHalt();
+    if (gCp.preemptAllocated) gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
+
+    if (powered) {
+        gpuWr(gpu, kRegRbbmGbifHalt, 1u);
+        waitBusHalted(kRegRbbmGbifHaltAck, 1u);
+    }
+    gpuWr(gpu, kRegGbifHalt, 1u);
+    waitBusHalted(kRegGbifHaltAck, 1u);
+    gpuWr(gpu, kRegGbifHalt, 3u);
+    waitBusHalted(kRegGbifHaltAck, 3u);
+    gpuWr(gpu, kRegGbifHalt, 0u); // the GMU starts over this bus, long before the GPU is set up again
+
+    // Lock order: gCp.lock -> gCp.ptLock
+    if (gCp.ptLock) IOLockLock(gCp.ptLock);
+    if (const uint32_t fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u)) {
+        wr32(gCp.smmu, gCp.cb0Off + 0x08u, 1u); // CB0_RESUME: TNR=1 (terminate stalled tx)
+        wr32(gCp.smmu, gCp.cb0Off + 0x58u, fsr);
+    }
+    syncCb0TlbAllLocked();
+    if (gCp.ptLock) IOLockUnlock(gCp.ptLock);
+
+    if (powered) {
+        gpuWr(gpu, kRegRbbmSwResetCmd, 1u);
+        (void)gpuRd(gpu, kRegRbbmSwResetCmd);
+        IODelay(200);
+        gpuWr(gpu, kRegRbbmSwResetCmd, 0u);
+        (void)gpuRd(gpu, kRegRbbmSwResetCmd);
+        IODelay(200);
+    }
+}
+
+// After a hang the GPU goes through a cut of its power and the wake that follows every sleep. Page tables, buffers and
+// queues stay, what was submitted counts as done. Caller must hold gCp.lock.
 static bool recoverHungGpuLocked(const char *reason)
 {
     volatile uint32_t *gpu = gCp.gpu;
     volatile uint32_t *smmu = gCp.smmu;
-    volatile uint32_t *gmuCore = gCp.gmuCore;
-    if (!gpu || !smmu || !gmuCore) return false;
+    if (!gpu || !smmu || !gCp.gmuCore) return false;
 
-    uint32_t fsr = rd32(smmu, gCp.cb0Off + 0x58u);
-    uint64_t far = static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x60u)) |
-                   (static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x64u)) << 32);
-    uint32_t fsynr0 = rd32(smmu, gCp.cb0Off + 0x68u);
-    IOLog("[x1e-gpu] HANG RECOVERY START (reason=%s): seqno=%llu done=%u/%u rptr=%u/%u wptr=%u/%u loaded=%u armed=%u RBBM=%#x STATUS3=%#x INT0=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x\n",
-          reason ? reason : "unknown",
-          static_cast<unsigned long long>(gCp.seqno),
-          gCp.memptrs[0].cpu[1], gCp.preemptAllocated ? gCp.memptrs[1].cpu[1] : 0u,
-          gCp.memptrs[0].cpu[0], gpuRd(gpu, kRegCpRbRptr), gCp.wptr[0],
-          gCp.preemptAllocated ? gCp.wptr[1] : 0u, gCp.preempt.loadedRing, gCp.preempt.armed ? 1u : 0u,
-          gpuRd(gpu, kRegRbbmStatus), gpuRd(gpu, kRegRbbmStatus3),
-          gpuRd(gpu, kRegRbbmInt0Status), gpuRd(gpu, kRegCpHwFault),
-          fsr, static_cast<unsigned long long>(far), fsynr0);
-
-    // 0. Release preemption keepalive before reset
-    if (gCp.preemptAllocated) {
-        gmuWr(gmuCore, kRegGmuPreemptKeepalive, 0u);
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-
-    // 1. Mask RBBM interrupts during reset and halt SQE
-    gpuWr(gpu, kRegRbbmInt0Mask, 0u);
-    gpuWr(gpu, kRegCpSqeCntl, 0u);
-
-    // 2. Halt GBIF pending transactions (GX side + client + arbiter; cf. MIT UniXNU_Adreno740 busHalt)
-    gpuWr(gpu, kRegRbbmGbifHalt, 1u);
-    for (unsigned i = 0; i < 5000u && !(gpuRd(gpu, kRegRbbmGbifHaltAck) & 1u); i++)
-        IODelay(10);
-    gpuWr(gpu, kRegGbifHalt, 1u);
-    for (unsigned i = 0; i < 5000u && !(gpuRd(gpu, kRegGbifHaltAck) & 1u); i++)
-        IODelay(10);
-    gpuWr(gpu, kRegGbifHalt, 3u);
-    for (unsigned i = 0; i < 5000u && ((gpuRd(gpu, kRegGbifHaltAck) & 3u) != 3u); i++)
-        IODelay(10);
-
-    // 3. Clear any stalled / pending GPU SMMU CB0 fault and flush TLB (lock order: gCp.lock -> gCp.ptLock)
-    if (gCp.ptLock)
-        IOLockLock(gCp.ptLock);
-    uint32_t curFsr = rd32(smmu, gCp.cb0Off + 0x58u);
-    if (curFsr) {
-        wr32(smmu, gCp.cb0Off + 0x08u, 1u); // CB0_RESUME: TNR=1 (terminate stalled tx)
-        wr32(smmu, gCp.cb0Off + 0x58u, curFsr);
-    }
-    syncCb0TlbAllLocked();
-    if (gCp.ptLock)
-        IOLockUnlock(gCp.ptLock);
-
-    // 4. Pulse RBBM_SW_RESET_CMD (dword 0x00043)
-    gpuWr(gpu, kRegRbbmSwResetCmd, 1u);
-    (void)gpuRd(gpu, kRegRbbmSwResetCmd);
-    IODelay(200);
-    gpuWr(gpu, kRegRbbmSwResetCmd, 0u);
-    (void)gpuRd(gpu, kRegRbbmSwResetCmd);
-    IODelay(200);
-
-    // 5. Re-initialize A740/X1-85 hardware, Ring 0, SQE, ME_INIT, and MEM_WRITE self-test
-    bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, true);
-
-    // 6. Re-exit secure mode if ZAP was previously authenticated
-    if (ok && gCp.zapLoaded) {
-        uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
-        ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "REC_SET_SECURE_MODE_0");
-    }
-
-    // 7. Clear stale RBBM interrupts and restore mask
-    uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
-    if (stale) gpuWr(gpu, kRegRbbmIntClearCmd, stale);
-    gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
-
-    if (ok) {
-        if (gCp.preemptAllocated) {
-            const uint32_t curSeq = static_cast<uint32_t>(gCp.seqno);
-            for (uint32_t r = 0; r < 2u; r++) {
-                gCp.memptrs[r].cpu[1] = curSeq;
-                gCp.memptrs[r].cpu[3] = curSeq;
-            }
-            startRingSwitchesLocked(gpu, smmu);
-            if (gCp.queueTracker)
-                gCp.queueTracker->reset();
-            if (gCp.statusLock && gCp.dualRing) {
-                IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gCp.statusLock);
-                gCp.dualRing->reset(curSeq);
-                IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
-            }
+    bool ok = false;
+    for (unsigned attempt = 0; attempt < 2u && !ok; ++attempt) {
+        if (!attempt) {
+            auto reg = [gpu, on = x1eGmuIsGxPowered()](uint32_t dw) { return on ? gpuRd(gpu, dw) : 0u; };
+            const uint64_t far = rd32(smmu, gCp.cb0Off + 0x60u) | (static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x64u)) << 32);
+            IOLog("[x1e-gpu] HANG RECOVERY START (reason=%s): seqno=%llu done=%u/%u rptr=%u/%u wptr=%u/%u loaded=%u armed=%u RBBM=%#x STATUS3=%#x INT0=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x\n",
+                  reason ? reason : "unknown",
+                  static_cast<unsigned long long>(gCp.seqno),
+                  gCp.memptrs[0].cpu[1], gCp.preemptAllocated ? gCp.memptrs[1].cpu[1] : 0u,
+                  gCp.memptrs[0].cpu[0], reg(kRegCpRbRptr), gCp.wptr[0],
+                  gCp.preemptAllocated ? gCp.wptr[1] : 0u, gCp.preempt.loadedRing, gCp.preempt.armed ? 1u : 0u,
+                  reg(kRegRbbmStatus), reg(kRegRbbmStatus3), reg(kRegRbbmInt0Status), reg(kRegCpHwFault),
+                  rd32(smmu, gCp.cb0Off + 0x58u), static_cast<unsigned long long>(far), rd32(smmu, gCp.cb0Off + 0x68u));
         }
-        __atomic_add_fetch(&gCp.recoveries, 1ULL, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&gCp.suspends, 1ULL, __ATOMIC_RELAXED);
-        uint32_t ep = __atomic_add_fetch(&gCp.recoveryEpoch, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gCp.poisoned, false, __ATOMIC_RELEASE);
-        updateSharedStatus();
-        __atomic_add_fetch(&gCp.irqEpoch, 1u, __ATOMIC_RELEASE);
-        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gCp.irqEpoch)));
-        IOLog("[x1e-gpu] *** GPU HANG RECOVERY SUCCEEDED (reason=%s, resets=%llu, epoch=%u, RBBM_STATUS3=%#x) ***\n",
-              reason ? reason : "unknown",
-              static_cast<unsigned long long>(gCp.recoveries), ep,
-              gpuRd(gpu, kRegRbbmStatus3));
-        return true;
+        haltGpuLocked();
+        ok = x1eGmuCutPower() && wakeFromSlumberLocked();
     }
 
-    __atomic_add_fetch(&gCp.recoveryFailures, 1ULL, __ATOMIC_RELAXED);
-    __atomic_store_n(&gCp.poisoned, true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(ok ? &gCp.recoveries : &gCp.recoveryFailures, 1ULL, __ATOMIC_RELAXED);
+    if (ok) {
+        __atomic_add_fetch(&gCp.suspends, 1ULL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gCp.recoveryEpoch, 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gCp.poisoned, !ok, __ATOMIC_RELEASE);
     updateSharedStatus();
     __atomic_add_fetch(&gCp.irqEpoch, 1u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gCp.irqEpoch)));
-    IOLog("[x1e-gpu] *** GPU HANG RECOVERY FAILED (reason=%s, failures=%llu) ***\n",
-          reason ? reason : "unknown",
+    IOLog("[x1e-gpu] *** GPU HANG RECOVERY %s (reason=%s, resets=%llu, failures=%llu) ***\n", ok ? "SUCCEEDED" : "FAILED",
+          reason ? reason : "unknown", static_cast<unsigned long long>(gCp.recoveries),
           static_cast<unsigned long long>(gCp.recoveryFailures));
-    return false;
+    return ok;
 }
 
 // A changed fault count tells every client that its GPU memory is gone, and it then refuses all of its buffers for good.
@@ -1470,7 +1447,7 @@ static bool wakeFromSlumberLocked()
     const uint64_t curSeq = gCp.seqno;
     const uint32_t curSeq32 = static_cast<uint32_t>(curSeq);
 
-    bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, false);
+    bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore);
     if (ok && gCp.zapLoaded) {
         uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
         ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0");
@@ -1566,8 +1543,7 @@ static bool enterSlumberLocked(bool forceWaitIdle)
         return false;
     }
 
-    gCp.savedAlwaysOnTicks = readAlwaysOnRawLocked();
-    gCp.slumberEnterCntvct = readCntvctEl0();
+    keepAlwaysOnLocked();
 
     if (gCp.preemptAllocated)
         gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
@@ -2054,7 +2030,7 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
     for (uint32_t i = 0; i < sqeBody; i++) sqeDst[i] = x1e_sqe_fw[i + 4u];
     __asm__ volatile("dsb sy" ::: "memory");
 
-    if (!programA740HwAndRingLocked(gpuVa, smmuVa, gmuCoreVa, false))
+    if (!programA740HwAndRingLocked(gpuVa, smmuVa, gmuCoreVa))
         return false;
 
     // Load ZAP shader via SCM PAS 13 and exit secure mode!
@@ -2950,6 +2926,17 @@ bool x1eGpuWakeFromSlumber()
         return false;
     IOLockLock(gCp.lock);
     bool ok = wakeFromSlumberLocked();
+    IOLockUnlock(gCp.lock);
+    return ok;
+}
+
+bool x1eGpuRecoverSilentGmu()
+{
+    if (!gCp.ready || !gCp.lock || !gCp.recoverEnabled)
+        return false;
+    IOLockLock(gCp.lock);
+    const bool ok = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) || recoverHungGpuLocked("GMU silent");
+    if (!ok) markContextLostLocked();
     IOLockUnlock(gCp.lock);
     return ok;
 }

@@ -133,6 +133,7 @@ void     x1eGpuGetSlumberStats(X1EGpuSlumberStats *out);
 bool     x1eGpuIsSlumbering();
 bool     x1eGpuTryEnterSlumber(bool forceWaitIdle);
 bool     x1eGpuWakeFromSlumber();
+bool     x1eGpuRecoverSilentGmu(); // it does not answer any more
 void     x1eGpuPrepareForSystemSleep();
 void     x1eGpuResumeFromSystemSleep();
 
