@@ -235,6 +235,7 @@ struct EngineState {
     volatile uint32_t sysErrCode = 0u;
     uint32_t          resetCount = 0u;
     uint32_t          consecResetFail = 0u;
+    uint64_t          resetTriedSec = 0u;
     uint8_t           sampleHdr[24] = {};
     char              fwVersion[96] = {};
     char              detail[192]   = {};
@@ -2114,6 +2115,19 @@ static void dumpHfiDiagLocked(const char *tag)
 
 static int resetVpuHardwareLocked(bool force);
 
+/* Reset the engine after an error before the next session. Once three resets in a row have failed, try again every 30 s
+ * only: until then players decode in software. It used to stay that way until the next boot. */
+static int clearErrorLocked()
+{
+    if (gVpu.sysErrCode == 0u) return 0;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t now = ns / 1000000000ULL;
+    if (gVpu.consecResetFail >= 3u && now - gVpu.resetTriedSec < 30u) return -5;
+    gVpu.resetTriedSec = now;
+    return resetVpuHardwareLocked(false) == 0 ? 0 : -5;
+}
+
 static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
                              uint32_t bitrate, uint32_t qpInit, uint32_t qpMin,
                              uint32_t qpMax, uint32_t gopFrames, bool isHevc,
@@ -2123,10 +2137,7 @@ static int openSessionLocked(uint32_t width, uint32_t height, uint32_t fps,
         ((width | height) & 1u)) return -22;
     int rc = ensureReadyLocked();
     if (rc != 0) return rc;
-    if (gVpu.sysErrCode != 0u) {
-        if (gVpu.consecResetFail >= 3u || resetVpuHardwareLocked(false) != 0)
-            return -5;
-    }
+    if (clearErrorLocked() != 0) return -5;
 
     uint32_t slot = kMaxSessions;
     for (uint32_t i = 0; i < kMaxSessions; ++i) {

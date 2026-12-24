@@ -991,10 +991,7 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     }
     int rc = ensureReadyLocked();
     if (rc != 0) return rc;
-    if (gVpu.sysErrCode != 0u) {
-        if (gVpu.consecResetFail >= 3u || resetVpuHardwareLocked(false) != 0)
-            return -5;
-    }
+    if (clearErrorLocked() != 0) return -5;
     if (!gVpu.msgScratch) return -12;
 
     uint32_t slot = kMaxDecSessions;
