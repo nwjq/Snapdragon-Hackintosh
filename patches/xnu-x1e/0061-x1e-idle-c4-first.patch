@@ -1,0 +1,325 @@
+Subject: [PATCH] x1e: everyday idle goes to C4 first
+
+The core used to ask for C4 only when at least half of its last eight waits
+had been long. That guess was wrong often: with a scrolling page a quarter of
+all idle time was still spent in WFI, on a still desktop 15%, and one core in
+WFI keeps its whole cluster on.
+
+The tables give C4 600 us to pay off and 500 us to leave. Measured on the
+SFA14-11, a thread woken from C4 runs 55 us later than from WFI, from a cluster
+state 270 us later. So a core now asks for C4 whenever its next timer is at
+least 200 us away. The cluster states keep their conditions, but they look at
+the quiet times of the whole cluster and at the timers of all its cores instead
+of those of the last core only.
+
+Alternating three times ten seconds in one boot, lowest brightness: scrolling
+with the wheel 0.5 to 1.2 W less, a still desktop 4.00 W to 3.8 W. A thread
+round trip has the same median (28 us) and a shorter tail.
+
+A core that PSCI has only just started must not ask for C4. The old guess never
+did, because it needs a few waits first. Without a guard the last cluster asked
+within its first two milliseconds, and six of seven cold boots ended in a reset
+0.49 s after the cores had come up: no panic, nothing in the log, all cores
+still working normally until then. The PMIC log has PS_HOLD as the reason. Kept
+in WFI for 3 to 250 ms after its start, every core was fine (13 of 13 boots),
+and doing this for the last cluster alone was enough (3 of 3). The guard is 100
+ms and also covers the cores that system sleep turns off and starts again.
+
+debug.x1e_idle and acer-idle= are unchanged, debug.x1e_idle_stats has a new
+layout.
+---
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -514,7 +514,7 @@
+ sysctl_debug_x1e_idle_stats SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2, oidp)
+-	char buf[480];
++	char buf[640];
+ 	size_t n = x1e_idle_format(buf, sizeof(buf));
+ 	return SYSCTL_OUT(req, buf, n + 1);
+ }
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -86,6 +86,9 @@
+ #include <ipc/ipc_entry.h>
+ #include <ipc/ipc_port.h>
+ #include <kern/ipc_kobject.h>
++#if defined(BCM2837)
++#include <arm64/x1e_s2idle.h>
++#endif
+ 
+ #if CONFIG_TELEMETRY
+ #include <kern/telemetry.h>
+@@ -971,6 +974,9 @@
+ #endif
+ 
+ 	cpu_machine_idle_init(FALSE);
++#if defined(BCM2837)
++	x1e_idle_started();
++#endif
+ 
+ 	cpu_init();
+ 
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -1479,31 +1479,62 @@
+ 
+ /*
+  * Everyday idle. The factory table and the public x1e80100 device tree give a
+- * core one state below WFI, C4 (at least 600 us to pay off, 500 us to leave),
+- * and a cluster CL4 (2.5 ms) and CL5 (7 ms). None of them loses register
+- * context or stops the architected timer, so the call returns in place like WFI.
++ * core one state below WFI, C4, and a cluster CL4 (2.5 ms to pay off) and CL5
++ * (7 ms). None of them loses register context or stops the architected timer,
++ * so the call returns in place like WFI.
+  *
+- * A core asks for C4 when its next timer is far enough away and at least half
+- * of its last eight waits were long enough. That second test catches device
+- * interrupts and IPIs, which no timer announces. The last idle core of a
+- * cluster asks for the cluster state on the same two conditions. Firmware
+- * refuses when a sibling is just waking up, then the core still gets C4.
++ * The tables give C4 600 us to pay off and 500 us to leave. On this machine a
++ * thread woken from C4 runs 55 us later than from WFI, from a cluster state
++ * 270 us later. So a core asks for C4 whenever its next timer is 200 us away.
++ * Guessing from its last waits whether an interrupt or an IPI will come first
++ * left a quarter of the idle time of a scrolling desktop in WFI, and a core in
++ * WFI keeps its whole cluster on.
++ *
++ * The last idle core of a cluster asks for the cluster state, if the timers of
++ * all four cores are far enough away and at least half of the last eight quiet
++ * times of the cluster were long enough. Firmware refuses when a sibling is just
++ * waking up, then the core still gets C4.
++ *
++ * A core that PSCI has only just started must stay out of all of these. If it
++ * asks for C4 too soon, everything seems fine, and half a second later the
++ * machine resets with nothing in any log.
+  */
+ #define X1E_IDLE_LEVELS 4u               /* WFI, C4, CL4, CL5 */
++#define X1E_IDLE_SETTLE_US 100000u         /* after a core was started */
+ static const uint32_t x1e_idle_state[X1E_IDLE_LEVELS] = { 0u, 0x4u, 0x01000044u, 0x01000054u };
+-static const uint32_t x1e_idle_min_us[X1E_IDLE_LEVELS] = { 0u, 600u, 2500u, 7000u };
+-static uint64_t x1e_idle_min[X1E_IDLE_LEVELS];
++static const uint32_t x1e_idle_min_us[X1E_IDLE_LEVELS] = { 0u, 200u, 2500u, 7000u };
++static uint64_t x1e_idle_min[X1E_IDLE_LEVELS], x1e_idle_settle;
+ 
+ struct x1e_idle_cpu {
+-	uint8_t  history[X1E_IDLE_LEVELS];      /* one bit per wait that would have paid off */
+-	uint32_t count[X1E_IDLE_LEVELS];
+-	uint64_t ticks[X1E_IDLE_LEVELS];
+-	uint32_t early[X1E_IDLE_LEVELS];        /* woke before the state paid off */
+-	uint32_t refused;
++	_Atomic uint64_t timer;                 /* when its next timer ends the wait */
++	uint64_t started;
++	uint32_t count[2], early, refused;      /* in WFI, in C4 or deeper; woke before C4 paid off */
++	uint64_t ticks[2];
+ } __attribute__((aligned(128)));
+ static struct x1e_idle_cpu x1e_idle_cpus[12];
++
++/* Written by the last core to go and by the first one to come back. */
++static struct x1e_idle_cluster {
++	uint64_t since;
++	uint32_t level;
++	uint8_t  history[X1E_IDLE_LEVELS];      /* one bit per quiet time that was long enough */
++	uint32_t count[X1E_IDLE_LEVELS], early[X1E_IDLE_LEVELS];
++	uint64_t ticks[X1E_IDLE_LEVELS];
++} __attribute__((aligned(128))) x1e_idle_clusters[3];
+ static _Atomic uint32_t x1e_idle_waiting;       /* cores inside C4 or deeper */
+ static _Atomic uint32_t x1e_idle_level;         /* deepest level allowed, 0 = plain WFI */
++
++/* Every core but the first passes here when it is started, at boot and after system sleep. */
++void
++x1e_idle_started(void)
++{
++	const uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++	const uint32_t core = (mpidr >> 8) & 255u;
++	const uint32_t cluster = (mpidr >> 16) & 255u;
++	if (cluster < 3u && core < 4u) {
++		x1e_idle_cpus[4u * cluster + core].started = x1e_cntvct();
++	}
++}
+ 
+ void
+ x1e_idle_wait(void)
+@@ -1518,57 +1549,77 @@
+ 	}
+ 
+ 	struct x1e_idle_cpu *const me = &x1e_idle_cpus[4u * cluster + core];
++	struct x1e_idle_cluster *const all = &x1e_idle_clusters[cluster];
+ 	const uint64_t start = x1e_cntvct();
+-	uint32_t want = 0;
+-	if (allowed) {
+-		const uint64_t pop = getCpuDatap()->rtcPop;
+-		const uint64_t now = mach_absolute_time();
+-		const uint64_t left = pop > now ? pop - now : 0;
+-		while (want < allowed && left >= x1e_idle_min[want + 1u] &&
+-		    __builtin_popcount(me->history[want + 1u]) >= 4) {
+-			want++;
+-		}
+-	}
+-
+-	uint32_t used = 0;
+-	if (want) {
++	const uint64_t timer = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++	const uint64_t ready = me->started + x1e_idle_settle;
++	const bool settled = !me->started || start >= ready;
++	const bool deep = allowed && settled && timer >= start + x1e_idle_min[1];
++
++	if (deep) {
+ 		const uint32_t self = 1u << (4u * cluster + core);
+ 		const uint32_t group = 0xfu << (4u * cluster);
++		os_atomic_store(&me->timer, timer, relaxed);
+ 		const uint32_t before = os_atomic_or_orig(&x1e_idle_waiting, self, acq_rel);
+ 		int32_t rc = -1;
+-		if (want > 1u && ((before | self) & group) == group) {
+-			rc = acer_cpu_suspend(x1e_idle_state[want]);
+-			if (rc) {
+-				me->refused++;
+-			} else {
+-				used = want;
++		if (((before | self) & group) == group) {
++			uint64_t first = timer;
++			for (uint32_t i = 4u * cluster; i < 4u * cluster + 4u; i++) {
++				const uint64_t other = os_atomic_load(&x1e_idle_cpus[i].timer, relaxed);
++				first = MIN(first, other);
++			}
++			uint32_t want = 1u;
++			while (want < allowed && first >= start + x1e_idle_min[want + 1u] &&
++			    __builtin_popcount(all->history[want + 1u]) >= 4) {
++				want++;
++			}
++			all->since = start;
++			all->level = want;
++			if (want > 1u) {
++				rc = acer_cpu_suspend(x1e_idle_state[want]);
++				if (rc) {
++					me->refused++;
++				}
+ 			}
+ 		}
+ 		if (rc) {
+ 			rc = acer_cpu_suspend(x1e_idle_state[1]);
+ 			if (rc) {
+ 				me->refused++;
+-			} else {
+-				used = 1u;
+ 			}
+ 		}
+-		os_atomic_andnot(&x1e_idle_waiting, self, release);
++		const uint32_t after = os_atomic_andnot_orig(&x1e_idle_waiting, self, acq_rel);
++		if ((after & group) == group) {
++			const uint64_t quiet = x1e_cntvct() - all->since;
++			const uint32_t level = all->level;
++			for (uint32_t i = 2u; i < X1E_IDLE_LEVELS; i++) {
++				all->history[i] = (uint8_t)((all->history[i] << 1) | (quiet >= x1e_idle_min[i]));
++			}
++			all->count[level]++;
++			all->ticks[level] += quiet;
++			all->early[level] += quiet < x1e_idle_min[level];
++		}
+ 		if (rc) {
+ 			__builtin_arm_wfi();
+ 		}
+ 	} else {
++		/* Without this, a core with nothing to do would stay in WFI and keep its cluster on. */
++		const bool again = allowed && !settled && timer > ready;
++		if (again) {
++			__builtin_arm_wsr64("CNTV_CVAL_EL0", ready);
++			__builtin_arm_isb(ISB_SY);
++		}
+ 		__builtin_arm_wfi();
++		if (again) {
++			__builtin_arm_wsr64("CNTV_CVAL_EL0", timer);
++			__builtin_arm_isb(ISB_SY);
++		}
+ 	}
+ 
+ 	const uint64_t spent = x1e_cntvct() - start;
+-	for (uint32_t i = 1; i < X1E_IDLE_LEVELS; i++) {
+-		me->history[i] = (uint8_t)((me->history[i] << 1) | (spent >= x1e_idle_min[i]));
+-	}
+-	me->count[used]++;
+-	me->ticks[used] += spent;
+-	if (used && spent < x1e_idle_min[used]) {
+-		me->early[used]++;
+-	}
++	me->count[deep]++;
++	me->ticks[deep] += spent;
++	me->early += deep && spent < x1e_idle_min[1];
+ }
+ 
+ uint32_t
+@@ -1587,29 +1638,32 @@
+ 	return true;
+ }
+ 
+-/* Totals since boot over all cores: entries, milliseconds, early wakes. Subtract two readings. */
++/*
++ * Totals since boot, subtract two readings. Cores: waits/ms in WFI, waits/ms/ended early in C4 or deeper.
++ * Clusters k0-k2, all four cores in C4: times/ms with only that, then times/ms/ended early in CL4 and in CL5.
++ */
+ size_t
+ x1e_idle_format(char *buf, size_t len)
+ {
+-	uint64_t count[X1E_IDLE_LEVELS] = {}, ticks[X1E_IDLE_LEVELS] = {}, early[X1E_IDLE_LEVELS] = {}, refused = 0;
++	const uint64_t ms = __builtin_arm_rsr64("CNTFRQ_EL0") / 1000u;
++	uint64_t count[2] = {}, ticks[2] = {}, early = 0, refused = 0;
+ 	for (uint32_t c = 0; c < 12u; c++) {
+-		for (uint32_t i = 0; i < X1E_IDLE_LEVELS; i++) {
++		for (uint32_t i = 0; i < 2u; i++) {
+ 			count[i] += x1e_idle_cpus[c].count[i];
+ 			ticks[i] += x1e_idle_cpus[c].ticks[i];
+-			early[i] += x1e_idle_cpus[c].early[i];
+-		}
++		}
++		early += x1e_idle_cpus[c].early;
+ 		refused += x1e_idle_cpus[c].refused;
+ 	}
+-	const uint64_t ms = __builtin_arm_rsr64("CNTFRQ_EL0") / 1000u;
+-	int n = snprintf(buf, len,
+-	    "level=%u wfi=%llu/%llu c4=%llu/%llu/%llu cl4=%llu/%llu/%llu cl5=%llu/%llu/%llu refused=%llu now=%llu",
+-	    os_atomic_load(&x1e_idle_level, relaxed), count[0], ticks[0] / ms,
+-	    count[1], ticks[1] / ms, early[1], count[2], ticks[2] / ms, early[2],
+-	    count[3], ticks[3] / ms, early[3], refused, x1e_cntvct() / ms);
+-	if (n < 0) {
+-		return 0u;
+-	}
+-	return ((size_t)n < len) ? (size_t)n : (len - 1u);
++	size_t n = (size_t)scnprintf(buf, len, "level=%u wfi=%llu/%llu c4=%llu/%llu/%llu refused=%llu now=%llu",
++	    os_atomic_load(&x1e_idle_level, relaxed), count[0], ticks[0] / ms, count[1], ticks[1] / ms, early, refused,
++	    x1e_cntvct() / ms);
++	for (uint32_t c = 0; c < 3u; c++) {
++		const struct x1e_idle_cluster *all = &x1e_idle_clusters[c];
++		n += (size_t)scnprintf(buf + n, len - n, " k%u=%u/%llu/%u/%llu/%u/%u/%llu/%u", c, all->count[1], all->ticks[1] / ms,
++		    all->count[2], all->ticks[2] / ms, all->early[2], all->count[3], all->ticks[3] / ms, all->early[3]);
++	}
++	return n;
+ }
+ 
+ static void
+@@ -1623,6 +1677,7 @@
+ 	for (uint32_t i = 1; i < X1E_IDLE_LEVELS; i++) {
+ 		x1e_idle_min[i] = x1e_idle_min_us[i] * mhz;
+ 	}
++	x1e_idle_settle = X1E_IDLE_SETTLE_US * mhz;
+ 	PE_parse_boot_argn("acer-idle", &level, sizeof(level));
+ 	if (level < X1E_IDLE_LEVELS) {
+ 		os_atomic_store(&x1e_idle_level, level, relaxed);
+@@ -1633,6 +1688,7 @@
+ #else /* !(defined(__arm64__) && defined(BCM2837)) */
+ 
+ void x1e_idle_wait(void) { __builtin_arm_wfi(); }
++void x1e_idle_started(void) { }
+ uint32_t x1e_idle_get_level(void) { return 0u; }
+ bool x1e_idle_set_level(uint32_t level __unused) { return false; }
+ size_t x1e_idle_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -69,6 +69,7 @@
+ 
+ /* Everyday idle, called by cpu_idle() in place of WFI with interrupts masked. */
+ void x1e_idle_wait(void);
++void x1e_idle_started(void);
+ uint32_t x1e_idle_get_level(void);
+ bool x1e_idle_set_level(uint32_t level);
+ size_t x1e_idle_format(char *buf, size_t len);
