@@ -2042,11 +2042,11 @@ void x1eGmuStartDcvs()
 {
     uint32_t wantDcvs = 0u;
     PE_parse_boot_argn("x1e-gpu-dcvs", &wantDcvs, sizeof(wantDcvs));
-    uint32_t ifpcArg = 0u;
-    PE_parse_boot_argn("x1e-gpu-ifpc", &ifpcArg, sizeof(ifpcArg));
-    if (ifpcArg) x1eGmuSetIfpc(true);
     uint32_t slumberArg = 0u;
     PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg));
+    uint32_t ifpcArg = slumberArg == x1e_slumber::kBetweenFrames;
+    PE_parse_boot_argn("x1e-gpu-ifpc", &ifpcArg, sizeof(ifpcArg));
+    if (ifpcArg) x1eGmuSetIfpc(true);
     const int32_t mode = slumberArg == x1e_slumber::kDisplayOffOnly ? 3 : (slumberArg ? 1 : 0);
     __atomic_store_n(&gX1EGpuSlumberMode, mode, __ATOMIC_RELEASE);
     uint32_t slumberMsArg = x1e_slumber::kDefaultIdleThresholdMs;

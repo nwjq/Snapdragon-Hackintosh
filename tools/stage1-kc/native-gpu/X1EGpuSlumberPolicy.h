@@ -42,6 +42,7 @@ static constexpr uint32_t kMinIdleThresholdMs     = 100u;
 static constexpr uint32_t kMaxIdleThresholdMs     = 10000u;
 static constexpr uint32_t kMaxConsecutiveFailures = 3u;
 static constexpr uint32_t kDdrBwFloorBlockIdx     = 6u;
+static constexpr uint32_t kBetweenFrames          = 2u;     // x1e-gpu-slumber=2: as 1, and the core also powers off between two frames
 static constexpr uint32_t kDisplayOffOnly         = 3u;
 
 // A single busy CPU sample can wake an idle GX just to request more DDR
