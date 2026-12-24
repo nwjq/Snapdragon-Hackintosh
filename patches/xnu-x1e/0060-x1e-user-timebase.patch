@@ -1,0 +1,217 @@
+Subject: [PATCH] x1e: read the time without a trap when the timebase is scaled
+
+The counter runs at 19.2 MHz and droidvm-timebase-hz makes a 24 MHz timebase of
+it, so the commpage tells apps that they cannot read the counter themselves.
+Every mach_absolute_time(), mach_continuous_time() and gettimeofday() was a
+trap: 250 ns, 12 are possible. While a web page scrolls that is an eighth of
+all CPU time.
+
+On the first such trap give the shared region a copy of that page of library
+code in which the function does the conversion, c + c/4, itself. The page goes
+into the region's copy object like any page that was written to. The file, its
+page in the cache and the signature stay as they are. A function that is not
+exactly the known one is left alone and keeps trapping, with the same values.
+x1e-user-timebase=0 turns it off.
+
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -67,6 +67,8 @@
+ #include <vm/vm_fault.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map_xnu.h>
++#include <vm/vm_shared_region_xnu.h>
++#include <mach/shared_region.h>
+ 
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+@@ -3103,11 +3105,80 @@
+ 	}
+ }
+ 
++/*
++ * With droidvm-timebase-hz the timebase is 5/4 of the counter, so apps cannot use the counter as it is and
++ * mach_absolute_time() traps: 250 ns instead of 12. While a page scrolls an eighth of all CPU time goes there. The conversion
++ * takes one more instruction, so give each shared region a copy of the function that does it:
++ *
++ *   0x18  b.eq <the trap>      ->  nop                       no readable counter: go on to the path for one all the same
++ *   0x44  add  x0, x0, x1      ->  add x0, x0, x0, lsr #2    c + floor(c/4), exactly what timebase_from_counter() returns
++ *   0x48  ret                  ->  add x0, x0, x1            the offset, kept up to date by the wake from sleep
++ *   0x4c  (another path)       ->  ret
++ *
++ * The type in the commpage stays USER_TIMEBASE_NONE: a copy of the function that is not changed keeps trapping and gets the
++ * same values.
++ */
++static TUNABLE(bool, x1e_user_timebase, "x1e-user-timebase", true);
++extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
++
++static const uint32_t x1e_abstime_code[] = { /* mach_absolute_time() up to its svc */
++	0xf2e00003, 0xf2c001e3, 0xf2bfffe3, 0xf2981103, 0x39402062, 0xf100005f, 0x54000360, 0xf100085f, 0x54000160,
++	0xf1000c5f, 0x54000200, 0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000,
++	0xd65f03c0, 0xf9400061, 0xd53be0c0, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0, 0xf9400061,
++	0xd53cfac0, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0, 0x12800050, 0xd4001001,
++};
++
++static bool
++x1e_change_abstime(vm_offset_t code)
++{
++	uint32_t *text = (uint32_t *)code;
++	if (memcmp(text, x1e_abstime_code, sizeof(x1e_abstime_code)) != 0) {
++		return false;
++	}
++	text[0x18 / 4] = 0xd503201f;
++	text[0x44 / 4] = 0x8b400800;
++	text[0x48 / 4] = 0x8b010000;
++	text[0x4c / 4] = 0xd65f03c0;
++	return true;
++}
++
+ static void
++x1e_user_timebase_trap(uint64_t pc)
++{
++	static struct {
++		uint64_t pc, next;
++	} sites[8];
++	static uint32_t busy;
++	const uint64_t start = pc - sizeof(x1e_abstime_code);
++
++	if (!x1e_user_timebase || ml_timebase_scale_num != 5 || ml_timebase_scale_den != 4 ||
++	    start < SHARED_REGION_BASE_ARM64 || pc >= SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64 ||
++	    trunc_page(start) != trunc_page(pc) || !os_atomic_cmpxchg(&busy, 0, 1, acquire)) {
++		return;
++	}
++	const uint64_t now = mach_absolute_time();
++	unsigned int i = 0;
++	while (i < 8 && sites[i].pc != 0 && sites[i].pc != pc) {
++		i++;
++	}
++	if (i < 8 && now >= sites[i].next) {
++		const kern_return_t kr = x1e_shared_region_change_page(start, x1e_change_abstime);
++		sites[i].pc = pc;
++		/* Every region has its own page. Other code stays as it is, anything else gets another try in 0.1 s. */
++		sites[i].next = kr == KERN_SUCCESS ? 0 : kr == KERN_NOT_SUPPORTED ? UINT64_MAX : now + 2400000;
++		if (kr == KERN_SUCCESS || kr == KERN_NOT_SUPPORTED) {
++			printf("x1e: mach_absolute_time at %#llx %s\n", start, kr ? "keeps trapping" : "reads the counter itself now");
++		}
++	}
++	os_atomic_store(&busy, 0, release);
++}
++
++static void
+ handle_mach_absolute_time_trap(arm_saved_state_t *state)
+ {
+ 	uint64_t now = mach_absolute_time();
+ 	saved_state64(state)->x[0] = now;
++	x1e_user_timebase_trap(saved_state64(state)->pc);
+ }
+ 
+ static void
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -78,6 +78,9 @@
+ #if defined(__arm64__)
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
++#include <arm/caches_internal.h>
++#include <vm/vm_page_internal.h>
++#include <vm/pmap.h>
+ #endif
+ 
+ /*
+@@ -4092,6 +4095,85 @@
+ 	}
+ }
+ #endif /* XNU_TARGET_OS_OSX */
++
++/*
++ * Give the shared region of the current process its own, changed copy of the page of library code at `address`. This is what a
++ * write through a copy-on-write mapping does: the region maps the file through a copy object, and the copied page goes there.
++ * The file and its page in the cache stay as they are, a signature that is registered again is computed from those. The page is
++ * wired: it is code, it must not come back from the compressor without its validated state.
++ */
++kern_return_t
++x1e_shared_region_change_page(vm_map_offset_t address, bool (*change)(vm_offset_t code))
++{
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++	const vm_map_offset_t start = vm_map_trunc_page(address, PAGE_MASK);
++	vm_map_t map = current_map();
++	kern_return_t kr;
++
++	vm_page_t copy = vm_page_grab();
++	if (copy == VM_PAGE_NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	kr = vm_map_range_sh_lock(ctx, &map, start, start + PAGE_SIZE, VMRL_SH_STREAM_NO_HOLES | VMRL_SH_DESCEND_INTO_CONSTANT);
++	if (kr != KERN_SUCCESS) {
++		vm_page_release(copy, VMP_RELEASE_NONE);
++		return kr;
++	}
++	const vm_map_entry_t entry = vm_map_range_stream_next_with_error(ctx, &kr);
++	if (kr == KERN_SUCCESS) {
++		kr = KERN_FAILURE;
++	}
++	/* Not the region itself: this process has its own copy already, from a debugger for example. */
++	if (kr == KERN_FAILURE && entry != VM_MAP_ENTRY_NULL && vm_map_lock_ctx_is_in_pmap_nested_submap(ctx) &&
++	    entry->protection == (VM_PROT_READ | VM_PROT_EXECUTE) && !entry->needs_copy) {
++		const vm_object_t top = VME_OBJECT(entry);
++		const vm_object_offset_t top_offset = vm_map_lock_ctx_offset_for_parent_address(ctx, start);
++		vm_object_lock(top);
++		if (top->internal && top->shadow != VM_OBJECT_NULL && vm_page_lookup(top, top_offset) == VM_PAGE_NULL) {
++			vm_object_offset_t offset = top_offset + top->vo_shadow_offset;
++			vm_object_t object = top->shadow;
++			vm_page_t page;
++			vm_object_lock(object);
++			while ((page = vm_page_lookup(object, offset)) == VM_PAGE_NULL && object->shadow != VM_OBJECT_NULL) {
++				const vm_object_t next = object->shadow;
++				offset += object->vo_shadow_offset;
++				vm_object_lock(next);
++				vm_object_unlock(object);
++				object = next;
++			}
++			if (page != VM_PAGE_NULL && !page->vmp_busy && !page->vmp_absent && !page->vmp_unusual &&
++			    !VMP_ERROR_GET(page) && !page->vmp_wpmapped && page->vmp_cs_validated == VMP_CS_ALL_TRUE &&
++			    page->vmp_cs_tainted == VMP_CS_ALL_FALSE && page->vmp_cs_nx == VMP_CS_ALL_FALSE) {
++				vm_page_copy(page, copy);
++				const vm_offset_t text = phystokv(ptoa_64(VM_PAGE_GET_PHYS_PAGE(copy)));
++				if (change(text + (address - start))) {
++					CleanPoU_DcacheRegion(text, PAGE_SIZE);
++					InvalidatePoU_Icache();
++					copy->vmp_cs_validated = VMP_CS_ALL_TRUE;
++					copy->vmp_dirty = TRUE;
++					vm_page_insert(copy, top, top_offset);
++					vm_page_lock_queues();
++					vm_page_wire(copy, VM_KERN_MEMORY_OSFMK, FALSE);
++					vm_page_unlock_queues();
++					vm_page_wakeup_done(top, copy);
++					copy = VM_PAGE_NULL;
++					/* Everyone looks again and finds the new page first. */
++					pmap_disconnect(VM_PAGE_GET_PHYS_PAGE(page));
++					kr = KERN_SUCCESS;
++				} else {
++					kr = KERN_NOT_SUPPORTED;
++				}
++			}
++			vm_object_unlock(object);
++		}
++		vm_object_unlock(top);
++	}
++	vm_map_range_sh_unlock(ctx, &map);
++	if (copy != VM_PAGE_NULL) {
++		vm_page_release(copy, VMP_RELEASE_NONE);
++	}
++	return kr;
++}
+ 
+ void *
+ vm_shared_region_root_dir(
+--- a/osfmk/vm/vm_shared_region_xnu.h
++++ b/osfmk/vm/vm_shared_region_xnu.h
+@@ -225,6 +225,9 @@
+ 
+ extern uint64_t shared_region_find_key(char *shared_region_id);
+ 
++/* KERN_NOT_SUPPORTED: `change` refused what it found. Any other error: not possible now. */
++extern kern_return_t x1e_shared_region_change_page(vm_map_offset_t address, bool (*change)(vm_offset_t code));
++
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+ #ifdef XNU_KERNEL_PRIVATE
