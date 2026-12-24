@@ -673,6 +673,23 @@
      }
      if (fDpuCtlLock && !fPanel) {
          IOLockFree(fDpuCtlLock);
+@@ -5852,9 +6079,14 @@ void XnuDisplay::adrenoSetScanoutUbwc(bool enabled)
+         return;
+     // The size keeps an external display's framebuffers linear: its pipes do not decode UBWC.
+     const uintptr_t size = (static_cast<uintptr_t>(fVideo.v_width) << 16) | (fVideo.v_height & 0xFFFFu);
++    // WindowServer draws in the size of the current timing, so all of them count.
++    uint32_t timings[acer_panel::presetCount];
++    for (unsigned i = 0; i < acer_panel::presetCount; ++i)
++        timings[i] = (acer_panel::presets[i].w << 16) | acer_panel::presets[i].h;
+     (void)fAdrenoSvc->callPlatformFunction("X1EGpuSetScanoutUbwc", false,
+-                                           reinterpret_cast<void *>(enabled ? size : 0u),
+-                                           nullptr, nullptr, nullptr);
++                                           reinterpret_cast<void *>(enabled ? size : 0u), fAcerRates ? timings : nullptr,
++                                           reinterpret_cast<void *>(static_cast<uintptr_t>(fAcerRates ? acer_panel::presetCount : 0u)),
++                                           nullptr);
+ }
+ 
+ void XnuDisplay::setDpuUbwcMode(int mode)
 @@ -5702,9 +5915,29 @@ void XnuDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
      display->vblTick(0);
  }

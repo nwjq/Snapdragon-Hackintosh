@@ -65,6 +65,31 @@ inline bool validateScanoutUbwcGeom(uint32_t width, uint32_t height,
     return true;
 }
 
+// The framebuffer sizes the built-in panel shows compressed, width << 16 | height: the whole framebuffer and, for a panel with
+// several timings, theirs. An external display's pipes do not decode UBWC, so other sizes stay linear.
+class ScanoutSizes {
+public:
+    static constexpr uint32_t kMax = 8u;
+
+    void set(uint32_t whole, const uint32_t *timings, uint32_t count)
+    {
+        for (uint32_t i = 0; i < kMax; ++i)
+            __atomic_store_n(&size_[i], i == 0u ? whole : timings && i <= count ? timings[i - 1u] : 0u, __ATOMIC_RELEASE);
+    }
+    bool has(uint32_t width, uint32_t height) const
+    {
+        if (!width || !height || width > 0xFFFFu || height > 0xFFFFu)
+            return false;
+        for (uint32_t i = 0; i < kMax; ++i)
+            if (__atomic_load_n(&size_[i], __ATOMIC_ACQUIRE) == ((width << 16) | height))
+                return true;
+        return false;
+    }
+
+private:
+    uint32_t size_[kMax] = {};
+};
+
 class ScanoutUbwcTable {
 public:
     static constexpr uint32_t kSlots = 16u;

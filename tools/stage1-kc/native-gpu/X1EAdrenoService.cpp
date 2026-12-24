@@ -132,7 +132,7 @@ static IOReturn waitFrameHold(uint32_t mark, uint64_t timeoutNs)
     return ret;
 }
 
-static uint32_t gScanoutUbwcSize = 0u; // built-in panel's framebuffer, width << 16 | height
+static x1e_gpu::ScanoutSizes gScanoutUbwcSizes;
 
 static void unbindScanoutUbwcByHandle(uint64_t clientId, uint64_t boHandle)
 {
@@ -594,7 +594,8 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
         if (functionName->isEqualTo("X1EGpuSetScanoutUbwc")) {
             const uint32_t size = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1));
             if (size)
-                __atomic_store_n(&gScanoutUbwcSize, size, __ATOMIC_RELEASE);
+                gScanoutUbwcSizes.set(size, static_cast<const uint32_t *>(param2),
+                                      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param3)));
             x1eGpuSetScanoutUbwcEnabled(size != 0u);
             return kIOReturnSuccess;
         }
@@ -1665,8 +1666,12 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         }
         if (in->format != 0u || in->width > 0xFFFFu || in->height > 0xFFFFu)
             return kIOReturnBadArgument;
-        if (((in->width << 16) | in->height) != __atomic_load_n(&gScanoutUbwcSize, __ATOMIC_ACQUIRE))
+        if (!gScanoutUbwcSizes.has(in->width, in->height)) {
+            // WindowServer does not ask again and draws this size uncompressed from now on.
+            IOLog("[x1e-gpu] G4e bind sid=%u refused: the built-in panel has no %ux%u framebuffer\n",
+                  in->iosurface_id, in->width, in->height);
             return kIOReturnUnsupported;
+        }
         IOMemoryDescriptor *md = nullptr;
         uint64_t boBytes = 0ULL;
         uint64_t firstPa = 0ULL;

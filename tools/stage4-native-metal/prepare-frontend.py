@@ -185,6 +185,39 @@ def scanout_ubwc_panel_size(text):
                                 nm_v2_resource_destroy(st->_dev, rootInfo.token_id, rootInfo.token_generation,
                                                        rootInfo.token_kind, rootInfo.token_flags);
 """)
+    # A new desktop size reuses surface IDs. The copy of the former size must neither stand in for the new one nor, when it
+    # goes away, take the new binding with it: the display would show the linear memory that nothing draws into.
+    text = replace_once(text, """                                    // Re-check in case another thread raced on the same surfId
+                                    for (NMV2ScanoutUbwcRoot *ex in st->_scanoutUbwcRoots) {
+                                        if (ex->_iosurfaceId == surfId) {
+""", """                                    NMV2ScanoutUbwcRoot *former = nil;
+                                    for (NMV2ScanoutUbwcRoot *ex in st->_scanoutUbwcRoots) {
+                                        if (ex->_iosurfaceId == surfId && (ex->_width != scanW || ex->_height != scanH)) former = ex;
+                                    }
+                                    if (former) {
+                                        former->_bound = NO; // the kernel has replaced it with nr
+                                        evictList = [[NSMutableArray alloc] initWithObjects:former, nil];
+                                        [st->_scanoutUbwcRoots removeObject:former];
+                                    }
+                                    // Re-check in case another thread raced on the same surfId
+                                    for (NMV2ScanoutUbwcRoot *ex in st->_scanoutUbwcRoots) {
+                                        if (ex->_iosurfaceId == surfId) {
+""")
+    text = replace_once(text, """                                    nr->_bound = NO;
+                                    nr = nil;
+""", """                                    nr->_bound = NO;
+                                    nr = nil;
+                                    // The binding of nr had replaced that of the copy that stays.
+                                    (void)nm_v2_resource_bind_scanout_ubwc(
+                                        st->_dev, sidecarRoot->_res.token_id, sidecarRoot->_res.token_generation,
+                                        sidecarRoot->_res.token_kind, sidecarRoot->_res.token_flags, surfId, scanW, scanH,
+                                        sidecarRoot->_pixelOffset, sidecarRoot->_pixelStride, sidecarRoot->_metaStride);
+""")
+    text = replace_once(text, """                                refusedSize.store(scanSize, std::memory_order_relaxed);
+""", """                                refusedSize.store(scanSize, std::memory_order_relaxed);
+                                nm_v2_oslog_err("scanout surface %u of %ux%u refused (%d), drawn uncompressed from now on",
+                                                surfId, scanW, scanH, brc);
+""")
     marker = "static inline BOOL nm_v2_is_window_server_proc(void) {"
     return replace_once(text, marker, """// CoreAnimation names the surfaces it swaps to a display.
 static BOOL nm_v2_is_framebuffer_surface(IOSurfaceRef surface) {
