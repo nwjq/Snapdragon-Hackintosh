@@ -148,6 +148,8 @@ int x1e_geni_uart_set_baud(struct x1e_geni_uart *u, uint32_t baud);
 int x1e_geni_uart_init(struct x1e_geni_uart *u, const struct x1e_geni_uart_io *io,
                        uint32_t qup_hw_ver, uint32_t initial_baud);
 void x1e_geni_uart_set_flow(struct x1e_geni_uart *u, bool hw_flow);
+// Before the clocks go away: RTS holds the other side, both engines end. x1e_geni_uart_init() starts it again.
+int x1e_geni_uart_stop(struct x1e_geni_uart *u);
 int x1e_geni_uart_write(struct x1e_geni_uart *u, const uint8_t *data, size_t len, uint32_t timeout_ms);
 size_t x1e_geni_uart_poll_rx(struct x1e_geni_uart *u);
 size_t x1e_geni_uart_read(struct x1e_geni_uart *u, uint8_t *out, size_t max_len, uint32_t timeout_ms);

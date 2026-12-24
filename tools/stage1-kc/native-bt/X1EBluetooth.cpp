@@ -141,6 +141,10 @@ struct BtState {
     uint32_t workerPending = 0;
     uint32_t standby = 0;
     unsigned quiet = 0, busy = 0, lastWaitMs = 0;
+    uint32_t slept = 0;         // the port was off, or lost its clocks while it ran
+    bool portStopped = false;
+    unsigned resumes = 0, portRestarts = 0, reboots = 0, rebootFails = 0, acksAtRestart = ~0u;
+    uint64_t rebootAfterMs = 0;
     uint32_t lastOpenGen = 0;
 
     // Backpressure staging for host RX frames when /dev/cu.BLTH FIFO is temporarily full
@@ -325,6 +329,7 @@ IOReturn btPowerMessage(void *, void *, UInt32 message, IOService *, void *arg, 
         break;
     case kIOMessageSystemWillSleep: {
         const uint64_t start = btNowMs(nullptr);
+        __atomic_store_n(&gBt.slept, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gBt.standby, kPreparing, __ATOMIC_RELEASE);
         wakeWorker();
         while (__atomic_load_n(&gBt.standby, __ATOMIC_ACQUIRE) == kPreparing &&
@@ -339,6 +344,7 @@ IOReturn btPowerMessage(void *, void *, UInt32 message, IOService *, void *arg, 
     case kIOMessageSystemWillNotSleep:
     case kIOMessageSystemHasPoweredOn:
         __atomic_store_n(&gBt.standby, kRunning, __ATOMIC_RELEASE);
+        wakeWorker();
         if (message != kIOMessageSystemWillPowerOn) return kIOReturnSuccess;
         break;
     default:
@@ -615,6 +621,88 @@ void runB0Survey()
     }
 }
 
+// From power off to a controller that runs its firmware at full speed.
+int bootController()
+{
+    const struct x1e_geni_uart_io uio = {nullptr, ioRdSe, ioWrSe, ioRdGcc, ioWrGcc, ioDelayUs, ioNowUs};
+    int e = x1e_geni_uart_init(&gBt.uart, &uio, gBt.qupHwVer, 115200u);
+    if (e) return e;
+
+    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 0);
+    IOSleep(100);
+
+    tlmmPinWrite(kGpioCts, (1u << 2) | 2u, -1); // bus-hold
+    tlmmPinWrite(kGpioRts, (1u << 2) | 0u, -1); // no-pull
+    tlmmPinWrite(kGpioTx,  (1u << 2) | 0u, -1); // no-pull
+    tlmmPinWrite(kGpioRx,  (1u << 2) | 3u, -1); // pull-up
+
+    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 1);
+    IOSleep(60);
+
+    x1e_geni_uart_flush_rx(&gBt.uart);
+    x1ebt_log("BT_EN raised, GENI_IOS=%#x, starting QCA boot (baud=%u, scan=%u)\n",
+              rd32(gBt.se6.va, X1E_GENI_IOS), gBt.targetBaud, gBt.runScan);
+
+    uint32_t panel = 0;
+    const bool acer = PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2;
+    struct x1e_qca_bt_ops btops = {
+        nullptr, btUartWrite, btUartRead, btUartSetBaud, btUartSetFlow,
+        btUartFlushRx, btDelayMs, btNowMs, btGetFw, btAlloc, btFree, btlogC,
+        btRxTraceReset, btRxTraceDump, acer && gBt.mode == 4
+    };
+    return x1e_qca_bt_boot(&btops, gBt.targetBaud, gBt.localBdaddr, gBt.runScan != 0, &gBt.info);
+}
+
+int restartPort()
+{
+    const uint64_t tx = gBt.uart.tx_bytes, rx = gBt.uart.rx_bytes;
+    const struct x1e_geni_uart_io uio = {nullptr, ioRdSe, ioWrSe, ioRdGcc, ioWrGcc, ioDelayUs, ioNowUs};
+    const int e = x1e_geni_uart_init(&gBt.uart, &uio, gBt.qupHwVer, gBt.uart.baud);
+    gBt.uart.tx_bytes = tx;
+    gBt.uart.rx_bytes = rx;
+    gBt.portStopped = false;
+    return e;
+}
+
+// The controller does not answer. First set up our port again and ask once more, then start the controller from
+// power off. bluetoothd is told with a hardware error and starts over with one that knows nothing.
+void recoverController()
+{
+    if (gBt.acksAtRestart != gBt.h4.ibs.acks) {
+        gBt.acksAtRestart = gBt.h4.ibs.acks;
+        ++gBt.portRestarts;
+        const uint32_t status = rd32(gBt.se6.va, X1E_GENI_STATUS), ios = rd32(gBt.se6.va, X1E_GENI_IOS);
+        const int e = restartPort();
+        x1ebt_log("no answer from the controller (port status=%#x ios=%#x), port set up again rc=%d\n", status, ios, e);
+        x1e_bt_h4_try_again(&gBt.h4);
+        return;
+    }
+    if (btNowMs(nullptr) < gBt.rebootAfterMs) {
+        IOSleep(50);
+        return;
+    }
+    const int e = bootController();
+    gBt.lastError = e;
+    if (e) {
+        // Asleep in the middle of it, for example.
+        if (++gBt.rebootFails <= 3u || gBt.rebootFails % 60u == 0u)
+            x1ebt_log("starting the controller again failed: %d, %u times now\n", e, gBt.rebootFails);
+        gBt.rebootAfterMs = btNowMs(nullptr) + (gBt.rebootFails <= 3u ? 2000u : 60000u);
+        return;
+    }
+    gBt.rebootFails = 0;
+    ++gBt.reboots;
+    gBt.acksAtRestart = ~0u;
+    x1e_bt_h4_power_cycled(&gBt.h4);
+    gBt.h4.ibs.enabled = gBt.info.use_ibs;
+    gBt.hostPendingOff = gBt.hostPendingLen = 0;
+    uint8_t stale[64];
+    while (x1e_bt_tty_tx_pop(stale, sizeof(stale))) {}
+    static const uint8_t hardwareError[] = {0x04, 0x10, 0x01, 0x00};
+    if (x1e_bt_tty_is_open()) (void)h4EmitToHost(nullptr, hardwareError, sizeof(hardwareError));
+    x1ebt_log("the controller did not answer and was started again, %u times now\n", gBt.reboots);
+}
+
 void runB2Loop()
 {
     x1e_geni_uart_set_rx_irq(&gBt.uart, false);
@@ -673,6 +761,22 @@ void runB2Loop()
 
         flushPendingHostRx();
 
+        // In system sleep the QUP loses its core clock. A port that ran on would never send or receive again.
+        if (__atomic_load_n(&gBt.standby, __ATOMIC_ACQUIRE) == kRunning &&
+            __atomic_exchange_n(&gBt.slept, 0u, __ATOMIC_ACQ_REL)) {
+            ++gBt.resumes;
+            if (const int e = restartPort()) x1ebt_log("the port did not come back after sleep: %d\n", e);
+        }
+        if (gBt.portStopped) {      // what the host still sends waits in the tty
+            uint32_t preparing = kPreparing;
+            (void)__atomic_compare_exchange_n(&gBt.standby, &preparing, kQuiet, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            assert_wait_timeout(reinterpret_cast<event_t>(&gBt.workerPending), THREAD_UNINT, 200u, NSEC_PER_MSEC);
+            if (__atomic_load_n(&gBt.standby, __ATOMIC_ACQUIRE) == kRunning) clear_wait(current_thread(), THREAD_AWAKENED);
+            else thread_block(THREAD_CONTINUE_NULL);
+            __atomic_store_n(&gBt.workerPending, 0u, __ATOMIC_RELEASE);
+            continue;
+        }
+
         // Always drain hardware RX FIFO and feed H4/IBS state machine even when /dev/cu.BLTH is closed,
         // so WCN7850 WAKE_IND (0xFD) receives WAKE_ACK (0xFC) and never stalls.
         for (;;) {
@@ -688,11 +792,17 @@ void runB2Loop()
 
         const bool reconfigure = coex2g != gBt.h4.coex_2g_active;
         const bool pending = reconfigure || x1e_bt_tty_tx_pending() > 0u;
-        uint32_t pm = __atomic_load_n(&gBt.standby, __ATOMIC_ACQUIRE);
+        const uint32_t pm = __atomic_load_n(&gBt.standby, __ATOMIC_ACQUIRE);
         const bool ready = x1e_bt_h4_tx_ready(&gBt.h4, pending, pm != kRunning);
-        if (pm == kPreparing && !pending && gBt.h4.ibs.asleep && !gBt.h4.ibs.attempts)
-            (void)__atomic_compare_exchange_n(&gBt.standby, &pm, kQuiet, false,
-                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (pm == kPreparing && !pending && gBt.h4.ibs.asleep && !gBt.h4.ibs.attempts) {
+            if (const int e = x1e_geni_uart_stop(&gBt.uart)) x1ebt_log("the port did not stop for sleep: %d\n", e);
+            gBt.portStopped = true;
+            continue;
+        }
+        if (gBt.h4.ibs.lost) {
+            recoverController();
+            continue;
+        }
         if (ready && reconfigure)
             x1e_bt_h4_set_coex_2g(&gBt.h4, coex2g);
         // Drain host TX FIFO -> H4 adapter -> GENI UART
@@ -812,29 +922,7 @@ void workerThread(void *, wait_result_t)
     }
 
     (void)initAddon();
-    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 0);
-    IOSleep(100);
-
-    tlmmPinWrite(kGpioCts, (1u << 2) | 2u, -1); // bus-hold
-    tlmmPinWrite(kGpioRts, (1u << 2) | 0u, -1); // no-pull
-    tlmmPinWrite(kGpioTx,  (1u << 2) | 0u, -1); // no-pull
-    tlmmPinWrite(kGpioRx,  (1u << 2) | 3u, -1); // pull-up
-
-    tlmmPinWrite(kGpioBtEn, (7u << 6) | (1u << 9), 1);
-    IOSleep(60);
-
-    x1e_geni_uart_flush_rx(&gBt.uart);
-    x1ebt_log("BT_EN raised, GENI_IOS=%#x, starting QCA boot (baud=%u, scan=%u)\n",
-              rd32(gBt.se6.va, X1E_GENI_IOS), gBt.targetBaud, gBt.runScan);
-
-    uint32_t panel = 0;
-    const bool acer = PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) && panel == 2;
-    struct x1e_qca_bt_ops btops = {
-        nullptr, btUartWrite, btUartRead, btUartSetBaud, btUartSetFlow,
-        btUartFlushRx, btDelayMs, btNowMs, btGetFw, btAlloc, btFree, btlogC,
-        btRxTraceReset, btRxTraceDump, acer && gBt.mode == 4
-    };
-    e = x1e_qca_bt_boot(&btops, gBt.targetBaud, gBt.localBdaddr, gBt.runScan != 0, &gBt.info);
+    e = bootController();
     gBt.lastError = e;
     gBt.status = e ? -1 : 2;
 
@@ -989,10 +1077,10 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         const auto &ibs = gBt.h4.ibs;
         n += snprintf(buf + n, sizeof(buf) - n,
                       "ibs: enabled=%u asleep=%u waiting=%u sleep=%u ack=%u retry=%u error=%u rx_sleep=%llu rx_wake=%llu "
-                      "quiet=%u busy=%u wait_ms=%u\n",
+                      "quiet=%u busy=%u wait_ms=%u resumes=%u port_restarts=%u reboots=%u\n",
                       ibs.enabled, ibs.asleep, ibs.attempts, ibs.sleeps, ibs.acks, ibs.retries,
                       ibs.errors, gBt.h4.stats.ibs_sleep_ind_rx, gBt.h4.stats.ibs_wake_ind_rx,
-                      gBt.quiet, gBt.busy, gBt.lastWaitMs);
+                      gBt.quiet, gBt.busy, gBt.lastWaitMs, gBt.resumes, gBt.portRestarts, gBt.reboots);
     }
     if (n < 0)
         n = 0;

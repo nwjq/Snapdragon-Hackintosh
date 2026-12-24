@@ -80,6 +80,7 @@ struct x1e_bt_h4 {
     // The controller and the host each vote separately for their UART TX.
     struct {
         bool enabled, asleep;
+        bool lost;      // no answer: send nothing before the owner has brought the controller back
         unsigned attempts, sleeps, acks, retries, errors;
         uint64_t sent_ms, last_ms;
     } ibs;
@@ -131,6 +132,8 @@ void x1e_bt_h4_set_coex_enabled(struct x1e_bt_h4 *h4, bool enabled);
 void x1e_bt_h4_set_coex_2g(struct x1e_bt_h4 *h4, bool active);
 bool x1e_bt_h4_tx_ready(struct x1e_bt_h4 *h4, bool pending, bool suspending);
 void x1e_bt_h4_reset(struct x1e_bt_h4 *h4);
+void x1e_bt_h4_try_again(struct x1e_bt_h4 *h4);     // our side was set up anew, ask the controller again
+void x1e_bt_h4_power_cycled(struct x1e_bt_h4 *h4);  // it starts from nothing, and awake
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len);
 void x1e_bt_h4_feed_rx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len);
 

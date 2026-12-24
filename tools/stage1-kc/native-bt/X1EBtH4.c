@@ -223,22 +223,23 @@ static void load_default_vsc_rules_locked(struct x1e_bt_h4 *h4)
 bool x1e_bt_h4_tx_ready(struct x1e_bt_h4 *h4, bool pending, bool suspending)
 {
     if (!h4->ibs.enabled) return true;
+    if (h4->ibs.lost) return false;
     uint64_t now = h4->ops.now_ms(h4->ops.ctx);
     if (h4->ibs.asleep) {
         if (!pending && !h4->ibs.attempts) return false;
         if (h4->ibs.attempts && now - h4->ibs.sent_ms < 100) return false;
         const uint8_t wake = H4_IBS_WAKE_IND;
-        if (h4->ibs.attempts < 2 && !h4->ops.emit_to_uart(h4->ops.ctx, &wake, 1)) {
+        if (h4->ibs.attempts < 10 && !h4->ops.emit_to_uart(h4->ops.ctx, &wake, 1)) {
             if (h4->ibs.attempts++) ++h4->ibs.retries;
             h4->ibs.sent_ms = now;
             ++h4->stats.ibs_wake_ind_tx;
             return false;
         }
-        // Revert to the previous transport behaviour after bounded retries.
-        h4->ibs.enabled = h4->ibs.asleep = false;
+        // A controller that sleeps through a second of this does not hear commands either.
+        h4->ibs.lost = true;
         h4->ibs.attempts = 0;
         ++h4->ibs.errors;
-        return true;
+        return false;
     }
     if (pending || h4->tx_pos || h4->host_cmd_inflight || h4->deferred_tx_len ||
         h4->suppress_next_2005_cc || h4->coex_fsm || h4->coex_reconfig_pending)
@@ -246,9 +247,9 @@ bool x1e_bt_h4_tx_ready(struct x1e_bt_h4 *h4, bool pending, bool suspending)
     if (!suspending && now - h4->ibs.last_ms < 2000) return true;
     const uint8_t sleep = H4_IBS_SLEEP_IND;
     if (h4->ops.emit_to_uart(h4->ops.ctx, &sleep, 1)) {
-        h4->ibs.enabled = false;
+        h4->ibs.lost = true;
         ++h4->ibs.errors;
-        return true;
+        return false;
     }
     ++h4->ibs.sleeps;
     h4->ibs.asleep = true;
@@ -817,6 +818,22 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->coex_fsm = COEX_FSM_IDLE;
     h4->coex_wait_opcode = 0u;
     h4->coex_hold_tx_len = 0u;
+}
+
+void x1e_bt_h4_try_again(struct x1e_bt_h4 *h4)
+{
+    h4->ibs.lost = false;
+    h4->ibs.asleep = true;
+    h4->ibs.attempts = 0;
+}
+
+void x1e_bt_h4_power_cycled(struct x1e_bt_h4 *h4)
+{
+    x1e_bt_h4_reset(h4);
+    h4->peer_asleep = false;
+    h4->ibs.lost = h4->ibs.asleep = false;
+    h4->ibs.attempts = 0;
+    h4->ibs.last_ms = h4->ops.now_ms(h4->ops.ctx);
 }
 
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)

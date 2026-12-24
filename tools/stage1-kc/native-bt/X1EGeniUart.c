@@ -333,6 +333,14 @@ void x1e_geni_uart_set_flow(struct x1e_geni_uart *u, bool hw_flow)
     }
 }
 
+int x1e_geni_uart_stop(struct x1e_geni_uart *u)
+{
+    x1e_geni_uart_set_flow(u, false);
+    x1e_geni_uart_poll_rx(u);
+    const int tx = stop_tx(u), rx = stop_rx(u);
+    return tx ? tx : rx;
+}
+
 static void rx_ring_push(struct x1e_geni_uart *u, uint8_t b)
 {
     if (u->rx_trace_en && u->rx_trace_len < sizeof(u->rx_trace))

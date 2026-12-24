@@ -300,8 +300,22 @@ static void test_uart_idle(void)
     CHECK(!x1e_bt_h4_tx_ready(&h, true, false) && !h.ibs.retries);
     ++m.now_ms;
     CHECK(!x1e_bt_h4_tx_ready(&h, true, true) && h.ibs.retries == 1);
+    for (unsigned i = 2; i < 10; ++i) {
+        m.now_ms += 100;
+        CHECK(!x1e_bt_h4_tx_ready(&h, true, true) && !h.ibs.lost && h.ibs.retries == i);
+    }
     m.now_ms += 100;
-    CHECK(x1e_bt_h4_tx_ready(&h, true, true) && !h.ibs.enabled && h.ibs.errors == 1);
+    size_t sent = m.uart_tx.count;
+    CHECK(!x1e_bt_h4_tx_ready(&h, true, true) && h.ibs.lost && h.ibs.errors == 1);
+    CHECK(!x1e_bt_h4_tx_ready(&h, true, false) && m.uart_tx.count == sent);      // nothing into the void
+    x1e_bt_h4_try_again(&h);
+    CHECK(!x1e_bt_h4_tx_ready(&h, true, false) && m.uart_tx.count == sent + 1 && m.uart_tx.data[sent][0] == wake);
+    x1e_bt_h4_feed_rx(&h, &ack, 1);
+    CHECK(x1e_bt_h4_tx_ready(&h, true, false) && !h.ibs.lost && h.ibs.acks == 2);
+    h.ibs.lost = h.ibs.asleep = h.peer_asleep = h.host_cmd_inflight = true;
+    x1e_bt_h4_power_cycled(&h);
+    CHECK(!h.peer_asleep && !h.host_cmd_inflight && h.ibs.last_ms == m.now_ms);
+    CHECK(x1e_bt_h4_tx_ready(&h, true, false) && !h.ibs.asleep);
 
     init_fixture(&h, &m);
     h.ibs.enabled = true;
@@ -312,16 +326,16 @@ static void test_uart_idle(void)
     CHECK(x1e_bt_h4_tx_ready(&h, false, true) && !m.uart_tx.count);
     h.deferred_tx_len = 0;
     m.fail_write = true;
-    CHECK(x1e_bt_h4_tx_ready(&h, false, true));
-    CHECK(!h.ibs.enabled && !h.ibs.asleep && !h.ibs.sleeps && h.ibs.errors == 1);
+    CHECK(!x1e_bt_h4_tx_ready(&h, false, true));
+    CHECK(h.ibs.lost && !h.ibs.asleep && !h.ibs.sleeps && h.ibs.errors == 1);
     m.fail_write = false;
-    h.ibs.enabled = true;
+    h.ibs.lost = false;
     CHECK(!x1e_bt_h4_tx_ready(&h, false, true));
     x1e_bt_h4_feed_rx(&h, &ack, 1); // stale ACK, no wake outstanding
     CHECK(h.ibs.asleep && !h.ibs.acks);
     m.fail_write = true;
-    CHECK(x1e_bt_h4_tx_ready(&h, true, false));
-    CHECK(!h.ibs.enabled && !h.ibs.asleep && !h.ibs.attempts && h.ibs.errors == 2);
+    CHECK(!x1e_bt_h4_tx_ready(&h, true, false));
+    CHECK(h.ibs.lost && !h.ibs.attempts && h.ibs.errors == 2);
 }
 
 int main(void)
