@@ -432,6 +432,9 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("#address-cells", u32(2)),
             ("#size-cells", u32(2)),
             ("model", cstr(effective_root_model)),
+            # The chip that apps are told of (ChipID 0x8132). Without a name MobileGestalt's HardwarePlatform is NULL, and the
+            # Siri voices (sirittsd, axassetsd) crash comparing it.
+            ("platform-name", b"t8132".ljust(32, b"\0")),
             *target_props,
             ("manufacturer", cstr("Apple Inc.")),
             ("serial-number", cstr(serial_number)),
