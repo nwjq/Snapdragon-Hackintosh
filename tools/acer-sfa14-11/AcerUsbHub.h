@@ -13,7 +13,7 @@ class HubIdle {
 public:
     static constexpr uint64_t idleMs = 10000, retryMs = 60000;
     static constexpr unsigned superSpeedMs = 100, resumeRetryMs = 250, resumeTries = 20;
-    static constexpr unsigned failLimit = 3, sure = 5;
+    static constexpr unsigned failLimit = 3, sure = 5, laterMs = 2000, laterTries = 30;
 
     // Hub: uint32_t read(bool usb3); void write(bool usb3, uint32_t); uint64_t now(); void wait(unsigned ms);
     //      bool unused(); bool pause(bool on) asks the system to stop or restart all traffic to the chip.
@@ -30,8 +30,14 @@ public:
             leave(hub);
             return false;
         }
-        const uint32_t ports = (two & 0x1ebu) * 31u + (three & 0x1ebu);
         const uint64_t now = hub.now();
+        if (resuming) { // devices the system has not taken back yet are of no use, so go on asking
+            if (sleeping || now - since < laterMs) return false;
+            since = now;
+            resuming = hub.pause(false) ? 0u : resuming - 1u;
+            return false;
+        }
+        const uint32_t ports = (two & 0x1ebu) * 31u + (three & 0x1ebu);
         if (ports != seen || sleeping || !enabled || __atomic_exchange_n(&wanted, 0u, __ATOMIC_SEQ_CST)) {
             seen = ports;
             since = now;
@@ -109,12 +115,13 @@ private:
             ok = hub.pause(false);
         }
         fails = ok ? 0u : fails + 1u;
+        resuming = ok ? 0u : laterTries;
         since = hub.now();
         __atomic_store_n(&wanted, 0u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&down, 0u, __ATOMIC_SEQ_CST);
     }
 
-    uint32_t down = 0, wanted = 0, seen = 0, clear = 0;
+    uint32_t down = 0, wanted = 0, seen = 0, clear = 0, resuming = 0;
     uint64_t since = 0, parkedAt = 0;
     bool hasThree = false, slept = false;
 };

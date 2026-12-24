@@ -66,6 +66,14 @@ int main()
         assert(!h.tick(f, false, true) && f.log == "HrH0S0uuuu" && !h.fails && !f.paused); // devices come back late
         assert(!run(h, f, 9000));
     }
+    { // devices that take longer than that are asked for again, not for ever, and nothing is parked meanwhile
+        Fake f; HubIdle h; assert(run(h, f, 13000)); f.notReady = 24; h.want();
+        assert(!h.tick(f, false, true) && h.fails == 1 && f.paused && !h.parked()); f.log.clear();
+        assert(!run(h, f, 5000) && f.log == "uu" && f.paused); assert(!run(h, f, 3000, true) && f.log == "uu");
+        assert(!run(h, f, 6000) && f.log == "uuuu" && !f.paused); assert(run(h, f, 90000) && h.naps == 2);
+        f.notReady = 1000; h.want(); assert(!h.tick(f, false, true)); f.log.clear();
+        run(h, f, 59500); assert(f.log.size() == 29);
+    }
     { // unplugged or reset while parked: nothing to resume on that port
         Fake f; HubIdle h; assert(run(h, f, 13000)); f.log.clear(); f.two = f.three = 0x0e0002a0;
         assert(!h.tick(f, false, true) && f.log == "u");
