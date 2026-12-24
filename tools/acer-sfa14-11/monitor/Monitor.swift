@@ -84,7 +84,8 @@ private final class Meter {
 final class Monitor: ObservableObject {
     static let history = 1800.0
 
-    @Published var reading: AcerReading
+    /// Only a panel that can be seen is laid out again for a new reading. The menu bar item reads it by itself.
+    var reading: AcerReading { willSet { if visible { objectWillChange.send() } } }
     @Published var period = 60
     @Published var message = ""
     @Published var pinned: Bool { didSet { store.set(pinned, forKey: "pinned"); pinChanged?() } }
@@ -102,6 +103,7 @@ final class Monitor: ObservableObject {
     private var rows = [String]()
     private var timer: Timer?
     private var visible = false
+    private var screenOff = false
     private var readingNow = false
     private let meter = Meter()
     private let store = UserDefaults.standard
@@ -116,6 +118,11 @@ final class Monitor: ObservableObject {
         pinned = store.bool(forKey: "pinned")
         showMore = store.bool(forKey: "more")
         label = BarLabel(rawValue: store.string(forKey: "label") ?? "") ?? .power
+        for (name, off) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.screen(off: off) }
+            }
+        }
     }
 
     /// Whole-machine power on battery, CPU activity on the adapter, unless picked by hand.
@@ -143,16 +150,27 @@ final class Monitor: ObservableObject {
         }
     }
 
-    /// Once a second with the panel open or while recording, every five seconds for the menu bar.
+    /// Once a second with the panel open or while recording, every five seconds for the menu bar, not at all with the screen off.
     func run(visible: Bool) {
+        if visible { objectWillChange.send() }
         self.visible = visible
         schedule()
         update()
     }
+    private func screen(off: Bool) {
+        screenOff = off
+        schedule()
+        guard !off else { return }
+        update()
+        // Loads are the difference between two readings.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.update() }
+    }
     private func schedule() {
-        let step = visible || recording != nil ? 1.0 : 5.0
-        guard timer?.timeInterval != step else { return }
+        let step = recording != nil ? 1.0 : screenOff ? 0 : visible ? 1.0 : 5.0
+        guard timer?.timeInterval ?? 0 != step else { return }
         timer?.invalidate()
+        timer = nil
+        guard step > 0 else { return }
         let next = Timer(timeInterval: step, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.update() }
         }
