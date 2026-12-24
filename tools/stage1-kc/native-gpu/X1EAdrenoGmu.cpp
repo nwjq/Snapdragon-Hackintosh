@@ -1565,9 +1565,10 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (cBoost > 0 && rtLock == 0 &&
             (realComputeBurst || (hasLastCompute && nowNs >= lastComputeNs && (nowNs - lastComputeNs) <= 80000000ULL && loadPct >= 45u))) {
             const uint32_t floorOpp = x1e_dcvs::clampOpp(static_cast<uint32_t>(cBoost), minOpp, effMaxOpp);
-            if (want < floorOpp)
+            if (want < floorOpp) {
                 want = floorOpp;
-            dcvsState.downCount = 0u;
+                dcvsState.downCount = 0u;
+            }
         }
         if (mode && (inputActive || animActive) && rtLock == 0) {
             uint32_t floor = x1e_power::gpuFloor;
