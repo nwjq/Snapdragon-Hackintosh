@@ -75,8 +75,11 @@ static constexpr uint32_t kGmuCm3FwInitResult     = 0x1F81Cu;
 static constexpr uint32_t kGmuCm3Cfg              = 0x1F82Du;
 static constexpr uint32_t kGmuPowerCounterEnable  = 0x1F840u;
 static constexpr uint32_t kGmuPowerCounterSelect0 = 0x1F841u;
+static constexpr uint32_t kGmuPowerCounterSelect1 = 0x1F842u;
+static constexpr uint32_t kGmuPowerCounterXoclk4L = 0x1F84Cu;
 static constexpr uint32_t kGmuPowerCounterXoclk0L = 0x1F844u;
 static constexpr uint32_t kGmuPowerCounterXoclk0H = 0x1F845u;
+static constexpr uint32_t kGmuRpmhPowerState      = 0x1F8ECu;
 static constexpr uint32_t kGmuCxFalIntf           = 0x1F8F0u;
 static constexpr uint32_t kGmuCxFalNextIntf       = 0x1F8F1u;
 static constexpr uint32_t kGmuHfiCtrlStatus       = 0x1F980u;
@@ -100,7 +103,9 @@ static constexpr uint32_t kGmuRbbmIntUnmaskedStat = 0x23B0Cu; // byte 0x8EC30
 static constexpr uint32_t kGmuAoGpuCxBusyMask     = 0x23B0Eu;
 static constexpr uint32_t kGmuAhbFenceCtrl        = 0x23B10u; // byte 0x8EC40
 static constexpr uint32_t kGmuAhbFenceRange0      = 0x23B11u;
+static constexpr uint32_t kGmuAhbFenceStatus      = 0x23B13u;
 static constexpr uint32_t kGmuAhbFenceStatusClr   = 0x23B14u;
+static constexpr uint32_t kGmuKeepalive           = 0x1F8C3u; // two, the other one is for ring switches
 
 // RSCC register dword offsets (relative to 0x03d50000)
 static constexpr uint32_t kRsccStatus0Drv0        = 0x0004u;
@@ -393,6 +398,10 @@ struct GmuBringupState {
     uint32_t hfiTimeouts = 0;   // messages in a row without any answer
     bool hfiReady = false;
     bool oobGpuSetHeld = false;
+    IOLock *gxLock = nullptr;   // leaf lock, guards the two below and oobGpuSetHeld
+    uint32_t gxUsers = 0;
+    volatile bool ifpcWanted = false, ifpc = false; // ifpc: the running firmware has it switched on
+    uint32_t ifpcFailures = 0;
     bool tablesCached = false;
     uint32_t fwVer = 0;
     HfiPerfTableMsg cachedPerfMsg{};
@@ -592,8 +601,11 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
         uint32_t word = (i == 0) ? hdrWord : src[i];
         cmdRing[(widx + i) % qsz] = word;
     }
+    // Messages start at multiples of four dwords in both queues, the firmware skips to the next one.
+    uint32_t end = widx + dwords;
+    for (; end % 4u; ++end) cmdRing[end % qsz] = 0xFAFAFAFAu;
     __asm__ volatile("dsb sy" ::: "memory");
-    qCmd->write_index = (widx + dwords) % qsz;
+    qCmd->write_index = end % qsz;
     __asm__ volatile("dsb sy" ::: "memory");
 
     // Ring HOST2GMU doorbell bit 0
@@ -611,7 +623,7 @@ static bool hfiSendAndWaitAck(uint32_t msgId, const void *payload, uint32_t byte
             if (rDwords == 0) rDwords = 1;
             uint32_t retHdr = rspRing[(ridx + 1u) % qsz];
             uint32_t errCode = rspRing[(ridx + 2u) % qsz];
-            ridx = (ridx + rDwords) % qsz;
+            ridx = ((ridx + rDwords + 3u) & ~3u) % qsz;
             qRsp->read_index = ridx;
             __asm__ volatile("dsb sy" ::: "memory");
 
@@ -1104,15 +1116,44 @@ static bool buildAndCacheHfiTables()
     return true;
 }
 
-static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, bool verbose)
+// Keeps GX on: bit 30 asks, the GMU answers with bit 31, writing bit 31 ends it.
+static bool setGxHold(bool hold, unsigned *elapsedUs)
+{
+    if (!hold) {
+        gmuWr(gGmu.gmuCore.va, kHost2GmuIntrSet, 1u << 31);
+        gGmu.oobGpuSetHeld = false;
+        return true;
+    }
+    gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 1u << 31);
+    gmuWr(gGmu.gmuCore.va, kHost2GmuIntrSet, 1u << 30);
+    bool ack = false;
+    unsigned us = 0;
+    for (; us < 50000u && !ack; us += 5u) {
+        ack = gmuRd(gGmu.gmuCore.va, kGmu2HostIntrInfo) & (1u << 31);
+        if (!ack) IODelay(5);
+    }
+    if (ack) gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 1u << 31);
+    gGmu.oobGpuSetHeld = ack && x1eGmuIsGxPowered();
+    if (elapsedUs) *elapsedUs = us;
+    return gGmu.oobGpuSetHeld;
+}
+
+static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, bool verbose, bool ifpc = false)
 {
     if (!gpuccVa || !buildAndCacheHfiTables())
         return false;
 
     if (!gGmu.hfiLock) gGmu.hfiLock = IOLockAlloc();
+    if (!gGmu.gxLock) gGmu.gxLock = IOLockAlloc();
 
     if (!hfiSendAndWaitAck(4u, &gGmu.cachedPerfMsg, sizeof(gGmu.cachedPerfMsg), "PERF_TABLE", verbose)) return false;
     if (!hfiSendAndWaitAck(3u, &gGmu.cachedBwMsg, sizeof(gGmu.cachedBwMsg), "BW_TABLE", verbose)) return false;
+
+    // Collapse between frames, feature 9 with the usual hysteresis. Nothing happens while GX is held on.
+    if (ifpc) {
+        struct __attribute__((packed)) { uint32_t header, feature, enable, data; } ifpcMsg = { 0, 9u, 1u, 0x1680u };
+        if (!hfiSendAndWaitAck(11u, &ifpcMsg, sizeof(ifpcMsg), "FEATURE_IFPC", verbose)) return false;
+    }
 
     struct __attribute__((packed)) { uint32_t header, handle; } coreStart = { 0, 0 };
     if (!hfiSendAndWaitAck(14u, &coreStart, sizeof(coreStart), "CORE_FW_START", verbose)) return false;
@@ -1136,29 +1177,15 @@ static bool sendStartupHfiAndOobGx(volatile uint32_t *gpuccVa, uint32_t gpuOpp, 
 
     // Trigger OOB GPU_SET (set bit 30, ack bit 31) to power on GX!
     uint32_t gxBefore = rd32(gpuccVa, kCcGxGdscr);
-    gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 1u << 31);
-    gmuWr(gGmu.gmuCore.va, kHost2GmuIntrSet, 1u << 30);
-    bool oobAck = false;
     unsigned elapsedUs = 0;
-    for (unsigned i = 0; i < 500u; i++) {
-        uint32_t g2h = gmuRd(gGmu.gmuCore.va, kGmu2HostIntrInfo);
-        if (g2h & (1u << 31)) {
-            gmuWr(gGmu.gmuCore.va, kGmu2HostIntrClr, 1u << 31);
-            oobAck = true;
-            elapsedUs = i * 100u;
-            break;
-        }
-        IODelay(100);
+    IOLockLock(gGmu.gxLock);
+    const bool held = setGxHold(true, &elapsedUs);
+    IOLockUnlock(gGmu.gxLock);
+    if (verbose || !held) {
+        IOLog("[x1e-gpu] OOB GPU_SET: %s (%u us) GX_GDSCR=%#x -> %#x\n",
+              held ? "ACK" : "TIMEOUT", elapsedUs, gxBefore, rd32(gpuccVa, kCcGxGdscr));
     }
-
-    uint32_t gxAfter = rd32(gpuccVa, kCcGxGdscr);
-    bool gxOn = (gxAfter != 0xFFFFFFFFu) && ((gxAfter & 0x80000000u) != 0u);
-    gGmu.oobGpuSetHeld = (oobAck && gxOn);
-    if (verbose || !oobAck || !gxOn) {
-        IOLog("[x1e-gpu] OOB GPU_SET: %s (%u us) GX_GDSCR=%#x -> %#x (on=%u)\n",
-              oobAck ? "ACK" : "TIMEOUT", elapsedUs, gxBefore, gxAfter, gxOn ? 1u : 0u);
-    }
-    return oobAck && gxOn;
+    return held;
 }
 
 static void enableGmuBusyCounter()
@@ -1166,6 +1193,8 @@ static void enableGmuBusyCounter()
     gmuWr(gGmu.gmuCore.va, kGmuAoGpuCxBusyMask, 0xFF000000u);
     uint32_t sel = gmuRd(gGmu.gmuCore.va, kGmuPowerCounterSelect0);
     gmuWr(gGmu.gmuCore.va, kGmuPowerCounterSelect0, (sel & ~0xFFu) | (1u << 5));
+    sel = gmuRd(gGmu.gmuCore.va, kGmuPowerCounterSelect1);
+    gmuWr(gGmu.gmuCore.va, kGmuPowerCounterSelect1, (sel & ~0xFFu) | 4u); // collapses between frames
     gmuWr(gGmu.gmuCore.va, kGmuPowerCounterEnable, 1u);
 }
 
@@ -1758,10 +1787,9 @@ bool x1eGmuPowerDownToSlumber()
         return true;
 
     // 1. Release OOB_GPU_SET if held (set bit 31 = OOB_GPU_CLEAR)
-    if (gGmu.oobGpuSetHeld) {
-        gmuWr(gGmu.gmuCore.va, kHost2GmuIntrSet, 1u << 31);
-        gGmu.oobGpuSetHeld = false;
-    }
+    if (gGmu.gxLock) IOLockLock(gGmu.gxLock);
+    if (gGmu.oobGpuSetHeld) setGxHold(false, nullptr);
+    if (gGmu.gxLock) IOLockUnlock(gGmu.gxLock);
 
     // 2. Disable XO busy power counter
     gmuWr(gGmu.gmuCore.va, kGmuPowerCounterEnable, 0u);
@@ -1848,7 +1876,19 @@ bool x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback)
         return false;
     }
 
-    if (!sendStartupHfiAndOobGx(gGmu.gpuccVa, wakeOpp, false)) {
+    bool ifpc = __atomic_load_n(&gGmu.ifpcWanted, __ATOMIC_ACQUIRE);
+    bool started = sendStartupHfiAndOobGx(gGmu.gpuccVa, wakeOpp, ifpc && !gGmu.ifpc, ifpc);
+    if (!started && ifpc) {
+        ++gGmu.ifpcFailures;
+        ifpc = false;
+        __atomic_store_n(&gGmu.ifpcWanted, false, __ATOMIC_RELEASE);
+        IOLog("[x1e-gpu] no collapse between frames: the firmware did not start with it, INIT_RES=%#x GX_GDSCR=%#x\n",
+              gmuRd(gGmu.gmuCore.va, kGmuCm3FwInitResult), rd32(gGmu.gpuccVa, kCcGxGdscr));
+        started = bootGmuCm3AndHfi(/*reloadFirmware=*/true, /*verbose=*/true) &&
+                  sendStartupHfiAndOobGx(gGmu.gpuccVa, wakeOpp, true);
+    }
+    __atomic_store_n(&gGmu.ifpc, started && ifpc, __ATOMIC_RELEASE);
+    if (!started) {
         IOLog("[x1e-gpu] GMU Slumber wake HFI/OOB FAILED (GX_GDSCR=%#x)\n",
               rd32(gGmu.gpuccVa, kCcGxGdscr));
         return false;
@@ -1865,12 +1905,98 @@ bool x1eGmuIsGxPowered()
     return (gdscr != 0xFFFFFFFFu) && ((gdscr & 0x80000000u) != 0u);
 }
 
-void x1eGmuHalt()
+bool x1eGmuGxAcquire()
 {
+    if (!gGmu.gxLock) return x1eGmuIsGxPowered();
+    IOLockLock(gGmu.gxLock);
+    ++gGmu.gxUsers;
+    unsigned us = 0;
+    if (!gGmu.oobGpuSetHeld && gGmu.hfiReady && !setGxHold(true, &us)) {
+        IOLog("[x1e-gpu] GX hold failed after %u us, GX_GDSCR=%#x\n", us, rd32(gGmu.gpuccVa, kCcGxGdscr));
+        x1eGmuNoteFault("GX hold");
+    }
+    const bool on = gGmu.oobGpuSetHeld;
+    IOLockUnlock(gGmu.gxLock);
+    return on;
+}
+
+void x1eGmuGxRelease()
+{
+    if (!gGmu.gxLock) return;
+    IOLockLock(gGmu.gxLock);
+    if (gGmu.gxUsers) --gGmu.gxUsers;
+    if (!gGmu.gxUsers && gGmu.ifpc && gGmu.ifpcWanted && gGmu.oobGpuSetHeld && gGmu.hfiReady) setGxHold(false, nullptr);
+    IOLockUnlock(gGmu.gxLock);
+}
+
+bool x1eGmuIfpcOn() { return __atomic_load_n(&gGmu.ifpc, __ATOMIC_ACQUIRE); }
+bool x1eGmuIfpcWanted() { return __atomic_load_n(&gGmu.ifpcWanted, __ATOMIC_ACQUIRE); }
+
+void x1eGmuSetIfpc(bool on)
+{
+    if (!gGmu.gxLock) return;
+    // Switching it on takes a start of the firmware, so it comes with the next wake of the sleeping GPU.
+    __atomic_store_n(&gGmu.ifpcWanted, on, __ATOMIC_RELEASE);
+    // Off works at once, GX stays held from here on. The firmware keeps the feature until it starts again, and has to be
+    // put to sleep accordingly.
+    X1EGpuGxUse apply;
+}
+
+bool x1eGmuWaitCollapsed()
+{
+    IOLockLock(gGmu.gxLock);
+    if (!gGmu.gxUsers && gGmu.oobGpuSetHeld) setGxHold(false, nullptr); // held for good while switched off
+    IOLockUnlock(gGmu.gxLock);
+    constexpr uint32_t collapsed = 3u;
+    uint32_t state = 0;
+    for (unsigned us = 0; us < 20000u; us += 20u) {
+        state = gmuRd(gGmu.gmuCore.va, kGmuRpmhPowerState);
+        if (state == collapsed && !x1eGmuIsGxPowered()) return true;
+        IODelay(20);
+    }
+    IOLog("[x1e-gpu] GX stays on, state %#x GX_GDSCR=%#x users=%u held=%d\n", state,
+          rd32(gGmu.gpuccVa, kCcGxGdscr), gGmu.gxUsers, gGmu.oobGpuSetHeld);
+    return false;
+}
+
+bool x1eGmuWaitActive()
+{
+    for (unsigned us = 0; us < 100000u; us += 2u) {
+        if (!(gmuRd(gGmu.gmuCore.va, kGmuRpmhPowerState) & 0xFu)) return true;
+        IODelay(2);
+    }
+    return false;
+}
+
+// Kept until the next boot, the log fills up with what follows.
+static char gFirstFault[288];
+
+void x1eGmuNoteFault(const char *what)
+{
+    volatile uint32_t *va = gGmu.gmuCore.va;
+    if (gFirstFault[0] || !va) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    snprintf(gFirstFault, sizeof(gFirstFault),
+             "%s at %llu ms: state=%#x fence=%#x/%#x keepalive=%u/%u GX_GDSCR=%#x g2h=%#x ao=%#x init=%#x users=%u held=%d ifpc=%d",
+             what, ns / 1000000ULL, gmuRd(va, kGmuRpmhPowerState), gmuRd(va, kGmuAhbFenceCtrl), gmuRd(va, kGmuAhbFenceStatus),
+             gmuRd(va, kGmuKeepalive), gmuRd(va, kGmuKeepalive + 1u), rd32(gGmu.gpuccVa, kCcGxGdscr),
+             gmuRd(va, kGmu2HostIntrInfo), gmuRd(va, kGmuAoHostIntrStatus), gmuRd(va, kGmuCm3FwInitResult),
+             gGmu.gxUsers, gGmu.oobGpuSetHeld, gGmu.ifpc);
+    IOLog("[x1e-gpu] first fault: %s\n", gFirstFault);
+}
+
+const char *x1eGmuFirstFault() { return gFirstFault; }
+
+void x1eGmuHalt(bool keepIfpc)
+{
+    if (!keepIfpc && __atomic_exchange_n(&gGmu.ifpcWanted, false, __ATOMIC_ACQ_REL))
+        IOLog("[x1e-gpu] no collapse between frames until the next boot, GMU answers=%d\n", gGmu.oobGpuSetHeld);
     if (gGmu.hfiLock) IOLockLock(gGmu.hfiLock); // a message on its way gets its answer or gives up
     gGmu.hfiReady = false;
     if (gGmu.hfiLock) IOLockUnlock(gGmu.hfiLock);
     gGmu.oobGpuSetHeld = false;
+    __atomic_store_n(&gGmu.ifpc, false, __ATOMIC_RELEASE);
     // Its votes have to be through, and a closed fence swallows what is written to GX.
     for (uint32_t tcs = 0; tcs < kRsccNumTcs; ++tcs)
         for (unsigned us = 0; us < 1000u && !(rd32(gGmu.rscc.va, (kRsccTcs0StatusA740 + tcs * kRsccTcsStride) * 4u) & 1u); us += 10u)
@@ -1895,6 +2021,11 @@ bool x1eGmuCutPower()
     return off;
 }
 
+uint32_t x1eGmuIfpcCount()
+{
+    return gGmu.hfiReady ? gmuRd(gGmu.gmuCore.va, kGmuPowerCounterXoclk4L) : 0u;
+}
+
 void x1eGmuPreSystemSleep()
 {
     __atomic_store_n(&gGmu.systemSleeping, true, __ATOMIC_RELEASE);
@@ -1911,6 +2042,9 @@ void x1eGmuStartDcvs()
 {
     uint32_t wantDcvs = 0u;
     PE_parse_boot_argn("x1e-gpu-dcvs", &wantDcvs, sizeof(wantDcvs));
+    uint32_t ifpcArg = 0u;
+    PE_parse_boot_argn("x1e-gpu-ifpc", &ifpcArg, sizeof(ifpcArg));
+    if (ifpcArg) x1eGmuSetIfpc(true);
     uint32_t slumberArg = 0u;
     PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg));
     const int32_t mode = slumberArg == x1e_slumber::kDisplayOffOnly ? 3 : (slumberArg ? 1 : 0);

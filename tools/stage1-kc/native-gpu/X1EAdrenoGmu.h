@@ -41,9 +41,27 @@ uint32_t x1eGmuGetCurMHz();
 bool     x1eGmuPowerDownToSlumber();
 bool     x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback = nullptr);
 bool     x1eGmuIsGxPowered();
+
+// Power collapse between frames (IFPC): the GMU switches the graphics core (GX) off as soon as both rings are idle and
+// on again with the next submission. The command stream forbids it while a submission runs (CP_SET_MARKER).
+// GX registers may only be touched in between with GX held on. Holding wakes the core. Thread context.
+bool     x1eGmuGxAcquire();
+void     x1eGmuGxRelease();
+void     x1eGmuSetIfpc(bool on);
+bool     x1eGmuIfpcOn();     // now, in the running firmware
+bool     x1eGmuIfpcWanted();
+uint32_t x1eGmuIfpcCount();
+bool     x1eGmuWaitCollapsed(); // both rings idle, GX held by nobody
+bool     x1eGmuWaitActive();    // the wake from a collapse is over, not only far enough for register writes
 // After a hang, instead of x1eGmuPowerDownToSlumber: stop the firmware, with GX left as it is, then take the power away.
-void     x1eGmuHalt();
+void     x1eGmuHalt(bool keepIfpc);
 bool     x1eGmuCutPower();
+void     x1eGmuNoteFault(const char *what); // keeps the first one
+const char *x1eGmuFirstFault();
+struct X1EGpuGxUse {
+    const bool on = x1eGmuGxAcquire();
+    ~X1EGpuGxUse() { x1eGmuGxRelease(); }
+};
 void     x1eGmuPreSystemSleep();
 void     x1eGmuPostSystemWake();
 

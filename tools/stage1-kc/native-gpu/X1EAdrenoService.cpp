@@ -1994,11 +1994,11 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
         return EPERM;
     X1EGpuSlumberStats ss{};
     x1eGpuGetSlumberStats(&ss);
-    char buf[416] = {};
+    char buf[800] = {};
     uint64_t busyNs = 0;
     const bool measured = x1eGmuReadBusyNs(&busyNs);
     snprintf(buf, sizeof(buf),
-             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u busy_ns=%llu measured=%d scan=%llu waits=%llu",
+             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u busy_ns=%llu measured=%d scan=%llu waits=%llu ifpc=%d collapses=%u irq_fenced=%llu first_fault=[%s]",
              __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE),
              ss.slumbering ? 1 : 0,
              ss.gxPowered ? 1 : 0,
@@ -2013,7 +2013,8 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
              static_cast<unsigned long long>(ss.maxWakeUs),
              x1eGmuGetCurMHz(), static_cast<unsigned long long>(busyNs), measured ? 1 : 0,
              __atomic_load_n(&gScanQueries, __ATOMIC_RELAXED),
-             __atomic_load_n(&gScanWaits, __ATOMIC_RELAXED));
+             __atomic_load_n(&gScanWaits, __ATOMIC_RELAXED),
+             x1eGmuIfpcOn() ? 1 : 0, x1eGmuIfpcCount(), static_cast<unsigned long long>(ss.irqFenced), x1eGmuFirstFault());
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
@@ -2022,6 +2023,21 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_stats,
                   nullptr, 0,
                   x1eGpuSlumberStatsSysctl, "A",
                   "X1E G-2a: GMU Slumber statistics and live GX power state");
+
+static int x1eGpuIfpcSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = x1eGmuIfpcWanted() ? 1 : 0;
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 0 && value != 1) return EINVAL;
+    x1eGmuSetIfpc(value != 0);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_ifpc,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuIfpcSysctl, "I",
+                  "Switch the GPU core off between frames (0=off, 1=on)");
 
 static int x1eGpuTlbBatchSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2135,6 +2151,7 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_llcc_probe);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_ifpc);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_batch);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_contig2m_alloc);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_oc_max_opp);

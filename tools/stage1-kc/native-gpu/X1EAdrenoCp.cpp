@@ -134,10 +134,12 @@ static constexpr uint32_t kRegTpl1NcModeCntl      = 0x0B604u;
 static constexpr uint32_t kRegSecvidTsbBase       = 0x0F800u;
 static constexpr uint32_t kRegSecvidTsbSize       = 0x0F802u;
 static constexpr uint32_t kRegSecvidTsbCntl       = 0x0F803u;
+static constexpr uint32_t kRegGmuKeepalive        = 0x1F8C3u;
 static constexpr uint32_t kRegGmuPreemptKeepalive = 0x1F8C4u;
 static constexpr uint32_t kRegGmuCgcMode          = 0x23B09u;
 static constexpr uint32_t kRegGmuCgcDelay         = 0x23B0Au;
 static constexpr uint32_t kRegGmuCgcHyst          = 0x23B0Bu;
+static constexpr uint32_t kRegGmuAhbFenceCtrl     = 0x23B10u;
 static constexpr uint32_t kRegGmuAhbFenceStatus   = 0x23B13u;
 
 static const uint32_t kA740Hwcg[][2] = {
@@ -172,6 +174,13 @@ static const uint32_t kA730Protect[][2] = {
     {44,0x80a9f878}, {47,0x8001f8c0},
 };
 
+// Restored by the SQE only after a collapse between frames, followed by CP_PROTECT_REG[0..47].
+static const uint32_t kIfpcRegs[] = {
+    0xb608, 0xb609, 0xb60a, 0xb60b, 0xb60c, // TPL1_BICUBIC_WEIGHTS_TABLE
+    0x0500, 0xb604, 0xae02, 0x0843, 0x084f, // RBBM_PERFCTR_CNTL, TPL1/SP_NC_MODE_CNTL, CP_DBG_ECO_CNTL, CP_PROTECT_CNTL
+};
+
+// Restored after a collapse and after a ring switch.
 static const uint32_t kA740PwrupRegs[] = {
     0x0e09, 0x0e0a, 0x0e07, 0x0e08, 0x0e0b, 0x0e0c, 0x0e0d, 0x0e0e,
     0x0e17, 0x0e01, 0x8e08, 0x8e28, 0x8e50, 0x0e3a, 0x0e19, 0xb602,
@@ -462,6 +471,8 @@ struct CpState {
     // G-2a / G-2b: GMU Slumber runtime power collapse state & telemetry
     volatile bool     slumbering = false;
     volatile bool     systemSleepBlocked = false;
+    uint64_t alwaysOnTicks = 0, alwaysOnCntvct = 0; // since the last start of the GMU
+    uint64_t irqFenced = 0; // interrupts that found the registers closed
     uint64_t          savedAlwaysOnTicks = 0ULL;
     uint64_t          slumberEnterCntvct = 0ULL;
     volatile uint64_t slumberEntries = 0ULL;
@@ -603,6 +614,19 @@ static void gpuIrqHandler(void *)
     volatile uint32_t *gpu = gCp.gpu;
     if (!gpu || __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
         return;
+
+    // With collapse between frames GX may be about to go: keep it on, then wait until its registers answer.
+    // If they do not, the interrupt is still pending and comes again.
+    struct Keep {
+        volatile uint32_t *gmu;
+        ~Keep() { if (gmu) gmuWr(gmu, kRegGmuKeepalive, 0u); }
+    } keep{x1eGmuIfpcOn() ? gCp.gmuCore : nullptr};
+    if (keep.gmu) {
+        gmuWr(keep.gmu, kRegGmuKeepalive, 1u);
+        unsigned us = 0;
+        while (gmuRd(keep.gmu, kRegGmuAhbFenceCtrl) && us < 100u) { IODelay(1); ++us; }
+        if (us == 100u) { __atomic_add_fetch(&gCp.irqFenced, 1ULL, __ATOMIC_RELAXED); return; }
+    }
 
     uint32_t status = gpuRd(gpu, kRegRbbmInt0Status);
     if (status) {
@@ -1230,15 +1254,26 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
     gpuWr(gpuVa, kRegCpRbWptr, 0u);
     gpuWr(gpuVa, kRegCpScratch2, 0u);
 
-    // Build pwrup_reglist (16-byte header + 16 {reg, val} preemption pairs)
+    // Build pwrup_reglist: a 16-byte header, {reg, val} pairs for a collapse between frames, 16 pairs for that and for
+    // preemption, then {aperture, reg, val} for registers that BR and BV each have.
     volatile uint8_t *pwBytes = reinterpret_cast<volatile uint8_t *>(gCp.pwrup.cpu);
     for (uint32_t i = 0; i < 16u; i++) pwBytes[i] = 0;
     uint32_t pwCount = sizeof(kA740PwrupRegs) / sizeof(kA740PwrupRegs[0]);
-    pwBytes[13] = static_cast<uint8_t>(pwCount); // preemption count
-    for (uint32_t i = 0; i < pwCount; i++) {
-        gCp.pwrup.cpu[4u + i * 2u]     = kA740PwrupRegs[i];
-        gCp.pwrup.cpu[4u + i * 2u + 1] = gpuRd(gpuVa, kA740PwrupRegs[i]);
+    constexpr uint32_t ifpcCount = sizeof(kIfpcRegs) / sizeof(kIfpcRegs[0]);
+    pwBytes[12] = static_cast<uint8_t>(ifpcCount + 48u);
+    pwBytes[13] = static_cast<uint8_t>(pwCount);
+    pwBytes[14] = 2u;
+    volatile uint32_t *entry = gCp.pwrup.cpu + 4u;
+    auto keep = [&](uint32_t reg) { *entry++ = reg; *entry++ = gpuRd(gpuVa, reg); };
+    for (uint32_t i = 0; i < ifpcCount; i++) keep(kIfpcRegs[i]);
+    for (uint32_t i = 0; i < 48u; i++) keep(kRegCpProtect + i);
+    for (uint32_t i = 0; i < pwCount; i++) keep(kA740PwrupRegs[i]);
+    for (uint32_t pipe = 1u; pipe <= 2u; pipe++) {
+        gpuWr(gpuVa, kRegCpApertureHost, pipe << 12);
+        *entry++ = pipe << 12;
+        keep(kRegGrasNcModeCntl);
     }
+    gpuWr(gpuVa, kRegCpApertureHost, 0u);
     __asm__ volatile("dsb sy" ::: "memory");
 
     // Start SQE microcontroller!
@@ -1320,6 +1355,7 @@ static bool wakeFromSlumberLocked();
 static void keepAlwaysOnLocked()
 {
     gCp.savedAlwaysOnTicks = readAlwaysOnRawLocked();
+    gCp.alwaysOnTicks = 0;
     gCp.slumberEnterCntvct = readCntvctEl0();
 }
 
@@ -1329,7 +1365,7 @@ static void waitBusHalted(uint32_t reg, uint32_t mask)
 }
 
 // Stops everything where it is, so that the power can go.
-static void haltGpuLocked()
+static void haltGpuLocked(bool keepIfpc)
 {
     volatile uint32_t *gpu = gCp.gpu;
     // The registers of GX answer only with its power on, a read without it resets the machine.
@@ -1341,7 +1377,7 @@ static void haltGpuLocked()
     }
     // From here on nobody else looks at them.
     __atomic_store_n(&gCp.slumbering, true, __ATOMIC_SEQ_CST);
-    x1eGmuHalt();
+    x1eGmuHalt(keepIfpc);
     if (gCp.preemptAllocated) gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
 
     if (powered) {
@@ -1383,19 +1419,21 @@ static bool recoverHungGpuLocked(const char *reason)
 
     bool ok = false;
     for (unsigned attempt = 0; attempt < 2u && !ok; ++attempt) {
+        X1EGpuGxUse gx;
         if (!attempt) {
             auto reg = [gpu, on = x1eGmuIsGxPowered()](uint32_t dw) { return on ? gpuRd(gpu, dw) : 0u; };
             const uint64_t far = rd32(smmu, gCp.cb0Off + 0x60u) | (static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x64u)) << 32);
-            IOLog("[x1e-gpu] HANG RECOVERY START (reason=%s): seqno=%llu done=%u/%u rptr=%u/%u wptr=%u/%u loaded=%u armed=%u RBBM=%#x STATUS3=%#x INT0=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x\n",
+            IOLog("[x1e-gpu] HANG RECOVERY START (reason=%s): seqno=%llu done=%u/%u rptr=%u/%u wptr=%u/%u loaded=%u armed=%u RBBM=%#x STATUS3=%#x INT0=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x GMU answers=%d\n",
                   reason ? reason : "unknown",
                   static_cast<unsigned long long>(gCp.seqno),
                   gCp.memptrs[0].cpu[1], gCp.preemptAllocated ? gCp.memptrs[1].cpu[1] : 0u,
                   gCp.memptrs[0].cpu[0], reg(kRegCpRbRptr), gCp.wptr[0],
                   gCp.preemptAllocated ? gCp.wptr[1] : 0u, gCp.preempt.loadedRing, gCp.preempt.armed ? 1u : 0u,
                   reg(kRegRbbmStatus), reg(kRegRbbmStatus3), reg(kRegRbbmInt0Status), reg(kRegCpHwFault),
-                  rd32(smmu, gCp.cb0Off + 0x58u), static_cast<unsigned long long>(far), rd32(smmu, gCp.cb0Off + 0x68u));
+                  rd32(smmu, gCp.cb0Off + 0x58u), static_cast<unsigned long long>(far), rd32(smmu, gCp.cb0Off + 0x68u), gx.on);
         }
-        haltGpuLocked();
+        // An app that hangs the GPU is no reason to stop saving power. The firmware not answering, or no end of hangs, is.
+        haltGpuLocked(gx.on && gCp.recoveries < 3u);
         ok = x1eGmuCutPower() && wakeFromSlumberLocked();
     }
 
@@ -1437,6 +1475,7 @@ static bool wakeFromSlumberLocked()
     if (!gpu || !smmu || !gmuCore)
         return false;
 
+    X1EGpuGxUse gx;
     const uint64_t tWakeStart = readCntvctEl0();
     bool coldFallback = false;
     if (!x1eGmuPowerUpFromSlumber(6u, &coldFallback)) {
@@ -1535,22 +1574,33 @@ static bool enterSlumberLocked(bool forceWaitIdle)
         }
     }
 
-    // Wait briefly for in-flight hardware execution to reach idle
-    if (forceWaitIdle) {
-        for (unsigned i = 0; i < 200u && (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u); i++)
-            IODelay(100);
-    } else if (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u) {
+    const bool ifpc = x1eGmuIfpcOn();
+    {
+        X1EGpuGxUse gx;
+        // Wait briefly for in-flight hardware execution to reach idle
+        if (forceWaitIdle) {
+            for (unsigned i = 0; i < 200u && (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u); i++)
+                IODelay(100);
+        } else if (gpuRd(gCp.gpu, kRegRbbmStatus) & ~1u) {
+            return false;
+        }
+
+        keepAlwaysOnLocked();
+
+        if (gCp.preemptAllocated)
+            gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
+        if (!ifpc) {
+            gpuWr(gCp.gpu, kRegRbbmInt0Mask, 0u);
+            gpuWr(gCp.gpu, kRegRbbmIntClearCmd, 0xFFFFFFFFu);
+            gpuWr(gCp.gpu, kRegCpSqeCntl, 0u);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    // The GMU takes GX down together with the SQE. It has to be done with that before it is asked to sleep itself.
+    if (ifpc && !x1eGmuWaitCollapsed()) {
+        __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
-
-    keepAlwaysOnLocked();
-
-    if (gCp.preemptAllocated)
-        gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
-    gpuWr(gCp.gpu, kRegRbbmInt0Mask, 0u);
-    gpuWr(gCp.gpu, kRegRbbmIntClearCmd, 0xFFFFFFFFu);
-    gpuWr(gCp.gpu, kRegCpSqeCntl, 0u);
-    __asm__ volatile("dsb sy" ::: "memory");
 
     // Set slumbering BEFORE GX_GDSC drops so gpuIrqHandler/readTimestamp never touch GX MMIO
     __atomic_store_n(&gCp.slumbering, true, __ATOMIC_RELEASE);
@@ -1590,7 +1640,7 @@ static bool writeWptrFenced(uint32_t value)
     gpuWr(gCp.gpu, kRegCpRbWptr, value);
     if (!gCp.gmuCore)
         return true;
-    for (unsigned tries = 0u; tries < 200u; tries++) {
+    for (unsigned tries = 0u; tries < 2000u; tries++) {
         __asm__ volatile("dsb sy" ::: "memory");
         uint32_t st = gmuRd(gCp.gmuCore, kRegGmuAhbFenceStatus);
         if (!(st & 1u))
@@ -1599,6 +1649,7 @@ static bool writeWptrFenced(uint32_t value)
         IODelay(10);
         gpuWr(gCp.gpu, kRegCpRbWptr, value);
     }
+    x1eGmuNoteFault("ring write");
     return false;
 }
 
@@ -1689,6 +1740,8 @@ static void nudgePreemptYieldLocked(uint32_t hwWptr)
 
 static void markPreemptDeadLocked(const char *why)
 {
+    x1eGmuNoteFault(why);
+    X1EGpuGxUse gx;
     gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
     __asm__ volatile("dsb sy" ::: "memory");
     gCp.preempt.dead = true;
@@ -1721,10 +1774,14 @@ static bool triggerSwitchLocked(uint32_t targetRing, bool usesGmem)
 
     const uint64_t infoIova = (targetRing == 0u) ? kIovaSmmuInfo0 : kIovaSmmuInfo1;
     const uint64_t recIova  = (targetRing == 0u) ? kIovaPreemptRec0 : kIovaPreemptRec1;
+    // The first write wakes a collapsed core and goes through before the GMU is done with that. The switch interrupts the
+    // GMU, so it waits for it, as the vendor driver does.
     if (!preemptWr32(kRegCpCtxSwitchSmmuInfo, static_cast<uint32_t>(infoIova)) ||
+        (x1eGmuIfpcOn() && !x1eGmuWaitActive()) ||
         !preemptWr32(kRegCpCtxSwitchSmmuInfo + 1u, static_cast<uint32_t>(infoIova >> 32)) ||
         !preemptWr32(kRegCpCtxSwitchPrivNs, static_cast<uint32_t>(recIova)) ||
         !preemptWr32(kRegCpCtxSwitchPrivNs + 1u, static_cast<uint32_t>(recIova >> 32))) {
+        x1eGmuNoteFault("ring switch");
         gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
         return false;
     }
@@ -1732,6 +1789,7 @@ static bool triggerSwitchLocked(uint32_t targetRing, bool usesGmem)
 
     const uint32_t cntl = (1u << 0) | (1u << 6) | (1u << 9) | (usesGmem ? (1u << 8) : 0u); // 0x341
     if (!preemptWr32(kRegCpCtxSwitchCntl, cntl)) {
+        x1eGmuNoteFault("ring switch start");
         gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
         return false;
     }
@@ -2446,16 +2504,20 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     }
     x1eAdrenoRecordSurfaceWrites(writePages, writeCount, writesComplete, fence, r);
     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
+    bool arrived = true;
     if (usePreempt) {
         if (gCp.currentRing[r] && !gCp.preempt.armed) {
-            writeWptrFenced(gCp.wptr[r]);
+            arrived = writeWptrFenced(gCp.wptr[r]);
         } else {
             gCp.restoreWptr[r] = true;
             driveSwitchLocked();
         }
     } else {
-        gpuWr(gCp.gpu, kRegCpRbWptr, gCp.wptr[0]);
+        arrived = writeWptrFenced(gCp.wptr[0]);
     }
+    // The core did not come on for it, so the firmware is gone. No use in waiting for the fence.
+    if (!arrived && gCp.recoverEnabled && !recoverHungGpuLocked("ring write"))
+        markContextLostLocked();
     updateSharedStatus();
     *outFence = fence;
     if (outRing)
@@ -2529,7 +2591,8 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                     uint64_t far = static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x60u)) |
                                    (static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x64u)) << 32);
                     uint32_t fsynr0 = rd32(gCp.smmu, gCp.cb0Off + 0x68u);
-                    const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+                    X1EGpuGxUse gx;
+                    const bool asleep = !gx.on;
                     IOLog("[x1e-gpu] WaitFence(IRQ) TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x irq=%llu/%llu slow=%llu (slumber=%d)\n",
                           ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
                           asleep ? 0u : gpuRd(gCp.gpu, kRegRbbmStatus),
@@ -2599,7 +2662,8 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
         if (mach_absolute_time() >= deadline) {
             if (timeoutNs >= 100000000ULL) {
                 __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);   // not a fault, see the IRQ path
-                const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+                X1EGpuGxUse gx;
+                const bool asleep = !gx.on;
                 IOLog("[x1e-gpu] WaitFence TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x (slumber=%d)\n",
                       ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
                       asleep ? 0u : gpuRd(gCp.gpu, kRegRbbmStatus),
@@ -2643,6 +2707,15 @@ uint64_t x1eGpuReadTimestamp()
     if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE)) {
         ts = x1e_slumber::interpolateAlwaysOnCounter(
             gCp.savedAlwaysOnTicks, gCp.slumberEnterCntvct, readCntvctEl0());
+    } else if (x1eGmuIfpcOn()) {
+        // Both counters run from the same crystal. Not worth switching the core on for.
+        const uint64_t now = readCntvctEl0();
+        if (!gCp.alwaysOnTicks) {
+            X1EGpuGxUse gx;
+            gCp.alwaysOnTicks = readAlwaysOnRawLocked();
+            gCp.alwaysOnCntvct = readCntvctEl0();
+        }
+        ts = gCp.alwaysOnTicks + (now - gCp.alwaysOnCntvct);
     } else {
         ts = readAlwaysOnRawLocked();
     }
@@ -2851,7 +2924,8 @@ void x1eGpuSetLlcc(bool enable)
     if (!gCp.ready || !gCp.lock || !gCp.gpu)
         return;
     IOLockLock(gCp.lock);
-    if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) && x1eGmuIsGxPowered()) {
+    X1EGpuGxUse gx;
+    if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) && gx.on) {
         gpuWr(gCp.gpu, kRegGbifScacheCntl1, enable ? kGbifScacheCntl1Scid9 : 0u);
         gpuWr(gCp.gpu, kRegGbifScacheCntl0, enable ? kGbifScacheCntl0Scid9 : 0u);
         IOLog("[x1e-gpu] runtime LLCC=%d -> GBIF_SCACHE_CNTL0=%#x CNTL1=%#x\n",
@@ -2867,7 +2941,8 @@ void x1eGpuReadScacheRegs(uint32_t *outCntl0, uint32_t *outCntl1)
     uint32_t c0 = 0u, c1 = 0u;
     if (gCp.ready && gCp.lock && gCp.gpu) {
         IOLockLock(gCp.lock);
-        if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) && x1eGmuIsGxPowered()) {
+        X1EGpuGxUse gx;
+        if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) && gx.on) {
             c0 = gpuRd(gCp.gpu, kRegGbifScacheCntl0);
             c1 = gpuRd(gCp.gpu, kRegGbifScacheCntl1);
         }
@@ -2893,6 +2968,7 @@ void x1eGpuGetSlumberStats(X1EGpuSlumberStats *out)
     out->enabled           = (__atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE) > 0);
     out->slumbering        = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
     out->gxPowered         = x1eGmuIsGxPowered();
+    out->irqFenced         = __atomic_load_n(&gCp.irqFenced, __ATOMIC_RELAXED);
     out->entries           = __atomic_load_n(&gCp.slumberEntries, __ATOMIC_RELAXED);
     out->wakes             = __atomic_load_n(&gCp.slumberWakes, __ATOMIC_RELAXED);
     out->warmWakes         = __atomic_load_n(&gCp.slumberWarmWakes, __ATOMIC_RELAXED);
