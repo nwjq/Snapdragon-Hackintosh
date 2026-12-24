@@ -843,6 +843,25 @@ static bool powerOffVpuLocked(uint32_t *outMvs0cGdsc, uint32_t *outMvs0Gdsc)
     return collapsedOk;
 }
 
+static bool gClockRefused; // until the next power-up, which takes the PLL through reset
+
+// Changes the running PLL without a pause for the decoder, as Linux does with this type (Lucid Evo): new divider, then latch.
+static bool latchPll(uint32_t hz)
+{
+    const uint32_t xo = 19200000u, mode = kVccPll0 + kPllMode, latch = 1u << 14, taken = 1u << 13, locked = 1u << 31;
+    gVpu.vcc.upd32(kVccPll0 + kPllLVal, 0xffffu, hz / xo);
+    gVpu.vcc.wr32(kVccPll0 + kPllAlpha, static_cast<uint32_t>((static_cast<uint64_t>(hz % xo) << 16) / xo));
+    gVpu.vcc.upd32(mode, latch, latch);
+    IODelay(1);
+    bool ok = gVpu.vcc.rd32(mode) & taken;
+    gVpu.vcc.upd32(mode, latch, 0u);
+    for (unsigned i = 0; ok && !(gVpu.vcc.rd32(mode) & locked); ++i) {
+        IODelay(1);
+        ok = i < 200u;
+    }
+    return ok;
+}
+
 static bool bringUpClocksAndPower(uint32_t pllHz)
 {
     if (gVpu.clocksUp) return true;
@@ -876,6 +895,8 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
                                 (gVpu.vcc.rd32(kVccPll0 + kPllMode) & 1u) != 0u &&
                                 (gVpu.vcc.rd32(kVccPll0 + kPllMode) & (1u << 31)) != 0u);
     if (!alreadyLocked) {
+        // The PLL takes the divider when it leaves reset or by the latch of latchPll(). Stopped alone, it goes on with the last one.
+        gVpu.vcc.upd32(kVccPll0 + kPllMode, (1u << 2), 0u);
         const uint32_t calLVal = lVal | (0x44u << 16) | (0x44u << 24);
         gVpu.vcc.wr32(kVccPll0 + kPllLVal,      calLVal);
         gVpu.vcc.wr32(kVccPll0 + kPllAlpha,     alpha);
@@ -937,6 +958,9 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
         }
         gVpu.vcc.upd32(kVccPll0 + kPllUserCtl, 7u, 7u); /* OUT_MASK */
         gVpu.vcc.upd32(kVccPll0 + kPllMode, 1u, 1u);    /* OUTCTRL = 1 */
+    } else if (!latchPll(pllHz)) {
+        IOLog("[x1e-vpu33] running PLL0 did not take %u Hz\n", pllHz);
+        return false;
     }
 
     /* video_cc_mvs0_clk_src RCG: force ROOT_EN, select parent 1 (PLL0_OUT_MAIN), hid_div=1 */
@@ -961,6 +985,7 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
     const uint32_t mvs0Div  = (gVpu.vcc.rd32(kVccMvs0Div) & 0xFu) + 1u;
     const uint32_t mvs0cDiv = (gVpu.vcc.rd32(kVccMvs0cDiv) & 0xFu) + 1u;
     gVpu.mvs0Mhz = (pllHz / 1000000u) / (mvs0Div ? mvs0Div : 1u);
+    gClockRefused = false;
 
     if (!enableBranch(gVpu.vcc, kVccMvs0cCbcr, false)) {
         IOLog("[x1e-vpu33] MVS0C CBCR halt timeout cbcr=%#x\n", gVpu.vcc.rd32(kVccMvs0cCbcr));
@@ -992,29 +1017,14 @@ static bool bringUpClocksAndPower(uint32_t pllHz)
     return true;
 }
 
-// Changes the running PLL without a pause for the decoder, as Linux does with this type (Lucid Evo): new divider, then latch.
 static void setCoreClock(uint32_t mhz)
 {
-    static bool refused;
-    if (refused || !gVpu.clocksUp || !gVpu.vcc.va || mhz == gVpu.mvs0Mhz) return;
-    const uint32_t hz = mhz >= 481u ? kMaxOppPllHz : mhz >= 366u ? kMidOppPllHz : kBootOppPllHz, xo = 19200000u;
-    const uint32_t mode = kVccPll0 + kPllMode, latch = 1u << 14, taken = 1u << 13, locked = 1u << 31;
-    gVpu.vcc.upd32(kVccPll0 + kPllLVal, 0xffffu, hz / xo);
-    gVpu.vcc.wr32(kVccPll0 + kPllAlpha, static_cast<uint32_t>((static_cast<uint64_t>(hz % xo) << 16) / xo));
-    gVpu.vcc.upd32(mode, latch, latch);
-    IODelay(1);
-    const uint32_t got = gVpu.vcc.rd32(mode);
-    gVpu.vcc.upd32(mode, latch, 0u);
-    bool ok = got & taken;
-    for (unsigned i = 0; ok && !(gVpu.vcc.rd32(mode) & locked); ++i) {
-        IODelay(1);
-        ok = i < 200u;
-    }
-    if (ok) {
+    if (gClockRefused || !gVpu.clocksUp || !gVpu.vcc.va || mhz == gVpu.mvs0Mhz) return;
+    if (latchPll(mhz >= 481u ? kMaxOppPllHz : mhz >= 366u ? kMidOppPllHz : kBootOppPllHz)) {
         gVpu.mvs0Mhz = mhz;
     } else {
-        refused = true;
-        IOLog("[x1e-vpu33] clock change to %u MHz not taken, mode %#x. No more changes\n", mhz, got);
+        gClockRefused = true;
+        IOLog("[x1e-vpu33] clock change to %u MHz not taken, mode %#x\n", mhz, gVpu.vcc.rd32(kVccPll0 + kPllMode));
     }
 }
 
