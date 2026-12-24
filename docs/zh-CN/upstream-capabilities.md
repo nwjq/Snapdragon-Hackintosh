@@ -229,7 +229,7 @@ Windows 刚开机的几分钟后台很忙，会读到 5–14 W，要等安静后
 - 漏广播的原因在主机侧，不在固件。省电时广播帧的对端编号常为 0，上游 ath12k 只按编号查对端，查不到就当成未加密帧丢弃。按发送方地址补查后全部收到（`a563cb3`）。这一处值得报给上游。
 - 同机 Windows 省电时单播延迟 6–160 毫秒，说明网卡同样在打盹，200 个广播收到 199 个。
 
-**四个系统服务反复拉起。** `mobileactivationd`、`ospredictiond`、`xprotectd`、`prngseedd` 在本机起不来，launchd 每 10 秒重试一次。前两个改用上游的替身 `x1e-absentd`，后两个停用，日志里不再出现重试。静止功耗没有可测变化。
+**五个系统服务反复拉起。** `mobileactivationd`、`ospredictiond`、`xprotectd`、`prngseedd` 在本机起不来，launchd 每 10 秒重试一次。`endpointsecurityd` 约每 33 秒退出重启一次。前两个改用上游的替身 `x1e-absentd`，后三个停用，不再重试。静止功耗没有可测变化。
 
 **参考来源。** 降压器电压用 RPMh 的 VoltSet 命令，寄存器和投票关系见 [Linux qcom-rpmh-regulator](https://github.com/torvalds/linux/blob/master/drivers/regulator/qcom-rpmh-regulator.c)。整机深睡需要唤醒控制器接管 GPIO，见 Linux 提交 `ad01c2b2f291` 和 `95f827ceb21e`。
 
