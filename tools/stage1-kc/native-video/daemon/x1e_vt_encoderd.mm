@@ -1219,7 +1219,8 @@ public:
     bool configured = false;
     bool invalidated = false;
     std::atomic<bool> invalidatedAtomic{false};
-    std::atomic<uint32_t> pendingEncodes{0};
+    std::atomic<uint32_t> pendingEncodes{0}, mostPending{0};
+    std::atomic<bool> liveClient{false}; /* it has set RealTime: rather lose a frame than be late */
 
     std::mutex mu;
     NSMutableDictionary *props = nil;
@@ -2159,14 +2160,14 @@ public:
                     std::lock_guard<std::mutex> elk(emitMu);
                     dpbFailSnap = dpbRewriteFailCount;
                 }
-                logMsg("closed cid=%u pid=%d %s %ux%u mode=%d tiles=%u: in=%llu out=%llu hit=%llu drop=%llu dpbFail=%u avgEnc=%.2fms avgSz=%.1fKB",
+                logMsg("closed cid=%u pid=%d %s %ux%u mode=%d tiles=%u: in=%llu out=%llu hit=%llu drop=%llu queued=%u dpbFail=%u avgEnc=%.2fms avgSz=%.1fKB",
                        clientId, pid, ccStr(codec).c_str(), width, height,
                        tileCfg.mode, count,
                        (unsigned long long)framesIn.load(std::memory_order_relaxed),
                        (unsigned long long)outSnap,
                        (unsigned long long)framesCacheHit.load(std::memory_order_relaxed),
                        (unsigned long long)framesDropped.load(std::memory_order_relaxed),
-                       dpbFailSnap, avgEnc, avgSz);
+                       mostPending.load(), dpbFailSnap, avgEnc, avgSz);
             }
         }
     }
@@ -2284,11 +2285,14 @@ public:
             const uint64_t req = h.request;
             auto self = shared_from_this();
 
-            /* 实时背压：4-Tile 模式允许 12 帧并行深度，单会话保持 6 帧，防止无界堆积 */
+            /* 实时背压：4-Tile 模式允许 12 帧并行深度，单会话保持 6 帧，防止无界堆积。
+             * An export sends as fast as it can and needs every one of its frames back, so those wait in line. */
             const bool realtimeTiles = isHighPerfScreenTile();
+            const bool mayDrop = realtimeTiles || liveClient;
             const uint32_t maxPending = realtimeTiles ? kMaxPendingTile : kMaxPendingSingle;
             const uint32_t queued = pendingEncodes.fetch_add(1u, std::memory_order_acq_rel);
-            if (queued >= maxPending) {
+            if (queued >= mostPending) mostPending = queued + 1u;
+            if (mayDrop && queued >= maxPending) {
                 pendingEncodes.fetch_sub(1u, std::memory_order_acq_rel);
                 framesDropped.fetch_add(1u, std::memory_order_relaxed);
                 sendReply(cc("efrm"), req, kVTVideoEncoderNotAvailableNowErr, true, 0);
@@ -2333,7 +2337,10 @@ public:
                 uint64_t seq = 0;
                 int32_t admissionError = 0;
                 {
-                    std::lock_guard<std::mutex> lock(self->emitMu);
+                    std::unique_lock<std::mutex> lock(self->emitMu);
+                    if (!mayDrop) /* until the client has taken some of its output */
+                        self->emitCv.wait_for(lock, std::chrono::seconds(60),
+                                              [&] { return self->emitStop || !self->emitWindow.full(); });
                     if (self->emitStop)
                         admissionError = kVtInvalidSession;
                     else if (!self->emitWindow.reserve(seq))
@@ -2815,6 +2822,7 @@ public:
                               !vpuProfileSupported(codec, nil, v, tileCfg.mode == 6 && isHighPerfScreenTile()))))
                 return kVtUnsupported;
             if (v) props[k] = v;
+            if ([k isEqualToString:@"RealTime"]) liveClient = [v isKindOfClass:[NSNumber class]] && [v boolValue];
             if (tileVts[0]) {
                 if (isHighPerfScreenTile() && tileCfg.mode >= 1) {
                     /* 高性能条带模式下核心控码与 GOP 参数已在创建时钉死，忽略运行期外部覆写，
