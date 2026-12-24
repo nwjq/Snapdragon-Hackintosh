@@ -12,11 +12,13 @@
 // The period register is double buffered and latched at the next scan. The first new frame can be 8.3 ms later than at
 // 120 Hz, and the following ones are not. Only the display's own thread enters, any thread may leave. The system still gets
 // about 120 ticks a second while the picture changes, so that content which wants more shows itself by its frames, the first
-// two after input.
+// two after input. At half rate the panel takes a frame only every other tick, so 120 frames a second can settle into 60 that
+// look like a 60 Hz picture. A steady 60 is therefore given the full rate for half a second now and then.
 namespace x1e_display {
 class IdleRefresh {
 public:
     static constexpr uint64_t idleMs = 200, pacedMs = 500, tickUs = 8333;
+    static constexpr uint64_t firstProbe = 15, lastProbe = 240; // frames, a quarter of a second to four
 
     // Hw: void lock(), unlock(); void period(unsigned tenths of the 120 Hz period); bool allowed().
     template<class Hw>
@@ -61,7 +63,12 @@ public:
         store(cadence, scan);
         const uint64_t run = ticks < 2 || (scan == 20 && (ticks == 3 || ticks == 5)) ? load(odd) + 1 : 0;
         store(odd, run);
-        if (run >= 3 || (input && ticks < 2)) active(hw, nowUs / 1000);
+        if (gap >= idleMs * 1000) store(probe, firstProbe);
+        const uint64_t steady = slow() && ticks == 2 ? load(held) + 1 : 0;
+        store(held, steady);
+        const bool ask = steady >= load(probe);
+        if (ask) { store(held, 0); store(probe, load(probe) < lastProbe ? load(probe) * 4 : lastProbe); }
+        if (run >= 3 || (input && ticks < 2) || ask) active(hw, nowUs / 1000);
         return ticks;
     }
 
@@ -103,7 +110,7 @@ private:
     static uint64_t load(const uint64_t &v) { return __atomic_load_n(&v, __ATOMIC_SEQ_CST); }
     static void store(uint64_t &v, uint64_t value) { __atomic_store_n(&v, value, __ATOMIC_SEQ_CST); }
     static uint64_t since(uint64_t now, uint64_t then) { return now > then ? now - then : 0; }
-    uint64_t last = 0, tenths = 0, shown = 0, changed = 0, cadence = 20, frameUs = 0, odd = 0;
+    uint64_t last = 0, tenths = 0, shown = 0, changed = 0, cadence = 20, frameUs = 0, odd = 0, held = 0, probe = firstProbe;
     uint32_t gaps[16] = {}, at = 0; // only from frame(), one swap at a time
 };
 } // namespace x1e_display

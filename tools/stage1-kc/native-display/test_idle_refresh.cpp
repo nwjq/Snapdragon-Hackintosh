@@ -57,6 +57,24 @@ int main()
     assert(play(98000, 40000) == 24);
     for (uint64_t i = 0; i < 4; ++i) r.frame(hw, 100000000 + i * 8333, false);
     assert(!r.slow() && hw.scans == 10);
+    // 120 frames a second that start on a still picture, where the panel takes one a scan: full rate within half a second,
+    // and it stays. A real 60 is at half rate most of the time.
+    auto run = [&](uint64_t startMs, uint64_t wantUs) {
+        r.active(hw, startMs - 5000);
+        assert(r.still(hw, startMs - 1000) && r.slow());
+        uint64_t slowMs = 0, lastSlow = 0;
+        for (uint64_t us = startMs * 1000, end = us + 20000000; us < end;) {
+            r.frame(hw, us, false);
+            r.still(hw, us / 1000);
+            const uint64_t scanUs = r.slow() ? 16667 : 8333, step = wantUs > scanUs ? wantUs : scanUs;
+            if (r.slow()) { slowMs += step / 1000; lastSlow = us / 1000 - startMs; }
+            us += step;
+        }
+        return wantUs < 10000 ? lastSlow : slowMs;
+    };
+    assert(run(300000, 8333) < 500);
+    assert(run(400000, 16667) > 16000);
+    r.active(hw, 500000);
     // Ticks: at line 16 of every scan, and evenly from there.
     using R = x1e_display::IdleRefresh;
     assert(R::toTick(16, 1000, 20, false) == 2000 && R::toTick(1900, 1000, 20, false) == 2116 && R::toTick(0, 1000, 20, false) == 2016);
@@ -70,7 +88,7 @@ int main()
                 assert((line + next) % scan == 16 || (paced && (line + next) % scan == 1016));
             }
     // Two threads: after the last activity the panel is never left at half rate.
-    std::atomic<uint64_t> t{200000}; std::atomic<bool> stop{false};
+    std::atomic<uint64_t> t{600000}; std::atomic<bool> stop{false};
     std::thread tick([&] { while (!stop) r.still(hw, t + 1000000); });
     for (int i = 0; i < 200000; ++i) { r.active(hw, ++t); }
     stop = true; tick.join(); r.active(hw, ++t); assert(hw.scans == 10 && !r.slow());
