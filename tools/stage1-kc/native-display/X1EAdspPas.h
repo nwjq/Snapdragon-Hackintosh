@@ -237,6 +237,7 @@ static ScmRet scmCall(uint32_t cmd, uint32_t arginfo, uint32_t pasId, uint64_t b
 {
     ScmRet r = { -1, 0, 0 };
     X1EScmLockGuard scmGuard(3u); // ownerTag 3 = ADSP PAS
+    const uint64_t begin = mach_absolute_time();
     for (unsigned busy = 0; busy < 20u; ++busy) {
         uint64_t fn = qcom_scm_fn(QCOM_SCM_SVC_PIL, cmd);
         uint64_t session = 0;
@@ -271,9 +272,11 @@ static ScmRet scmCall(uint32_t cmd, uint32_t arginfo, uint32_t pasId, uint64_t b
     if (gPas.traceCount < kMaxScmTrace) {
         gPas.trace[gPas.traceCount++] = { cmd, pasId, r.x0, r.x1, r.resumes };
     }
-    IOLog("[x1e-adsp-pas] SCM cmd=%u pas=%u b=%#llx c=%#llx -> x0=%lld x1=%#llx resumes=%u\n",
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
+    IOLog("[x1e-adsp-pas] SCM cmd=%u pas=%u b=%#llx c=%#llx -> x0=%lld x1=%#llx resumes=%u, %llu us\n",
           cmd, pasId, static_cast<unsigned long long>(b), static_cast<unsigned long long>(c),
-          static_cast<long long>(r.x0), static_cast<unsigned long long>(r.x1), r.resumes);
+          static_cast<long long>(r.x0), static_cast<unsigned long long>(r.x1), r.resumes, ns / 1000ULL);
     return r;
 }
 

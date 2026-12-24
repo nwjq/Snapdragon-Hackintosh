@@ -61,6 +61,7 @@ struct X1EPlatformShared {
     volatile uint64_t videoFrameAbs;   // its last frame or opened session
     volatile uint32_t usbSocketsParked; // USB-C sockets without a device whose SuperSpeed PHY is stopped, bit per connector
     void (*volatile usbSocketHoldFn)(uint32_t connector, uint32_t step); // 1 clocks on and held, 2 PHY runs, 0 parked again
+    void (*volatile loaderBusFn)(bool on); // keeps the crypto engine's way to memory open, see X1EPasBus.h
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
@@ -177,8 +178,10 @@ static inline void x1eNoteUserInteraction()
 struct X1EScmLockGuard {
     X1EPlatformShared *shared = nullptr;
     IOLock *locked = nullptr;
+    void (*bus)(bool) = nullptr;
 
-    explicit X1EScmLockGuard(uint32_t ownerTag, uint32_t waitMs = 300u)
+    // loader: a call that loads, checks, starts or stops the firmware of another processor
+    explicit X1EScmLockGuard(uint32_t ownerTag, uint32_t waitMs = 300u, bool loader = true)
     {
         shared = x1ePlatformSharedWait(waitMs);
         if (shared && shared->scmLock) {
@@ -189,12 +192,14 @@ struct X1EScmLockGuard {
             locked = shared->scmLock;
             __atomic_store_n(&shared->scmOwnerTag, ownerTag, __ATOMIC_RELEASE);
             __atomic_add_fetch(&shared->scmCallCount, 1ULL, __ATOMIC_RELAXED);
+            if (loader && (bus = __atomic_load_n(&shared->loaderBusFn, __ATOMIC_ACQUIRE))) bus(true);
         }
     }
 
     ~X1EScmLockGuard()
     {
         if (locked) {
+            if (bus) bus(false);
             if (shared)
                 __atomic_store_n(&shared->scmOwnerTag, 0u, __ATOMIC_RELEASE);
             IOLockUnlock(locked);

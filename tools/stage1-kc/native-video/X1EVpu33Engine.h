@@ -429,7 +429,7 @@ static ScmResult scmCall4(uint32_t svc, uint32_t cmd, uint32_t arginfo,
                           uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     ScmResult r = { -1, 0 };
-    X1EScmLockGuard scmGuard(5u); /* ownerTag 5 = VPU33 */
+    X1EScmLockGuard scmGuard(5u, 300u, svc == QCOM_SCM_SVC_PIL); /* ownerTag 5 = VPU33 */
     for (unsigned busy = 0; busy < 20u; ++busy) {
         uint64_t fn = qcom_scm_fn(svc, cmd);
         uint64_t session = 0;

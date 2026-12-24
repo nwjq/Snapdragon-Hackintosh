@@ -2231,6 +2231,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | 
             "X1E S1: HID/cursor 250ms input boost for gov=3 (0=off, 1=on)");
 
 #include "X1EMemoryVote.h"
+#include "X1EPasBus.h"
 #include "X1EUnusedBlocks.h"
 
 static uint32_t gX1ECpuGovQuietMs = 0u;
@@ -4166,7 +4167,7 @@ static int x1eAdspPasSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     }
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pas, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pas, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAdspPasSysctl, "I",
             "X1E 5.12: ADSP PAS/SCM loader (read=stage; write 1=read-only survey+PAS probe, 2=load full qcadsp8380.mbn)");
 
@@ -5126,6 +5127,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
             __atomic_store_n(&shared->powerMode, mode <= x1e_power::saver ? mode : 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&shared->inputBoostDisabled, (ib != 0u) ? 0u : 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&shared->wakeCpuGovFn, x1eWakeCpuGovAsync, __ATOMIC_RELEASE);
+            x1e_pas_bus::start(shared);
         }
     }
     x1e_unused_blocks::powerOff();
