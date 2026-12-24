@@ -1282,6 +1282,41 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
     return (got == magic);
 }
 
+static bool writeWptrFenced(uint32_t value);
+static bool isHwIdleAtWptrLocked(uint32_t *outHwWptr);
+static void initPreemptPagesLocked();
+
+// After a start of the CP, with both rings empty.
+static void startRingSwitchesLocked(volatile uint32_t *gpu, volatile uint32_t *smmu)
+{
+    // The start also ends a switch that got stuck. Without switches an app can hold up the window server, so try again
+    // unless it keeps happening.
+    gCp.preempt.reset(0u, gCp.preempt.timeouts >= 3u);
+    initPreemptPagesLocked();
+    if (!gCp.preemptReady || gCp.preempt.dead) return;
+
+    const uint64_t post0 = kIovaMemptrs0 + 64u;
+    const uint32_t prime[17] = {
+        pm4Type7(0x56u, 12u),
+        0u, 0u, 0u,
+        1u, static_cast<uint32_t>(kIovaPreemptRec0), static_cast<uint32_t>(kIovaPreemptRec0 >> 32),
+        3u, 0u, 0u,
+        4u, 0u, 0u,
+        pm4Type7(0x55u, 3u),
+        static_cast<uint32_t>(post0), static_cast<uint32_t>(post0 >> 32), 11u | (3u << 20),
+    };
+    ringSubmitAndWait(gpu, smmu, prime, 17u, "PREEMPT_PRIME");
+    // CP_CONTEXT_SWITCH_YIELD has to be the last packet: an idle ring that ends with anything else, like the fence above,
+    // does not give way to the other one.
+    const uint32_t yield[5] = { pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u };
+    ringEmitOn(0u, yield, 5u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    writeWptrFenced(gCp.wptr[0]);
+    // The CP is done with the records when it is idle.
+    for (unsigned us = 0; us < 1000u && !isHwIdleAtWptrLocked(nullptr); us++) IODelay(1);
+    initPreemptPagesLocked();
+}
+
 // G2 Hang Recovery: snapshot GPU/SMMU state, halt GBIF, clear CB0 faults,
 // pulse RBBM_SW_RESET_CMD, re-initialize A740/X1-85 hardware & Ring 0, and
 // wake any waiters blocked on stale fences. Caller must hold gCp.lock.
@@ -1362,21 +1397,13 @@ static bool recoverHungGpuLocked(const char *reason)
     gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
 
     if (ok) {
-        // Re-initialize preemption records/SMMU info and reset scheduler (keep dead flag)
         if (gCp.preemptAllocated) {
             const uint32_t curSeq = static_cast<uint32_t>(gCp.seqno);
             for (uint32_t r = 0; r < 2u; r++) {
                 gCp.memptrs[r].cpu[1] = curSeq;
                 gCp.memptrs[r].cpu[3] = curSeq;
-                x1e_gpu::writePreemptRecord(
-                    reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.preemptRec[r].cpu)),
-                    (r == 0u) ? kIovaRing0 : kIovaRing1,
-                    (r == 0u) ? kIovaMemptrs0 : kIovaMemptrs1,
-                    ((r == 0u) ? kIovaMemptrs0 : kIovaMemptrs1) + 8u,
-                    0x020Cu, 0u);
             }
-            __asm__ volatile("dsb sy" ::: "memory");
-            gCp.preempt.reset(0u, true);
+            startRingSwitchesLocked(gpu, smmu);
             if (gCp.queueTracker)
                 gCp.queueTracker->reset();
             if (gCp.statusLock && gCp.dualRing) {
@@ -1418,7 +1445,6 @@ static void markContextLostLocked()
     updateSharedStatus();
 }
 
-static void initPreemptPagesLocked();
 static void servicePreemptLocked();
 
 // G-2a: Fast transparent resume from GMU Slumber power collapse (caller holds gCp.lock).
@@ -1468,23 +1494,7 @@ static bool wakeFromSlumberLocked()
     if (gCp.preemptAllocated) {
         gCp.memptrs[1].cpu[1] = curSeq32;
         gCp.memptrs[1].cpu[3] = curSeq32;
-        initPreemptPagesLocked();
-        if (gCp.preemptReady && !gCp.preempt.dead) {
-            const uint64_t post0 = kIovaMemptrs0 + 64u;
-            uint32_t primeRing0[22] = {
-                pm4Type7(0x56u, 12u),
-                0u, 0u, 0u,
-                1u, static_cast<uint32_t>(kIovaPreemptRec0), static_cast<uint32_t>(kIovaPreemptRec0 >> 32),
-                3u, 0u, 0u,
-                4u, 0u, 0u,
-                pm4Type7(0x55u, 3u),
-                static_cast<uint32_t>(post0), static_cast<uint32_t>(post0 >> 32), 11u | (3u << 20),
-                pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,
-            };
-            ringSubmitAndWait(gpu, smmu, primeRing0, 22u, "SLUMBER_PREEMPT_PRIME");
-            initPreemptPagesLocked();
-        }
-        gCp.preempt.reset(0u, true);
+        startRingSwitchesLocked(gpu, smmu);
         if (gCp.queueTracker)
             gCp.queueTracker->reset();
         if (gCp.statusLock && gCp.dualRing) {

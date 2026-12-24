@@ -420,7 +420,7 @@ public:
             return PreemptAction::Completed;
         }
         const uint64_t elapsed = (nowUs > triggerUs) ? (nowUs - triggerUs) : 0ULL;
-        if (elapsed >= kPreemptSwitchTimeoutUs) {
+        if (elapsed >= kPreemptSwitchTimeoutUs && (nudgeCount || !hwIdleAtWptr)) { // it may be the first look since the start
             armed = false;
             dead = true;
             timeouts++;
@@ -429,6 +429,7 @@ public:
         if (hwIdleAtWptr) {
             if ((nudgeCount == 0u && elapsed >= kPreemptNudge1Us) ||
                 (nudgeCount == 1u && elapsed >= kPreemptNudge2Us)) {
+                if (elapsed >= kPreemptSwitchTimeoutUs) triggerUs = nowUs;
                 nudgeCount++;
                 nudges++;
                 return PreemptAction::Nudge;
