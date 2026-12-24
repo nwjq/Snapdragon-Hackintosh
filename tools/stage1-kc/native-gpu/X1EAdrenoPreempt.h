@@ -21,7 +21,10 @@ static constexpr uint32_t kPreemptAgingDefaultUs  = 20000u;    // 20 ms (avoid e
 static constexpr uint32_t kPreemptAgingSliceUs    = 600u;      // 0.6 ms (5.26: cap Ring 1 hold-off against WindowServer)
 static constexpr uint32_t kPreemptNudge1Us        = 10000u;    // 10 ms
 static constexpr uint32_t kPreemptNudge2Us        = 50000u;    // 50 ms
-static constexpr uint32_t kPreemptSwitchTimeoutUs = 1000000u;  // 1 s
+static constexpr uint32_t kPreemptSwitchTimeoutUs = 1000000u;  // 1 s, with nothing left to run before it
+// A switch waits for the draw or dispatch that runs. One that takes this long will not end, and nothing else gets drawn
+// meanwhile. Windows gives the same chip 2 s.
+static constexpr uint32_t kPreemptHangUs = 5000000u;
 
 // XNU bsd/sys/resource_private.h PRIO_DARWIN_GPU_* values
 static constexpr int32_t kGpuRoleDeny       = 2;
@@ -321,6 +324,7 @@ public:
     uint64_t completions = 0ULL;
     uint64_t nudges = 0ULL;
     uint64_t timeouts = 0ULL;
+    uint32_t timeoutsInRow = 0u;    // without a switch in between that worked
     uint32_t lastSwitchUs = 0u;
 
     void reset(uint32_t loaded = 0u, bool keepDead = false)
@@ -417,13 +421,15 @@ public:
             const uint64_t dt = (nowUs > triggerUs) ? (nowUs - triggerUs) : 0ULL;
             lastSwitchUs = static_cast<uint32_t>(dt > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : dt);
             completions++;
+            timeoutsInRow = 0u;
             return PreemptAction::Completed;
         }
         const uint64_t elapsed = (nowUs > triggerUs) ? (nowUs - triggerUs) : 0ULL;
-        if (elapsed >= kPreemptSwitchTimeoutUs && (nudgeCount || !hwIdleAtWptr)) { // it may be the first look since the start
+        if (hwIdleAtWptr ? elapsed >= kPreemptSwitchTimeoutUs && nudgeCount : elapsed >= kPreemptHangUs) { // it may be the first look since the start
             armed = false;
             dead = true;
             timeouts++;
+            timeoutsInRow++;
             return PreemptAction::TimeoutDead;
         }
         if (hwIdleAtWptr) {

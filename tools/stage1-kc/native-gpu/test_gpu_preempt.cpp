@@ -31,9 +31,14 @@ int main()
     assert(s.checkInFlight(7000000, false, true) == PreemptAction::Nudge);
     assert(s.checkInFlight(8000000, false, true) == PreemptAction::TimeoutDead);
 
-    // Busy with something for a second: nothing to nudge.
+    // Busy with something for seconds: nothing to nudge, it may still end.
+    assert(s.timeoutsInRow == 1);
     s.reset(0);
     s.beginSwitch(1, 0);
-    assert(s.checkInFlight(2000000, false, false) == PreemptAction::TimeoutDead);
+    assert(s.checkInFlight(4900000, false, false) == PreemptAction::None);
+    assert(s.checkInFlight(5000000, false, false) == PreemptAction::TimeoutDead && s.timeoutsInRow == 2);
+    s.reset(0);
+    s.beginSwitch(1, 0);
+    assert(s.checkInFlight(4900000, true, false) == PreemptAction::Completed && s.timeoutsInRow == 0 && s.timeouts == 3);
     return 0;
 }

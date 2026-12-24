@@ -461,6 +461,7 @@ struct CpState {
     bool              recoverEnabled = true;
     volatile bool     poisoned = false;
     volatile uint32_t recoveryEpoch = 0;
+    volatile uint32_t lostEpoch = 0, lostAfter = 0, lostUpTo = 0; // the last reset: what ring 1 had done, what was submitted
     volatile uint64_t recoveries = 0;
     volatile uint64_t recoveryFailures = 0;
     IOSimpleLock     *statusLock = nullptr;
@@ -1323,7 +1324,7 @@ static void startRingSwitchesLocked(volatile uint32_t *gpu, volatile uint32_t *s
 {
     // The start also ends a switch that got stuck. Without switches an app can hold up the window server, so try again
     // unless it keeps happening.
-    gCp.preempt.reset(0u, gCp.preempt.timeouts >= 3u);
+    gCp.preempt.reset(0u, gCp.preempt.timeoutsInRow >= 3u);
     initPreemptPagesLocked();
     if (!gCp.preemptReady || gCp.preempt.dead) return;
 
@@ -1410,13 +1411,19 @@ static void haltGpuLocked(bool keepIfpc)
 }
 
 // After a hang the GPU goes through a cut of its power and the wake that follows every sleep. Page tables, buffers and
-// queues stay, what was submitted counts as done. Caller must hold gCp.lock.
+// queues stay. What was submitted counts as done from then on, and an app that waits for it is told, see fenceResult().
+// Caller must hold gCp.lock.
 static bool recoverHungGpuLocked(const char *reason)
 {
     volatile uint32_t *gpu = gCp.gpu;
     volatile uint32_t *smmu = gCp.smmu;
     if (!gpu || !smmu || !gCp.gmuCore) return false;
 
+    x1eGmuNoteFault(reason);
+    gCp.lostAfter = gCp.memptrs[gCp.preemptAllocated ? 1u : 0u].cpu[1];
+    gCp.lostUpTo = static_cast<uint32_t>(gCp.seqno);
+    __atomic_add_fetch(&gCp.lostEpoch, 1u, __ATOMIC_RELEASE);
+    __asm__ volatile("dsb sy" ::: "memory");
     bool ok = false;
     for (unsigned attempt = 0; attempt < 2u && !ok; ++attempt) {
         X1EGpuGxUse gx;
@@ -1856,7 +1863,8 @@ static void servicePreemptLocked()
         } else if (act == x1e_gpu::PreemptAction::Nudge) {
             nudgePreemptYieldLocked(hwWptr);
         } else if (act == x1e_gpu::PreemptAction::TimeoutDead) {
-            markPreemptDeadLocked("switch-timeout-1s");
+            if (!gCp.recoverEnabled) markPreemptDeadLocked("switch-timeout");
+            else if (!recoverHungGpuLocked("ring switch")) markContextLostLocked();
             return;
         }
     }
@@ -2550,16 +2558,29 @@ static inline uint32_t readDoneForFence(uint32_t target, uint32_t *outRing)
     return gCp.memptrs[0].cpu[1];
 }
 
-IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
+// For a fence that counts as done: a reset may have taken its work away while somebody waited. Apps get the error that
+// they would get for the timeout, no other one: the graphics library takes those for the loss of its memory. The window
+// server shares ring 0 with nobody and draws a new frame anyway.
+static IOReturn fenceResult(uint32_t fence, uint32_t ring, uint32_t epochBefore)
+{
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!ring || __atomic_load_n(&gCp.lostEpoch, __ATOMIC_ACQUIRE) == epochBefore) return kIOReturnSuccess;
+    const bool lost = static_cast<int32_t>(gCp.lostUpTo - fence) >= 0 && static_cast<int32_t>(fence - gCp.lostAfter) > 0;
+    return lost ? kIOReturnTimeout : kIOReturnSuccess;
+}
+
+IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs, bool tellLost)
 {
     if (!gCp.ready) return kIOReturnNotReady;
     uint32_t target = static_cast<uint32_t>(fence);
     uint32_t ringIdx = 0u;
+    const uint32_t lostEpoch = __atomic_load_n(&gCp.lostEpoch, __ATOMIC_ACQUIRE);
+    const auto result = [&] { return tellLost ? fenceResult(target, ringIdx, lostEpoch) : kIOReturnSuccess; };
 
     // Fast path: already completed
     uint32_t done = readDoneForFence(target, &ringIdx);
     if (static_cast<int32_t>(done - target) >= 0)
-        return kIOReturnSuccess;
+        return result();
     if (timeoutNs == 0)
         return kIOReturnTimeout;
 
@@ -2574,7 +2595,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
         for (unsigned spin = 0; spin < 10u; spin++) {
             done = readDoneForFence(target, &ringIdx);
             if (static_cast<int32_t>(done - target) >= 0)
-                return kIOReturnSuccess;
+                return result();
             if (mach_absolute_time() >= deadline)
                 break;
             IODelay(5);
@@ -2583,7 +2604,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
         while (__atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE)) {
             done = readDoneForFence(target, &ringIdx);
             if (static_cast<int32_t>(done - target) >= 0)
-                return kIOReturnSuccess;
+                return result();
             if (mach_absolute_time() >= deadline) {
                 if (timeoutNs >= 100000000ULL) {
                     __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);
@@ -2632,7 +2653,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
             done = readDoneForFence(target, &ringIdx);
             if (static_cast<int32_t>(done - target) >= 0) {
                 clear_wait(current_thread(), THREAD_AWAKENED);
-                return kIOReturnSuccess;
+                return result();
             }
             __atomic_add_fetch(&gCp.irqWaitSleeps, 1ULL, __ATOMIC_RELAXED);
             wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
@@ -2658,7 +2679,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
     for (;;) {
         done = readDoneForFence(target, &ringIdx);
         if (static_cast<int32_t>(done - target) >= 0)
-            return kIOReturnSuccess;
+            return result();
         if (mach_absolute_time() >= deadline) {
             if (timeoutNs >= 100000000ULL) {
                 __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);   // not a fault, see the IRQ path

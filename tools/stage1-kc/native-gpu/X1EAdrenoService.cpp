@@ -1520,7 +1520,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             return kIOReturnBadArgument;
         const auto *in = static_cast<const NativeAdrenoAbiWaitFence *>(args->structureInput);
         uint64_t t0 = mach_absolute_time();
-        IOReturn ret = x1eGpuWaitFence(in->fence, in->timeout_ns);
+        IOReturn ret = x1eGpuWaitFence(in->fence, in->timeout_ns, true);
         uint64_t dtNs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - t0, &dtNs);
         __atomic_fetch_add(&gPerfWaits, 1, __ATOMIC_RELAXED);

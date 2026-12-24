@@ -30,7 +30,7 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                          uint64_t queueId = 0ULL, int32_t effPriority = -1,
                          uint32_t *outRing = nullptr, const uint64_t *writePages = nullptr,
                          uint32_t writeCount = 0, bool writesComplete = false);
-IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs);
+IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs, bool tellLost = false); // whether a reset took the work
 uint64_t x1eGpuLastSubmittedFence();
 uint64_t x1eGpuReadTimestamp();
 uint64_t x1eGpuFaultCount();
