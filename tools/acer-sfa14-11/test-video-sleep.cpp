@@ -47,6 +47,14 @@ bool bringUpClocksWithFallback() {
 }
 bool voteRpmhVideoRails(bool on) { assert(on && *engine.lock); steps += 'v'; return true; }
 int triggerCtrlInitLocked() { steps += 'i'; return fail == 'i' ? -110 : 0; }
+bool reloadFails;
+int resetVpuHardwareLocked(bool force)
+{
+    assert(force && engine.clocksUp && *engine.lock);
+    steps += 'R';
+    engine.sysReady = engine.fwAuthed = engine.fwBooted = engine.ctrlInited = engine.clocksUp = !reloadFails;
+    return reloadFails ? -5 : 0;
+}
 int (*gIdleResume)(EngineState &);
 void (*gIdleNote)();
 unsigned gVideoIdleMs = 3000;
@@ -63,6 +71,7 @@ Result scmCall4(int service, int call, int args, int on, int id, int, int) {
 }
 bool x1e_sleep_enabled() { return true; }
 void IODelay(unsigned) {}
+void IOLog(const char *, ...) {}
 struct Display {
     bool getProperty(const char *) { return true; }
     void setProperty(const char *, const char *) { assert(!*engine.lock || fail == 'q'); }
@@ -127,11 +136,21 @@ static void testIdle()
     shared.systemSleeping = 1;
     assert(gIdleResume(engine) && steps == "pso");
     shared.systemSleeping = 0;
-    fail = 'i';
+    fail = 'c'; // no clocks: the next session tries again
     assert(gIdleResume(engine) && engine.idleOff && s.errors == 1);
+    fail = 'i'; // no answer: the firmware is loaded again, and the session goes on
+    held = true;
+    assert(!gIdleResume(engine) && !engine.idleOff && engine.sysReady && !engine.systemSuspended && s.errors == 1);
+    held = false;
+    assert(steps == "psoccriR" && s.exits == 1 && s.reloads == 1);
     fail = 0;
-    assert(!gIdleResume(engine) && !engine.idleOff && engine.sysReady && !engine.systemSuspended);
-    assert(steps == "psocrii" && s.exits == 1);
+    engine.vpu.ctrl = X1E_VPU_CTRL_IDLE_MSG | 1;
+    acer_video::idleOff(nullptr, nullptr); // and may go off again
+    assert(engine.idleOff && steps == "psoccriRpso");
+    fail = 'i';
+    reloadFails = held = true; // not even that: the next session starts the block from nothing
+    assert(gIdleResume(engine) && !engine.idleOff && !engine.sysReady && !engine.systemSuspended && s.errors == 2);
+    reloadFails = held = false;
     fresh();
     fail = 'o'; // could not switch off: back in service at once
     acer_video::idleOff(nullptr, nullptr);
@@ -197,12 +216,13 @@ int main()
             acerVideoStandby(false);
             if (scenario == '0') assert(!s.errors && steps == "psocri");
             else {
-                assert(s.errors == 1 && engine.systemSuspended && !s.exits);
+                if (scenario == 'c') assert(s.errors == 1 && engine.systemSuspended && !s.exits);
+                else assert(!s.errors && !engine.systemSuspended && s.reloads == 1);
                 fail = 0;
                 acerVideoStandby(false);
                 if (scenario == 'c') assert(steps == "psoccri");
-                if (scenario == 'r') assert(steps == "psocrri");
-                if (scenario == 'i') assert(steps == "psocrii");
+                if (scenario == 'r') assert(steps == "psocrR");
+                if (scenario == 'i') assert(steps == "psocriR");
             }
             assert(engine.sysReady && s.entries == 1 && s.exits == 1);
         } else if (scenario == 's' || scenario == 'o') {

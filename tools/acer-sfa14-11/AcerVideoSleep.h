@@ -6,8 +6,9 @@
 namespace acer_video {
 using namespace x1e_vpu33;
 
+constexpr unsigned kMaxErrors = 3; // then the block stays on
 struct Stats {
-    unsigned entries, exits, busy, errors;
+    unsigned entries, exits, busy, errors, reloads;
     uint32_t ctrl, wfi, codec, controller;
     // Only the system power callback changes phase. The general engine
     // checks systemSuspended under its own lock on every new session.
@@ -66,7 +67,7 @@ static int remote(bool resume)
     return r.x0 ? static_cast<int>(r.x0) : static_cast<int32_t>(r.x1);
 }
 
-static int restore(EngineState &engine)
+static int reconnect(EngineState &engine)
 {
     if (!bringUpClocksWithFallback()) return -5;
     if (stats.phase != Stats::Restarting) {
@@ -75,7 +76,7 @@ static int restore(EngineState &engine)
         stats.phase = Stats::Restarting;
     }
     // The firmware retains the HFI rings. Reconnect, without a new SYS_INIT.
-    const int err = triggerCtrlInitLocked();
+    int err = triggerCtrlInitLocked();
     if (err) return err;
     engine.fwBooted = engine.sysReady = true;
     engine.lastErr = 0;
@@ -87,9 +88,29 @@ static int restore(EngineState &engine)
     return 0;
 }
 
+static int restore(EngineState &engine)
+{
+    const int rc = reconnect(engine);
+    if (!rc || !engine.clocksUp) return rc; // without clocks there is nothing to talk to, the next session tries again
+    IOLog("[x1e-vpu33] the firmware does not come back, rc=%d, loading it again\n", rc);
+    engine.systemSuspended = engine.idleOff = false;
+    stats.phase = Stats::Running;
+    ++stats.reloads;
+    if (stats.exits != stats.entries) ++stats.exits;
+    // If this fails as well, the next session starts the block from nothing, like the first one after boot.
+    return resetVpuHardwareLocked(true);
+}
+
+static void failed(const char *what, int rc)
+{
+    if (++stats.errors <= kMaxErrors)
+        IOLog("[x1e-vpu33] %s failed, rc=%d, %u since boot%s\n", what, rc, stats.errors,
+              stats.errors == kMaxErrors ? ", the block stays on from now on" : "");
+}
+
 static int suspend(EngineState &engine)
 {
-    if (stats.errors || !engine.sysReady || !engine.fwAuthed || !engine.fwBooted ||
+    if (stats.errors >= kMaxErrors || !engine.sysReady || !engine.fwAuthed || !engine.fwBooted ||
         !engine.ctrlInited || !engine.ucMapped || !engine.clocksUp ||
         engine.sysErrCode || !engine.vpu.va) {
         stats.skip = "state";
@@ -151,7 +172,7 @@ static void idleOff(thread_call_param_t, thread_call_param_t)
     if (stats.phase == Stats::Running && __atomic_load_n(&gVideoIdleMs, __ATOMIC_RELAXED)) {
         stats.skip = nullptr;
         stats.result = suspend(*p);
-        if (stats.result) ++stats.errors;
+        if (stats.result) failed("power off", stats.result);
         if (stats.phase == Stats::Off) {
             strlcpy(p->detail, "OFF until the next session", sizeof(p->detail));
             p->idleOff = true;
@@ -177,7 +198,7 @@ static int idleResume(EngineState &engine)
     clock_get_uptime(&end);
     absolutetime_to_nanoseconds(end - start, &ns);
     resumeMs = static_cast<unsigned>(ns / 1000000u);
-    if (rc) ++stats.errors;
+    if (rc) failed("power on", rc);
     return rc;
 }
 
@@ -223,12 +244,12 @@ static void acerVideoStandby(bool enter)
     }
     if (!enter) acer_video::idleArm();
     if (s.skip) ++s.busy;
-    if (s.result) ++s.errors;
+    if (s.result) acer_video::failed(enter ? "system sleep" : "system wake", s.result);
     if (!gX1EDisplay) return;
-    char buf[200];
+    char buf[220];
     snprintf(buf, sizeof(buf),
-             "pending=%u entries=%u exits=%u busy=%u errors=%u rc=%d skip=%s ctrl=%#x wfi=%#x codec=%#x controller=%#x resumeMs=%u",
-             s.phase != Stats::Running, s.entries, s.exits, s.busy, s.errors, s.result,
+             "pending=%u entries=%u exits=%u busy=%u errors=%u reloads=%u rc=%d skip=%s ctrl=%#x wfi=%#x codec=%#x controller=%#x resumeMs=%u",
+             s.phase != Stats::Running, s.entries, s.exits, s.busy, s.errors, s.reloads, s.result,
              s.skip ? s.skip : "-", s.ctrl, s.wfi, s.codec, s.controller, acer_video::resumeMs);
     gX1EDisplay->setProperty("AcerVideoSleep", buf);
 }
