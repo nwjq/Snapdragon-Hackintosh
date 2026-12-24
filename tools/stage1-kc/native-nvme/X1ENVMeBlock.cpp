@@ -253,6 +253,7 @@ private:
     uint32_t klog_boot_ = 0;
     uint64_t klog_lba_ = 0;
     bool klog_ready_ = false;
+    bool panicking_ = false;
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
@@ -347,7 +348,9 @@ X1ENVMeBlock::setup_klog_ring()
 
     log_wl_ = IOWorkLoop::workLoop();
     if (log_wl_) {
-        log_timer_ = IOTimerEventSource::timerEventSource(this, &X1ENVMeBlock::logTimerFired);
+        // Not the default priority: its calls take turns, so finished reads and the frame timer would wait for this write.
+        log_timer_ = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityKernel, this,
+            &X1ENVMeBlock::logTimerFired);
         if (log_timer_ && log_wl_->addEventSource(log_timer_) == kIOReturnSuccess) {
             log_timer_->setTimeoutMS(3000);
         }
@@ -364,7 +367,9 @@ X1ENVMeBlock::flush_klog(bool panic_ctx)
     if (!panic_ctx && cur_pos == klog_last_pos_) {
         return;
     }
-    if (!panic_ctx) {
+    if (panic_ctx) {
+        panicking_ = true;
+    } else {
         IOLockLock(io_lock_);
     }
     klog_seq_++;
@@ -492,9 +497,14 @@ X1ENVMeBlock::submit(Queue &q, SQE cmd, uint32_t *dw0_out)
             }
             return (st >> 1) & 0x7fff;
         }
-        const uint32_t step = (us < 200) ? 1u : 10u;
-        IODelay(step);
-        us += step;
+        // An SSD that was in its deep power state takes milliseconds. A panic can only spin.
+        if (us < 200u || panicking_) {
+            IODelay(1);
+            us++;
+        } else {
+            IOSleep(1);
+            us += 1000u;
+        }
     }
     IOLog("[x1e-nvme] command opc 0x%02x qid %u timed out, CSTS=0x%08x\n", cmd.cdw0 & 0xff, q.qid, bar_.r32(kCSTS));
     return -1;
