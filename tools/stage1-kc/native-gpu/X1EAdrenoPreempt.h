@@ -24,6 +24,7 @@ static constexpr uint32_t kPreemptAgingSliceUs    = 600u;      // 0.6 ms (5.26: 
 static constexpr uint32_t kPreemptLookUs          = 4000u;
 static constexpr uint32_t kPreemptLookMaxUs       = 50000u;
 static constexpr uint32_t kPreemptStuckUs         = 2000u;     // idle for this long with the switch still asked for: stuck
+static constexpr uint32_t kPreemptUntoldUs        = 50000u;    // stop bit clear for this long without the interrupt: it got lost
 static constexpr uint32_t kPreemptNudges          = 4u;
 static constexpr uint32_t kPreemptGiveUpUs        = 50000u;    // after the last nudge
 // A switch waits for the draw or dispatch that runs. One that takes this long will not end, and nothing else gets drawn
@@ -320,6 +321,8 @@ public:
     bool     dead = false;
     uint64_t triggerUs = 0ULL;
     uint64_t idleSinceUs = 0ULL;
+    uint64_t clearSinceUs = 0ULL;
+    uint32_t untoldUs = kPreemptUntoldUs;
     uint32_t nudgeCount = 0u;
     uint64_t ring1WaitSinceUs = 0ULL;
     uint64_t lowSliceUntilUs = 0ULL;
@@ -329,6 +332,7 @@ public:
     uint64_t completions = 0ULL;
     uint64_t nudges = 0ULL;
     uint64_t timeouts = 0ULL;
+    uint64_t untold = 0ULL;         // done without the interrupt
     uint32_t timeoutsInRow = 0u;    // without a switch in between that worked
     uint32_t lastSwitchUs = 0u;
 
@@ -341,6 +345,7 @@ public:
             dead = false;
         triggerUs = 0ULL;
         idleSinceUs = 0ULL;
+        clearSinceUs = 0ULL;
         nudgeCount = 0u;
         ring1WaitSinceUs = 0ULL;
         lowSliceUntilUs = 0ULL;
@@ -411,22 +416,35 @@ public:
         armed = true;
         triggerUs = nowUs;
         idleSinceUs = 0ULL;
+        clearSinceUs = 0ULL;
         nudgeCount = 0u;
         triggers++;
         if (nextRing == 1u)
             ring1WaitSinceUs = 0ULL;
     }
 
-    PreemptAction checkInFlight(uint64_t nowUs, bool stopCleared, bool hwIdleAtWptr)
+    // told: the CP has raised its interrupt for this switch. The stop bit goes as soon as the CP starts on it, up to 0.1 ms before,
+    // and the next switch asked for in between gets lost or hangs the CP. The interrupt itself can reach us some ms late.
+    PreemptAction checkInFlight(uint64_t nowUs, bool stopCleared, bool told, bool hwIdleAtWptr)
     {
         if (!armed)
             return PreemptAction::None;
+        if (!stopCleared) {
+            clearSinceUs = 0ULL;
+        } else if (!told) {
+            if (!clearSinceUs)
+                clearSinceUs = nowUs ? nowUs : 1ULL;
+            if (nowUs - clearSinceUs < untoldUs)
+                return PreemptAction::None;
+        }
         if (stopCleared) {
             loadedRing = nextRing;
             armed = false;
             const uint64_t dt = (nowUs > triggerUs) ? (nowUs - triggerUs) : 0ULL;
             lastSwitchUs = static_cast<uint32_t>(dt > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : dt);
             completions++;
+            if (!told)
+                untold++;
             timeoutsInRow = 0u;
             return PreemptAction::Completed;
         }
@@ -458,7 +476,7 @@ public:
     // How long the switch that is under way can be left alone.
     uint32_t nextLookUs(uint64_t nowUs) const
     {
-        if (idleSinceUs || nudgeCount)
+        if (idleSinceUs || clearSinceUs || nudgeCount)
             return kPreemptStuckUs;
         const uint64_t elapsed = nowUs > triggerUs ? nowUs - triggerUs : 0ULL;
         if (elapsed <= 2u * kPreemptLookUs)

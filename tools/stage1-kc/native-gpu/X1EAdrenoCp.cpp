@@ -407,6 +407,7 @@ struct CpState {
     uint32_t wptr[2]{};
     bool     currentRing[2]{true, false};
     bool     restoreWptr[2]{};
+    uint64_t cpSwBefore = 0ULL;     // irqCpSw when the switch was asked for
     uint64_t seqno = 0;
     uint64_t faults = 0;
     uint64_t slowWaits = 0;   // fence waits that expired without a hang (2026-12-04: no longer counted as faults)
@@ -1843,6 +1844,8 @@ static bool triggerSwitchLocked(uint32_t targetRing, bool usesGmem)
     x1e_gpu::setRecordWptr(
         reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.preemptRec[targetRing].cpu)),
         gCp.wptr[targetRing]);
+    gCp.restoreWptr[targetRing] = false;    // the CP takes it from the record
+    gCp.cpSwBefore = __atomic_load_n(&gCp.irqCpSw, __ATOMIC_ACQUIRE);
     __asm__ volatile("dsb sy" ::: "memory");
 
     const uint32_t cntl = (1u << 0) | (1u << 6) | (1u << 9) | (usesGmem ? (1u << 8) : 0u); // 0x341
@@ -1900,13 +1903,18 @@ static void servicePreemptLocked()
         const bool stopCleared = !(cntl & 1u);
         uint32_t hwWptr = 0u;
         const bool idleAtWptr = !stopCleared && isHwIdleAtWptrLocked(&hwWptr);
-        const x1e_gpu::PreemptAction act = gCp.preempt.checkInFlight(nowUs(), stopCleared, idleAtWptr);
+        bool told = __atomic_load_n(&gCp.irqCpSw, __ATOMIC_ACQUIRE) != gCp.cpSwBefore;
+        // With interrupts off after a storm there is nobody to tell.
+        gCp.preempt.untoldUs = __atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE) ? x1e_gpu::kPreemptUntoldUs : x1e_gpu::kPreemptStuckUs;
+        const x1e_gpu::PreemptAction act = gCp.preempt.checkInFlight(nowUs(), stopCleared, told, idleAtWptr);
         if (act == x1e_gpu::PreemptAction::Completed) {
             const uint32_t loaded = gCp.preempt.loadedRing;
             if (gCp.preemptTimerCall) thread_call_cancel(gCp.preemptTimerCall);
             if (gCp.preempt.nudgeCount && gCp.preempt.nudges < 100u)
                 IOLog("[x1e-gpu] ring switch went on after nudge %u, %u us in all\n", gCp.preempt.nudgeCount,
                       gCp.preempt.lastSwitchUs);
+            if (!told && gCp.preempt.untold <= 20u)
+                IOLog("[x1e-gpu] ring switch ended without its interrupt, %u us in all\n", gCp.preempt.lastSwitchUs);
             gCp.currentRing[loaded] = true;
             gCp.currentRing[loaded ^ 1u] = false;
             if (gCp.restoreWptr[loaded]) {
@@ -2024,7 +2032,7 @@ static bool runPreemptBringupSelftestLocked()
     for (unsigned t = 0u; t < 2000u; t++) {
         uint32_t cntl = gpuRd(gCp.gpu, kRegCpCtxSwitchCntl);
         if (!(cntl & 1u)) {
-            gCp.preempt.checkInFlight(nowUs(), true, false);
+            gCp.preempt.checkInFlight(nowUs(), true, true, false);
             gCp.currentRing[1] = true;
             gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
             sw1Ok = true;
@@ -2032,7 +2040,7 @@ static bool runPreemptBringupSelftestLocked()
         }
         uint32_t hwWptr = 0u;
         if (isHwIdleAtWptrLocked(&hwWptr)) {
-            if (gCp.preempt.checkInFlight(nowUs(), false, true) == x1e_gpu::PreemptAction::Nudge)
+            if (gCp.preempt.checkInFlight(nowUs(), false, false, true) == x1e_gpu::PreemptAction::Nudge)
                 nudgeSwitchLocked(hwWptr);
         }
         IODelay(100);
@@ -2065,7 +2073,7 @@ static bool runPreemptBringupSelftestLocked()
         for (unsigned t = 0u; t < 2000u; t++) {
             uint32_t cntl = gpuRd(gCp.gpu, kRegCpCtxSwitchCntl);
             if (!(cntl & 1u)) {
-                gCp.preempt.checkInFlight(nowUs(), true, false);
+                gCp.preempt.checkInFlight(nowUs(), true, true, false);
                 gCp.currentRing[0] = true;
                 gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
                 sw0Ok = true;
@@ -2073,7 +2081,7 @@ static bool runPreemptBringupSelftestLocked()
             }
             uint32_t hwWptr = 0u;
             if (isHwIdleAtWptrLocked(&hwWptr)) {
-                if (gCp.preempt.checkInFlight(nowUs(), false, true) == x1e_gpu::PreemptAction::Nudge)
+                if (gCp.preempt.checkInFlight(nowUs(), false, false, true) == x1e_gpu::PreemptAction::Nudge)
                     nudgeSwitchLocked(hwWptr);
             }
             IODelay(100);
