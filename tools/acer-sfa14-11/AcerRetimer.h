@@ -89,8 +89,8 @@ struct IO {
         return acer_pwm::put(apid(pin), 0x44, want) && acer_pwm::get(apid(pin), 0x44, value) && value == want;
     }
     void pause(unsigned ms) { IOSleep(ms); }
-    // USB 3 in the normal orientation, as the firmware leaves it. The
-    // DisplayPort path programs its own mode afterwards.
+    // USB 3, with the lanes the way the PHY has them. The DisplayPort path
+    // programs its own mode afterwards.
     bool configure()
     {
         using namespace x1e_typec_dp;
@@ -106,7 +106,7 @@ struct IO {
         KernMmioCtx context{i2c};
         MmioOps io{&context, kernRd32, kernWr32, kernDelayUs};
         uint8_t want[3] = {}, got[3] = {}, first = 0;
-        ps8830Encode(0, 1, 0, 0, false, want);
+        ps8830Encode(x1e_usb_phy::gPorts[0].swapped, 1, 0, 0, false, want);
         int rc = 0;
         for (uint8_t i = 0; i < 3u && !rc; ++i) {
             const uint8_t packet[2] = {i, want[i]};
