@@ -14,12 +14,16 @@ PLAT_SRC="$DVM/out/x12377/un/build/platform-12377-arm64e"
 [ -f "$PLAT_SRC/ArmCpu/ArmCpu.cpp" ] || { echo "missing $PLAT_SRC/ArmCpu (build the DroidVM x12377 platform first)" >&2; exit 1; }
 if [ -e "$WORK/xnu" ] && [ "${FORCE:-0}" != 1 ]; then echo "$WORK/xnu exists (FORCE=1 to recreate)" >&2; exit 1; fi
 
-base=$(git -C "$XNU_SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)
-[ "$base" = 2681bf7 ] || echo "warning: DroidVM k27 tree is at $base, patches were verified on 2681bf7" >&2
+# Later commits there already hold some of these patches, so take the one they were verified on.
+base=2681bf7
+if ! git -C "$XNU_SRC" cat-file -e "$base^{commit}" 2>/dev/null; then
+  echo "warning: DroidVM k27 tree has no commit $base, which the patches were verified on; using its HEAD" >&2
+  base=HEAD
+fi
 
 rm -rf "$WORK/xnu" "$WORK/platform"
 mkdir -p "$WORK/xnu" "$WORK/platform"
-git -C "$XNU_SRC" archive HEAD | tar -x -C "$WORK/xnu"
+git -C "$XNU_SRC" archive "$base" | tar -x -C "$WORK/xnu"
 while read -r p; do
   [ -n "$p" ] || continue
   echo "  xnu  <- $p"

@@ -34,7 +34,7 @@ layout.
  sysctl_debug_x1e_idle_stats SYSCTL_HANDLER_ARGS
  {
  #pragma unused(arg1, arg2, oidp)
--	char buf[480];
+-	char buf[320];
 +	char buf[640];
  	size_t n = x1e_idle_format(buf, sizeof(buf));
  	return SYSCTL_OUT(req, buf, n + 1);
