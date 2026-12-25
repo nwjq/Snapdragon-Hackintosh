@@ -25,6 +25,7 @@
 #include <kern/thread.h>
 #include <stdint.h>
 #include <string.h>
+#include "X1EPlatformShared.h"
 
 extern "C" {
 #include "QcomGlink.h"
@@ -227,6 +228,7 @@ static int setupSmmuAndDma()
     cleanCache(l2Va, 4096u);
     cleanCache(l1Va, 4096u);
 
+    X1ESmmuLockGuard claiming;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kAppsSmmuPhys, kAppsSmmuBytes, kIODirectionInOut);
     if (!md) return -12;
     IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);

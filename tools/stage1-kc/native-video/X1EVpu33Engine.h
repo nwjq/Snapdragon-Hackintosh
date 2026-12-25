@@ -1092,6 +1092,7 @@ static bool setupAppsSmmu()
     if (gVpu.smmuReady) return true;
     if (!gVpu.smmu.va && !gVpu.smmu.open(kAppsSmmuPhys, kAppsSmmuSize))
         return false;
+    X1ESmmuLockGuard claiming;
 
     const uint32_t idr0 = gVpu.smmu.rd32(0x20u);
     const uint32_t idr1 = gVpu.smmu.rd32(0x24u);

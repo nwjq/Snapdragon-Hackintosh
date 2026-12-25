@@ -423,6 +423,7 @@ static void cleanCacheRange(const void *addr, size_t len)
 // cache maintenance, whereas an SMMU bypass bank leaves Qualcomm DWC3 DMA non-coherent.
 static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
 {
+    X1ESmmuLockGuard claiming;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kAppsSmmuPhys, kAppsSmmuBytes, kIODirectionInOut);
     if (!md) {
         IOLog("[x1e-usb] SMMU: IOMemoryDescriptor failed\n");

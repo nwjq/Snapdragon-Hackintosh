@@ -60,6 +60,7 @@ struct X1EPlatformShared {
     volatile uint32_t videoMpps;       // million pixels a second through the video block, ~0 before the first measurement
     volatile uint64_t videoFrameAbs;   // its last frame or opened session
     void (*volatile loaderBusFn)(bool on); // keeps the crypto engine's way to memory open, see X1EPasBus.h
+    IOLock *smmuLock; // see X1ESmmuLockGuard
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
@@ -105,6 +106,7 @@ static inline void x1ePlatformSharedFree(X1EPlatformShared *p)
 {
     if (p->scmLock) IOLockFree(p->scmLock);
     if (p->rpmhLock) IOLockFree(p->rpmhLock);
+    if (p->smmuLock) IOLockFree(p->smmuLock);
     IOFree(p, sizeof(X1EPlatformShared));
 }
 
@@ -122,7 +124,8 @@ static inline X1EPlatformShared *x1ePlatformSharedInit()
         return nullptr;
     p->scmLock = IOLockAlloc();
     p->rpmhLock = IOLockAlloc();
-    if (!p->scmLock || !p->rpmhLock) {
+    p->smmuLock = IOLockAlloc();
+    if (!p->scmLock || !p->rpmhLock || !p->smmuLock) {
         x1ePlatformSharedFree(p);
         return nullptr;
     }
@@ -214,25 +217,29 @@ struct X1EScmLockGuard {
     X1EScmLockGuard &operator=(const X1EScmLockGuard &) = delete;
 };
 
-struct X1ERpmhLockGuard {
+template <IOLock *X1EPlatformShared::*Which> struct X1ESharedLockGuard {
     X1EPlatformShared *shared = nullptr;
     IOLock *locked = nullptr;
 
-    explicit X1ERpmhLockGuard(uint32_t waitMs = 300u)
+    explicit X1ESharedLockGuard(uint32_t waitMs = 300u)
     {
         shared = x1ePlatformSharedWait(waitMs);
-        if (shared && shared->rpmhLock) {
-            IOLockLock(shared->rpmhLock);
-            locked = shared->rpmhLock;
+        if (shared && shared->*Which) {
+            IOLockLock(shared->*Which);
+            locked = shared->*Which;
         }
     }
 
-    ~X1ERpmhLockGuard()
+    ~X1ESharedLockGuard()
     {
         if (locked)
             IOLockUnlock(locked);
     }
 
-    X1ERpmhLockGuard(const X1ERpmhLockGuard &) = delete;
-    X1ERpmhLockGuard &operator=(const X1ERpmhLockGuard &) = delete;
+    X1ESharedLockGuard(const X1ESharedLockGuard &) = delete;
+    X1ESharedLockGuard &operator=(const X1ESharedLockGuard &) = delete;
 };
+using X1ERpmhLockGuard = X1ESharedLockGuard<&X1EPlatformShared::rpmhLock>;
+// Taken by every driver while it claims or gives back a context bank and stream slots of the apps SMMU. They find free ones by
+// reading the registers. Two at a time could pick the same, and then one device uses the page tables of the other.
+using X1ESmmuLockGuard = X1ESharedLockGuard<&X1EPlatformShared::smmuLock>;

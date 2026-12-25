@@ -12,6 +12,7 @@
 #include <libkern/libkern.h>
 #include <stdint.h>
 #include <string.h>
+#include "X1EPlatformShared.h"
 
 extern "C" {
 #include "X1ECdspCore.h"
@@ -71,7 +72,7 @@ static inline void mmioWr32(volatile uint32_t *base, uint32_t off, uint32_t val)
 }
 
 struct GlobalSmmuState {
-    IOLock *lock = nullptr;
+    IOLock *lock = nullptr;   // the one of X1ESmmuLockGuard
     uint32_t cbUsedMask = 0u; // bit i = kComputeCbs[i] in use
 };
 
@@ -79,8 +80,9 @@ static GlobalSmmuState gSmmuGlobal{};
 
 static inline void initGlobal()
 {
-    if (!gSmmuGlobal.lock)
-        gSmmuGlobal.lock = IOLockAlloc();
+    if (gSmmuGlobal.lock) return;
+    if (X1EPlatformShared *shared = x1ePlatformSharedWait(300u))
+        gSmmuGlobal.lock = shared->smmuLock;
 }
 
 class CdspSmmuContext {

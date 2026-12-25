@@ -28,6 +28,7 @@
 #include "X1EAudioPeriods.h"
 #include "X1EAudioStandby.h"
 #include "X1ESoundWireDout.h"
+#include "X1EPlatformShared.h"
 
 extern "C" {
 #include "X1EGpr.h"
@@ -755,6 +756,7 @@ static int setupSmmuAndDma()
     cacheClean(l2Va, 4096u);
     cacheClean(l1Va, 4096u);
 
+    X1ESmmuLockGuard claiming;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kAppsSmmuPhys, kAppsSmmuSize, kIODirectionInOut);
     if (!md) return -13;
     IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);

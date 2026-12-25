@@ -224,7 +224,10 @@ struct KernelOps {
         for (int i = 0; i < 1000 && (srd(cbOff + 0x7F4u) & 1u); ++i) IODelay(1);
     }
 
-    bool dmaUp(Report &rep)
+    bool dmaUp(Report &rep) { X1ESmmuLockGuard claiming; return claimDma(rep); }
+    bool dmaDown(Report &rep) { X1ESmmuLockGuard releasing; return releaseDma(rep); }
+
+    bool claimDma(Report &rep)
     {
         if (dmaActive) return true;
         if (!smmu.va && !smmu.open(kAppsSmmuPhys, kAppsSmmuSize)) { rep.add("dma: smmu unmapped\n"); return false; }
@@ -330,7 +333,7 @@ struct KernelOps {
         for (uint32_t i = 0; i < nSlots; ++i)
             rep.add(" %u=%08x/%08x", slots[i].idx, srd(0x800u + 4u * slots[i].idx), srd(0xC00u + 4u * slots[i].idx));
         rep.add("\n");
-        if (nSlots == 0u) { (void)dmaDown(rep); return false; }
+        if (nSlots == 0u) { (void)releaseDma(rep); return false; }
         return true;
     }
 
@@ -349,7 +352,7 @@ struct KernelOps {
      * which belongs to the hypervisor. So: each slot's SMR goes back to its as-found word (a free slot becomes invalid and
      * no longer matches); its S2CR only when the slot was someone's valid entry (otherwise it is unreachable and kept);
      * the bank is disabled; CBAR/CBA2R keep our Stage-1 words (the next dmaUp finds the bank free again). */
-    bool dmaDown(Report &rep)
+    bool releaseDma(Report &rep)
     {
         if (!dmaActive) return true;
         rep.add("dma: releasing cb%u, %u slot(s)\n", bank, nSlots);
