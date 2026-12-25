@@ -1998,7 +1998,7 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
     uint64_t busyNs = 0;
     const bool measured = x1eGmuReadBusyNs(&busyNs);
     snprintf(buf, sizeof(buf),
-             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u busy_ns=%llu measured=%d scan=%llu waits=%llu ifpc=%d collapses=%u irq_fenced=%llu first_fault=[%s]",
+             "mode=%d slumber=%d gx=%d entries=%llu wakes=%llu warm=%llu cold=%llu fail=%llu last_sleep_ms=%llu total_sleep_ms=%llu last_wake_us=%llu max_wake_us=%llu cur_mhz=%u busy_ns=%llu measured=%d scan=%llu waits=%llu ifpc=%d collapses=%u irq_fenced=%llu irq_off=%llu first_fault=[%s]",
              __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE),
              ss.slumbering ? 1 : 0,
              ss.gxPowered ? 1 : 0,
@@ -2014,7 +2014,8 @@ static int x1eGpuSlumberStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg
              x1eGmuGetCurMHz(), static_cast<unsigned long long>(busyNs), measured ? 1 : 0,
              __atomic_load_n(&gScanQueries, __ATOMIC_RELAXED),
              __atomic_load_n(&gScanWaits, __ATOMIC_RELAXED),
-             x1eGmuIfpcOn() ? 1 : 0, x1eGmuIfpcCount(), static_cast<unsigned long long>(ss.irqFenced), x1eGmuFirstFault());
+             x1eGmuIfpcOn() ? 1 : 0, x1eGmuIfpcCount(), static_cast<unsigned long long>(ss.irqFenced),
+             static_cast<unsigned long long>(ss.irqPutOff), x1eGmuFirstFault());
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 

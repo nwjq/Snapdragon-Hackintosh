@@ -37,6 +37,7 @@ extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int m
 // ArmCpu GICv3 SPI attach (provided by ArmCpu kext in KC; BSD-2-Clause-Patent UniXNU)
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                   uint32_t *readback, uint64_t *router);
+extern IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 }
 
 namespace {
@@ -475,6 +476,9 @@ struct CpState {
     volatile bool     systemSleepBlocked = false;
     uint64_t alwaysOnTicks = 0, alwaysOnCntvct = 0; // since the last start of the GMU
     uint64_t irqFenced = 0; // interrupts that found the registers closed
+    uint64_t irqPutOff = 0; // interrupts that nothing could answer, see putIrqOff()
+    volatile bool irqOff = false;
+    thread_call_t irqBackCall = nullptr;
     uint64_t          savedAlwaysOnTicks = 0ULL;
     uint64_t          slumberEnterCntvct = 0ULL;
     volatile uint64_t slumberEntries = 0ULL;
@@ -608,17 +612,50 @@ static bool initSharedStatusPage()
     return true;
 }
 
+// A core stays in its interrupt loop while a line is raised. When the registers that would drop this one are off, the thread it
+// interrupted would never go on, nor let go of its locks, and it may be the one that is starting or stopping the GPU. So the line
+// is turned off. It is back on when the GPU is awake, or a millisecond later when it was awake already.
+static void putIrqOff()
+{
+    __atomic_add_fetch(&gCp.irqPutOff, 1ULL, __ATOMIC_RELAXED);
+    if (!gCp.irqBackCall) return;
+    (void)armcpu_spi_set_enabled(kGpuSpiIntid, false);
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_store_n(&gCp.irqOff, true, __ATOMIC_SEQ_CST);
+    uint64_t soon = 0;
+    clock_interval_to_deadline(1u, kMillisecondScale, &soon);
+    thread_call_enter_delayed(gCp.irqBackCall, soon);
+}
+
+static void turnIrqBackOn()
+{
+    if (__atomic_exchange_n(&gCp.irqOff, false, __ATOMIC_SEQ_CST))
+        (void)armcpu_spi_set_enabled(kGpuSpiIntid, true);
+}
+
+static void irqBackThunk(thread_call_param_t, thread_call_param_t)
+{
+    const uint64_t count = __atomic_load_n(&gCp.irqPutOff, __ATOMIC_RELAXED);
+    if (count <= 5ULL || count % 1000ULL == 0ULL)
+        IOLog("[x1e-gpu] an interrupt came while its registers were off, %llu so far\n", count);
+    if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_SEQ_CST)) turnIrqBackOn();
+}
+
 // Hard-IRQ handler for GIC SPI 300 (INTID 332, level-high).
 // Must not take sleeping locks. Clears RBBM_INT_0_STATUS before EOI and
 // wakes fence waiters via thread_wakeup() (inspired by BSD-2-Clause-Patent UniXNU GpuPowerProbe).
 static void gpuIrqHandler(void *)
 {
     volatile uint32_t *gpu = gCp.gpu;
-    if (!gpu || __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
+    if (!gpu)
         return;
+    if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE)) {
+        putIrqOff();
+        return;
+    }
 
     // With collapse between frames GX may be about to go: keep it on, then wait until its registers answer.
-    // If they do not, the interrupt is still pending and comes again.
+    // If they do not, the interrupt is still pending and comes again when the line is back on.
     struct Keep {
         volatile uint32_t *gmu;
         ~Keep() { if (gmu) gmuWr(gmu, kRegGmuKeepalive, 0u); }
@@ -627,7 +664,7 @@ static void gpuIrqHandler(void *)
         gmuWr(keep.gmu, kRegGmuKeepalive, 1u);
         unsigned us = 0;
         while (gmuRd(keep.gmu, kRegGmuAhbFenceCtrl) && us < 100u) { IODelay(1); ++us; }
-        if (us == 100u) { __atomic_add_fetch(&gCp.irqFenced, 1ULL, __ATOMIC_RELAXED); return; }
+        if (us == 100u) { __atomic_add_fetch(&gCp.irqFenced, 1ULL, __ATOMIC_RELAXED); putIrqOff(); return; }
     }
 
     uint32_t status = gpuRd(gpu, kRegRbbmInt0Status);
@@ -1119,6 +1156,7 @@ static void attachGpuIrq(volatile uint32_t *gpuVa)
     uint32_t stale = gpuRd(gpuVa, kRegRbbmInt0Status);
     if (stale) gpuWr(gpuVa, kRegRbbmIntClearCmd, stale);
 
+    gCp.irqBackCall = thread_call_allocate_with_options(irqBackThunk, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
     uint32_t readback = 0;
     uint64_t router = ~0ULL;
     IOReturn rc = armcpu_spi_attach(kGpuSpiIntid, false, gpuIrqHandler, nullptr, &readback, &router);
@@ -1534,6 +1572,7 @@ static bool wakeOnceLocked()
 
     __asm__ volatile("dsb sy" ::: "memory");
     __atomic_store_n(&gCp.slumbering, false, __ATOMIC_SEQ_CST);
+    turnIrqBackOn();
     if (X1EPlatformShared *shared = x1ePlatformShared())   // the governor looks rarely while the GPU sleeps
         thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&shared->gpuGovernorIdle)));
     updateSharedStatus();
@@ -3061,6 +3100,7 @@ void x1eGpuGetSlumberStats(X1EGpuSlumberStats *out)
     out->slumbering        = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
     out->gxPowered         = x1eGmuIsGxPowered();
     out->irqFenced         = __atomic_load_n(&gCp.irqFenced, __ATOMIC_RELAXED);
+    out->irqPutOff         = __atomic_load_n(&gCp.irqPutOff, __ATOMIC_RELAXED);
     out->entries           = __atomic_load_n(&gCp.slumberEntries, __ATOMIC_RELAXED);
     out->wakes             = __atomic_load_n(&gCp.slumberWakes, __ATOMIC_RELAXED);
     out->warmWakes         = __atomic_load_n(&gCp.slumberWarmWakes, __ATOMIC_RELAXED);
