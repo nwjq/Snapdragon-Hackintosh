@@ -839,7 +839,10 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
                 ssid && ssidLength <= 32 ? static_cast<int>(ssidLength) : 0, ssid ? reinterpret_cast<const char *>(ssid) : "",
                 frequencies, nw_wifi_bss_count());
     }
-    if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+    // The held networks, also when a scan has just found none: that scan ended with the event that they changed, upon which the system asks
+    // for them. Going on the air for that would never end.
+    if (scanType == kScanTypeCached && (nw_wifi_bss_count() > 0 ||
+            !sheng_wifi_scan_on_air(&gAir, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS, true, mhz, frequencies, continuous_ms()))) {
         gScanCursor = 0;
         gResultsShown = 24;
         return 0;
