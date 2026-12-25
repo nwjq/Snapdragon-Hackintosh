@@ -10,6 +10,8 @@
 #                        + patches/NativeMetal-x1e-upstream-1224.patch: fixes of pull requests 81, 92, 98, 102 and 105
 #                          (unbound color attachments, integer vertex formats, indirect argument buffers). Its
 #                          frontend half is patches/frontend-upstream-1224.patch
+#                          patches/frontend-upstream-1226.patch, also applied by build-bundle-on-mac.sh, is pull request 118
+#                          (Tinnci): waiting for a command buffer no longer commits it
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
