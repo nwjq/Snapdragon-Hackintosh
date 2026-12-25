@@ -43,6 +43,7 @@ extern "C" {
 #include "nw_control_endpoint.h"
 int nw_acer_wifi_standby(int enter);
 int nw_acer_wifi_power_save(int on);
+extern void (*lx_mmio_trace)(volatile void *address, uint32_t value); // called before each register write
 }
 #include <sys/errno.h>
 #include <sys/kern_control.h>
@@ -169,7 +170,8 @@ uint64_t pNowNs() { return nowNs(); }
 // safe to read. A change is logged; a link that is no longer DL_Active parks the worker before the module can
 // touch BAR0 again (an access across a dead link is what we suspect resets the machine, W4c).
 void linkWatch(const char *where);
-void pSleepMs(unsigned ms) { linkWatch("sleep"); IOSleep(ms ? ms : 1); }
+void releaseLink();
+void pSleepMs(unsigned ms) { linkWatch("sleep"); releaseLink(); IOSleep(ms ? ms : 1); }
 void pBusyUs(unsigned us) { linkWatch("delay"); IODelay(us); }
 uint64_t gLogDropped = 0;
 void pLog(int level, const char *line)
@@ -541,6 +543,41 @@ void *bMapPhys(uint64_t pa, size_t n)
 }
 
 Map gParf;
+
+// The dozing card turns its end of the link off and needs about 3.7 ms to come back. A register write that finds it off keeps this CPU waiting
+// for that long, and with it every CPU that invalidates a mapping or leaves a deep sleep. The root port's own registers answer at once, so let it
+// bring the link up, sleep meanwhile, and write when the link is there. The driver calls this before each register write; the link may go down
+// again when the wireless thread has nothing more to do.
+constexpr uint32_t kParfPmCtrl = 0x20, kParfNoL1 = 1u << 5, kParfLtssm = 0x1b0, kLtssmL0 = 0x11;
+bool gLinkHeld = false; // the wireless thread's own
+uint32_t gLinkWakes = 0, gLinkWakeMaxUs = 0, gLinkWakeFails = 0;
+void holdLink(volatile void *, uint32_t)
+{
+    if (gLinkHeld || !gParf.va) return;
+    gLinkHeld = true;
+    gParf.w32(kParfPmCtrl, gParf.r32(kParfPmCtrl) | kParfNoL1);
+    const uint64_t start = nowNs();
+    uint32_t us = 0;
+    while ((gParf.r32(kParfLtssm) & 63) != kLtssmL0) {
+        us = static_cast<uint32_t>((nowNs() - start) / 1000);
+        if (us > 20000) {
+            if (!(gLinkWakeFails++ % 100)) xlog("the link does not come up, LTSSM %#x\n", gParf.r32(kParfLtssm));
+            return;
+        }
+        if (us < 200) IODelay(10); // the card was awake and only the link is down: about 0.15 ms
+        else if (us < 2600) IOSleep(1);
+        else IODelay(50);
+    }
+    if (us > 200) gLinkWakes++;
+    if (us > gLinkWakeMaxUs) gLinkWakeMaxUs = us;
+}
+void releaseLink()
+{
+    if (!gLinkHeld) return;
+    gParf.w32(kParfPmCtrl, gParf.r32(kParfPmCtrl) & ~kParfNoL1);
+    gLinkHeld = false;
+}
+
 uint32_t gLastLnk = 0, gLastLtssm = 0;
 uint64_t gLinkChecks = 0;
 void linkWatch(const char *where)
@@ -860,6 +897,7 @@ void waitWake(unsigned ms)
 {
     if (__atomic_exchange_n(&gWake, 0u, __ATOMIC_ACQ_REL))
         return;
+    releaseLink();
     assert_wait_timeout(event_t(&gWake), THREAD_UNINT, ms, NSEC_PER_MSEC);
     if (__atomic_exchange_n(&gWake, 0u, __ATOMIC_ACQ_REL)) {
         clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1342,7 +1380,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         "worker: active_permille=%llu cpu_ms=%llu step_ms=%llu max_step_us=%llu rounds=%llu yields=%llu frames_delta=%u irqs_delta=%llu\n"
         "station: stage=%u state=%u freq=%u sig=%d rate_100kbps=%u scans=%u frames=%u bss=%u err=%d\n"
         "reg: cc=%s hw=%u active=%u (2g=%u 5g=%u dfs=%u 6g=%u)\n"
-        "link: %s\n"
+        "link: %s woken=%u slowest_us=%u failed=%u\n"
         "dma: used_kb=%llu peak_kb=%llu total_kb=%llu fails=%llu\n"
         "buffers: skb=%llu/%llu dma=%llu/%llu live_dma=%llu peak_dma=%llu clones=%llu cow=%llu copied=%llu pool_hit=%llu pool_miss=%llu alloc_fails=%llu cached=%lluK/%llu\n"
         "tx: refused=%llu wakes=%llu skipped=%llu %s\n"
@@ -1359,7 +1397,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         nw_wifi_stats.stage, st.state, st.freq_mhz, st.signal_dbm, st.tx_rate_100kbps,
         nw_wifi_stats.scans, nw_wifi_stats.frames, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err,
         regCc[0] ? regCc : "00", regHw, regActive, reg2g, reg5g, regDfs, reg6g,
-        link[0] ? link : "(none)",
+        link[0] ? link : "(none)", gLinkWakes, gLinkWakeMaxUs, gLinkWakeFails,
         static_cast<unsigned long long>(gPoolUsed >> 10), static_cast<unsigned long long>(gPoolPeak >> 10),
         static_cast<unsigned long long>(gPoolLen >> 10), static_cast<unsigned long long>(gPoolFails),
         static_cast<unsigned long long>(bs.skb_allocations), static_cast<unsigned long long>(bs.skb_frees),
@@ -1801,6 +1839,7 @@ bool X1EWifi::start(IOService *provider)
         xlog("setup failed\n");
         return true;
     }
+    lx_mmio_trace = holdLink;
     gPlat.now_ms = pNowMs;
     gPlat.sleep_ms = pSleepMs;
     gPlat.poll = pPoll;
