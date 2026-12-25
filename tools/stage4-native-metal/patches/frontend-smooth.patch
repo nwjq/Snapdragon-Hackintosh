@@ -645,7 +645,7 @@ index 85a74d9..07989ac 100644
 +    if (_waitCondWaiters > 0u) [_waitCond broadcast];
      [_waitCond unlock];
  }
-@@ -19671,9 +19985,8 @@ - (void)_runCompletedDrainerOnQueue:(dispatch_queue_t)cbQ {
+@@ -19671,16 +19985,15 @@ - (void)_runCompletedDrainerOnQueue:(dispatch_queue_t)cbQ {
          NMV2ThreadPtrScope cbScope(&tNMV2ActiveCompletedCB, (__bridge const void *)self);
          for (;;) {
 -            NSArray<MTLCommandBufferHandler> *batch = nil;
@@ -658,7 +658,8 @@ index 85a74d9..07989ac 100644
 +                    batch.swap(_completedHandlers);
                  } else {
                      _compHandlersSealed = YES;
-@@ -19682,5 +19995,5 @@ - (void)_runCompletedDrainerOnQueue:(dispatch_queue_t)cbQ {
+                     _compDrainerActive = NO;
+                     break;
                  }
              }
 -            for (MTLCommandBufferHandler h in batch) {
