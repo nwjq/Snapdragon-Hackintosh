@@ -935,7 +935,10 @@ static void ringEmit(const uint32_t *words, uint32_t count)
 static bool ringSubmitAndWait(volatile uint32_t *gpu, volatile uint32_t *smmu,
                               const uint32_t *words, uint32_t count, const char *label)
 {
-    uint32_t fence = static_cast<uint32_t>(++gCp.seqno);
+    // When the GPU wakes, gCp.seqno stays the last job's: the display reads it at any time and waits for that number, and one
+    // that no job has is never done. Any other number than the last one written shows here that the command ran.
+    const uint32_t fence = __atomic_load_n(&gCp.slumbering, __ATOMIC_RELAXED) ? gCp.memptrs[0].cpu[1] + 1u
+                                                                              : static_cast<uint32_t>(++gCp.seqno);
     ringEmit(words, count);
 
     // Append CP_MEM_WRITE (0x3d) to memptrs[0] + 4 (fence slot) + CP_WAIT_MEM_WRITES (0x12)
@@ -1491,8 +1494,7 @@ static bool wakeOnceLocked()
         return false;
     }
 
-    const uint64_t curSeq = gCp.seqno;
-    const uint32_t curSeq32 = static_cast<uint32_t>(curSeq);
+    const uint32_t curSeq32 = static_cast<uint32_t>(gCp.seqno);
 
     bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore);
     if (ok && gCp.zapLoaded) {
@@ -1511,14 +1513,16 @@ static bool wakeOnceLocked()
         gpuWr(gpu, kRegRbbmIntClearCmd, stale);
     gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
 
-    // Sync ring completion counters & dual-ring state back to curSeq without touching faults/epoch
-    gCp.seqno = curSeq;
+    if (gCp.preemptAllocated)
+        startRingSwitchesLocked(gpu, smmu);
+
+    // Sync ring completion counters & dual-ring state back to curSeq without touching faults/epoch, after the last command
+    // of the start.
     gCp.memptrs[0].cpu[1] = curSeq32;
     gCp.memptrs[0].cpu[3] = curSeq32;
     if (gCp.preemptAllocated) {
         gCp.memptrs[1].cpu[1] = curSeq32;
         gCp.memptrs[1].cpu[3] = curSeq32;
-        startRingSwitchesLocked(gpu, smmu);
         if (gCp.queueTracker)
             gCp.queueTracker->reset();
         if (gCp.statusLock && gCp.dualRing) {
