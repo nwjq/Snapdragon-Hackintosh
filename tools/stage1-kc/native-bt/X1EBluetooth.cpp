@@ -42,6 +42,7 @@ extern "C" {
 void thread_set_thread_name(thread_t th, const char *name);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 extern volatile uint64_t x1e_bt_h4_pacfix_count;
 }
 
@@ -377,8 +378,12 @@ void btUartIrq(void *)
     __atomic_add_fetch(&gBt.irqCount, 1ULL, __ATOMIC_RELAXED);
     if (sIrq == 0u && mIrq == 0u) {
         __atomic_add_fetch(&gBt.irqEmpty, 1ULL, __ATOMIC_RELAXED);
-        if (++gBt.irqConsecEmpty >= 1000u)
+        if (++gBt.irqConsecEmpty >= 1000u) {
+            // Nothing here can drop the line, and the core does not leave its interrupt loop while it is up. From now on
+            // the worker polls.
             __atomic_store_n(&gBt.irqStormFallback, true, __ATOMIC_RELEASE);
+            (void)armcpu_spi_set_enabled(X1E_UART14_INTID, false);
+        }
     } else {
         gBt.irqConsecEmpty = 0u;
     }
