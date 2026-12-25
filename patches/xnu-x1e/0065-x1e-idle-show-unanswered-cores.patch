@@ -1,0 +1,48 @@
+Subject: [PATCH] x1e: show which cores do not answer an IPI or stay in an interrupt
+
+The desktop froze once with the kernel, the network and the SSD still going.
+The overdue mask names a core that slept through its timer, but not one that
+never took an IPI or never left an interrupt. Two more masks do, both 0 as long
+as all is well, and a count of IPIs taken over 1 ms late with the latest in us.
+---
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -1684,8 +1684,12 @@
+ /*
+  * Totals since boot, subtract two readings. Cores: waits/ms in WFI, waits/ms/ended early in C4 or deeper.
+  * Clusters k0-k2, all four cores in C4: times/ms with only that, then times/ms/ended early in CL4 and in CL5.
+- * Masks of the cores that are in C4 or deeper right now, and of those that should have woken 2 ms ago for their timer.
++ * Masks of the cores that are in C4 or deeper right now, and of those that should have woken 2 ms ago for their timer,
++ * have not taken an IPI sent 2 ms ago, or have been in one interrupt for 2 ms, with its number. All but the first should
++ * be 0. Last, how many IPIs were taken over 1 ms late, and the latest of them in us.
+  */
++extern volatile uint64_t armcpu_ipi_at[], armcpu_ipi_latest, armcpu_irq_since[];
++extern volatile uint32_t armcpu_ipi_late, armcpu_irq_last[];
+ size_t
+ x1e_idle_format(char *buf, size_t len)
+ {
+@@ -1709,13 +1713,22 @@
+ 	}
+ 	const uint64_t before = x1e_cntvct() - 2u * ms;
+ 	const uint32_t waiting = os_atomic_load(&x1e_idle_waiting, acquire);
+-	uint32_t overdue = 0;
++	uint32_t overdue = 0, unheard = 0, stuck = 0, id = 0;
+ 	for (uint32_t c = 0; c < 12u; c++) {
+ 		if ((waiting & (1u << c)) && os_atomic_load(&x1e_idle_cpus[c].timer, relaxed) < before) {
+ 			overdue |= 1u << c;
+ 		}
++		const uint64_t sent = armcpu_ipi_at[c], since = armcpu_irq_since[c];
++		if (sent && sent < before) {
++			unheard |= 1u << c;
++		}
++		if (since && since < before) {
++			stuck |= 1u << c;
++			id = armcpu_irq_last[c];
++		}
+ 	}
+-	n += (size_t)scnprintf(buf + n, len - n, " waiting=%03x overdue=%03x", waiting, overdue);
++	n += (size_t)scnprintf(buf + n, len - n, " waiting=%03x overdue=%03x unheard=%03x stuck=%03x/%u ipi_late=%u/%llu", waiting,
++	    overdue, unheard, stuck, id, armcpu_ipi_late, armcpu_ipi_latest * 1000u / ms);
+ 	return n;
+ }
+ 
