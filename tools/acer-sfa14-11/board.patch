@@ -117,21 +117,21 @@
      IOCommandGate *fDpuRefreshGate = nullptr;
      uint32_t fDpuRateWinStartFrame = 0;
      uint64_t fDpuRateWinStartNs = 0;
-@@ -848,7 +889,7 @@ public:
+@@ -895,7 +946,7 @@ public:
  private:
      void keepPanelPhase_gated();
      void waitPanelSlew();
 -    bool dpuRateSwitching() const { return __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE) == 1; }
 +    bool dpuRateSwitching() const { return __atomic_load_n(&fDpuHighHzState, __ATOMIC_ACQUIRE) == 1; }
-     IOTimerEventSource *fVBL;
+     X1EGateTimer *fVBL;
      DisplayColorRemapMode fColorRemapMode;
      uint32_t fSurfaceFormat;
-@@ -995,7 +1036,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vbl_log, CTLTYPE_INT | CTLFLAG_RW | CTLF
+@@ -1042,7 +1093,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vbl_log, CTLTYPE_INT | CTLFLAG_RW | CTLF
              "X1E 4.51: enable periodic 2s/10s VBL IOLog summaries (0=off, 1=on)");
  // WindowServer's display timer runs on multiples of the refresh period of the mach clock, wherever the panel is in its own. How long
  // after the timer the panel latches is fixed at boot by chance, and decides whether a busy frame makes the next latch.
 -static int gX1EPanelPhaseUs = -1;   // where to keep it at 120 Hz (-1: leave it)
-+static int gX1EPanelPhaseUs = 7500;   // where to keep it at 120 Hz (-1: leave it); 5200 scrolls 71 frames a second, 7500 84
++static int gX1EPanelPhaseUs = 6500;   // where to keep it at 120 Hz (-1: leave it). Late of 990 frames, a page scrolling under three glass windows: 5500 18, 6000 8, 6500 2, 7000 5, 7500 15, 8000 55
  static uint32_t gX1EPanelSlewing = 0, gX1EPanelSlewFailures = 0;
  static thread_call_t gX1EPanelSlewCall = nullptr;
  static void x1ePanelSlew(thread_call_param_t, thread_call_param_t)
@@ -1504,7 +1504,7 @@
              }
              if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
              st->activeOptions = opts;
-@@ -9793,9 +10234,9 @@ void XnuDisplay::initDpuVsyncIrq()
+@@ -10427,9 +10912,9 @@ void XnuDisplay::initDpuVsyncIrq()
  uint32_t XnuDisplay::dpuActiveRow(uint32_t line) const
  {
      if (line < fDpuVStart)
@@ -1515,16 +1515,7 @@
 +    return row < fDpuHeight ? row : fDpuHeight;
  }
  
- // The VBL tick's time locked to the end of the panel's active area (the start of vertical blanking), from the INTF line counter.
-@@ -9808,7 +10249,7 @@ bool XnuDisplay::dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due)
-         fDpuPllBadReads++;
-         return false;
-     }
--    const uint32_t target = fDpuVStart + static_cast<uint32_t>(fVideo.v_height);   // first line after the active area
-+    const uint32_t target = fDpuVStart + fDpuHeight + 16u;   // 80 us into blanking: flips latch on its first line, and a tick on that edge often missed them by one frame
-     uint32_t lines = (target + fDpuVTotal - line) % fDpuVTotal;
-     if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
-         lines += fDpuVTotal;
+ // The VBL tick's time from the INTF line counter: just after the panel latches a frame, so that the tick finds the flip taken.
 @@ -9821,13 +10262,23 @@ void XnuDisplay::waitDpuSafeBeam(uint32_t dirtyY0, uint32_t dirtyY1)
  {
      if (!fDpuVsyncActive || !fDpuMdp || dirtyY0 > dirtyY1)

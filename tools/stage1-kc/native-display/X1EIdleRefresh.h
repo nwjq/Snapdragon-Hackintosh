@@ -77,14 +77,17 @@ public:
     // Slow with a picture that changes.
     bool paced(uint64_t nowMs) const { return slow() && since(nowMs, load(shown)) < idleMs; }
 
-    // Lines until the next tick: 16 after the latch, and while the picture changes every 120th of a second from there.
+    // The panel latches at line 0. By this line the flip has been taken.
+    static constexpr uint32_t afterLatch = 16;
+
+    // Lines until the next tick: just after the latch, and while the picture changes every 120th of a second from there.
     static uint32_t toTick(uint32_t line, uint32_t total, unsigned tenths, bool paced)
     {
         const uint32_t scan = total * tenths / 10, step = paced ? total : scan, soon = step / 4;
         line %= scan;
-        uint32_t next = 16;
-        while (next < line + soon && next + step + step / 2 < scan + 16) next += step;
-        if (next < line + soon) next = scan + 16;
+        uint32_t next = afterLatch;
+        while (next < line + soon && next + step + step / 2 < scan + afterLatch) next += step;
+        if (next < line + soon) next = scan + afterLatch;
         if (next < line + soon) next += step;
         return next - line;
     }

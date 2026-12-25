@@ -50,6 +50,7 @@
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
 #include "X1EPowerPolicy.h"
+#include "X1EGateTimer.h"
 #include "X1EIdleRefresh.h"
 #include "X1EActivity.h"
 #include "X1EIomfbSwapCompat.h"
@@ -494,7 +495,7 @@ private:
     bool createDisplayAttributes();
     void scheduleNextVBL();
     void vblTick(uint64_t hwTs);
-    static void vblFired(OSObject *, IOTimerEventSource *);
+    static void vblFired(OSObject *);
     static void vblIrqAction(OSObject *, IOInterruptEventSource *, int);
     static void dpuVsyncIrqHandler(void *ctx);
 
@@ -873,7 +874,7 @@ private:
     uint64_t fDpuUnderrunCount = 0;
     bool fDpuUnderrunPropInit = false;
     bool fDpuVsyncActive = false;
-    bool fDpuPll = false;           // fVBL ticks phase-locked to the INTF line counter (end of active area)
+    bool fDpuPll = false;           // fVBL ticks phase-locked to the INTF line counter (just after the latch)
     volatile bool fDpuIrqActive = false;   // G3: MDSS SPI 83 INTF_5 hardware vsync IRQ active
     volatile bool fDpuIrqTripped = false;  // G3: storm guard tripped -> fallback to software timer
     volatile uint64_t fDpuIrqCount = 0;
@@ -895,7 +896,7 @@ private:
     void keepPanelPhase_gated();
     void waitPanelSlew();
     bool dpuRateSwitching() const { return __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE) == 1; }
-    IOTimerEventSource *fVBL;
+    X1EGateTimer *fVBL;
     DisplayColorRemapMode fColorRemapMode;
     uint32_t fSurfaceFormat;
     bool fDisplayOn;
@@ -5586,13 +5587,11 @@ bool XnuDisplay::start_hardware()
 {
     if (!createDisplayAttributes())
         return false;
-    fVBL = IOTimerEventSource::timerEventSource(this, vblFired);
-    if (!fVBL || getWorkLoop()->addEventSource(fVBL) != kIOReturnSuccess) {   // the work loop of the family's command gate
+    fVBL = X1EGateTimer::create(getWorkLoop(), this, vblFired);   // the work loop of the family's command gate
+    if (!fVBL) {
         IOLog("XnuDisplay: Failed to create VBL timer\n");
-        OSSafeReleaseNULL(fVBL);
         return false;
     }
-    fVBL->enable();
     fDpuVblSource = IOInterruptEventSource::interruptEventSource(this, vblIrqAction);
     if (fDpuVblSource) {
         if (getWorkLoop()->addEventSource(fDpuVblSource) == kIOReturnSuccess) {
@@ -5656,11 +5655,7 @@ IOReturn XnuDisplay::stop_hardware_gated()
         getWorkLoop()->removeEventSource(fDpuVblSource);
         OSSafeReleaseNULL(fDpuVblSource);
     }
-    if (fVBL) {
-        fVBL->cancelTimeout();
-        getWorkLoop()->removeEventSource(fVBL);
-        OSSafeReleaseNULL(fVBL);
-    }
+    X1EGateTimer::destroy(fVBL);
     return kIOReturnSuccess;
 }
 
@@ -5976,7 +5971,7 @@ void XnuDisplay::vblIrqAction(OSObject *owner, IOInterruptEventSource *, int)
     display->vblTick(irqTs);
 }
 
-void XnuDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
+void XnuDisplay::vblFired(OSObject *owner)
 {
     auto *display = static_cast<XnuDisplay *>(owner);
     if (__atomic_load_n(&display->fDpuIrqActive, __ATOMIC_ACQUIRE)) {
@@ -10437,7 +10432,7 @@ uint32_t XnuDisplay::dpuActiveRow(uint32_t line) const
     return row < fVideo.v_height ? row : static_cast<uint32_t>(fVideo.v_height);
 }
 
-// The VBL tick's time locked to the end of the panel's active area (the start of vertical blanking), from the INTF line counter.
+// The VBL tick's time from the INTF line counter: just after the panel latches a frame, so that the tick finds the flip taken.
 bool XnuDisplay::dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due)
 {
     if (!fDpuPll || !fDpuMdp || !fDpuVTotal || !period)
@@ -10447,8 +10442,7 @@ bool XnuDisplay::dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due)
         fDpuPllBadReads++;
         return false;
     }
-    const uint32_t target = fDpuVStart + static_cast<uint32_t>(fVideo.v_height);   // first line after the active area
-    uint32_t lines = (target + fDpuVTotal - line) % fDpuVTotal;
+    uint32_t lines = (fDpuVTotal + x1e_display::IdleRefresh::afterLatch - line) % fDpuVTotal;
     if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
         lines += fDpuVTotal;
     *due = now + period * lines / fDpuVTotal;

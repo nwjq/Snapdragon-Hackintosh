@@ -81,7 +81,8 @@ void testVBL() {
 """ + test
 with tempfile.TemporaryDirectory() as t:
  p=Path(t)/'test.cpp'
- p.write_text('#include <cstdint>\n#include <cassert>\n'+test)
+ refresh = Path(__file__).resolve().parents[1]/'stage1-kc/native-display/X1EIdleRefresh.h'
+ p.write_text(f'#include <cstdint>\n#include <cassert>\n#include "{refresh}"\n'+test)
  subprocess.run(['clang++','-std=c++17','-fsanitize=address,undefined',str(p),'-o',t+'/test'],check=True)
  subprocess.run([t+'/test'],check=True)
 print('18 pitch and bounds checks plus 4950 scan lines passed')
