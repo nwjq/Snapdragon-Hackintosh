@@ -1922,16 +1922,16 @@ static void driveSwitchLocked()
     }
     uint32_t target = 0u;
     const uint64_t now = nowUs();
-    if (gCp.preempt.chooseTargetRing(r0Pend, r1Pend, now, &target)) {
-        triggerSwitchLocked(target, true);
-    } else if (gCp.preemptTimerCall) {
-        const uint64_t delayUs = gCp.preempt.nextSwitchDelayUs(r0Pend, r1Pend, now);
-        if (delayUs > 0ULL) {
-            uint64_t dl = 0ULL;
-            clock_interval_to_deadline(static_cast<uint32_t>(delayUs < 50000ULL ? delayUs : 50000ULL),
-                                       NSEC_PER_USEC, &dl);
-            thread_call_enter_delayed(gCp.preemptTimerCall, dl);
-        }
+    uint64_t delayUs = 0ULL;
+    if (!gCp.preempt.chooseTargetRing(r0Pend, r1Pend, now, &target))
+        delayUs = gCp.preempt.nextSwitchDelayUs(r0Pend, r1Pend, now);
+    else if (!triggerSwitchLocked(target, true) && !gCp.preempt.dead)
+        delayUs = 1000ULL;      // the core did not take the request: nothing else would ask again before the next interrupt
+    if (delayUs > 0ULL && gCp.preemptTimerCall) {
+        uint64_t dl = 0ULL;
+        clock_interval_to_deadline(static_cast<uint32_t>(delayUs < 50000ULL ? delayUs : 50000ULL),
+                                   NSEC_PER_USEC, &dl);
+        thread_call_enter_delayed(gCp.preemptTimerCall, dl);
     }
 }
 
