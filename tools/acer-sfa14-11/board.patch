@@ -972,9 +972,9 @@
                                 preUbwc.totalBytes > kDpuSmmuSlotBytes))
              releasePreUbwc();
          if (fGpu.ready()) {
-@@ -7208,6 +7564,7 @@ void XnuDisplay::copyLoop()
-                     return ok;
-                 });
+@@ -7551,6 +7928,7 @@ void XnuDisplay::copyLoop()
+                 if (frameGpuWaitUs > gSlowMaxUs[screen]) gSlowMaxUs[screen] = frameGpuWaitUs;
+             }
              const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
 +            if (!waitedOk) acerInc(acerStats.timeouts);
              if (!waitedOk || (seq && active != seq) || (refresh && active)) {

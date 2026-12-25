@@ -84,10 +84,50 @@ static void checkDeadlines()
     assert(!waitForScanout(reply, 12, 100, now, failNewer));
 }
 
+static void checkSlowFrames()
+{
+    X1ESurfaceFenceReply reply{};
+    reply.ringFence[0] = 10;
+    reply.globalFence = 12;
+    uint64_t clock = 0, done = 0;
+    uint32_t asked = 0, wantedFor = 1000;
+    auto now = [&]() { return clock; };
+    auto wait = [&](uint64_t, uint64_t remaining) { // the work is done at the time `done`
+        const bool ok = done <= clock + remaining;
+        clock = ok ? (done > clock ? done : clock) : clock + remaining;
+        return ok;
+    };
+    auto wanted = [&]() { return ++asked <= wantedFor; };
+    auto run = [&](uint64_t doneAt, uint64_t submitted = 10) {
+        clock = asked = 0;
+        done = doneAt;
+        return waitForSlowScanout(reply, submitted, 50, 1000, now, wait, wanted);
+    };
+    assert(run(20) && clock == 20 && !asked);
+    assert(run(275) && clock == 275 && asked == 5);
+    assert(run(50) && clock == 50); // done just when the first budget ends: shown, not dropped
+    assert(run(999) && clock == 999);
+    assert(!run(5000) && clock == 1000 && asked == 19); // a hung GPU
+    assert(!run(5000, 13) && clock == 50 && !asked); // a fence nobody submitted
+    wantedFor = 2;
+    assert(!run(5000) && clock == 150 && asked == 3); // the screen went off meanwhile
+    assert(!waitForSlowScanout(reply, 10, 0, 1000, now, wait, wanted));
+    wantedFor = 1000;
+    uint32_t calls = 0;
+    auto notReady = [&](uint64_t, uint64_t remaining) { // the GPU is being reset: every wait fails at once
+        assert(remaining <= 50);
+        ++calls;
+        return false;
+    };
+    clock = asked = 0;
+    assert(!waitForSlowScanout(reply, 10, 50, 1000, now, notReady, wanted) && calls == 20 && clock == 0);
+}
+
 int main()
 {
     checkTable();
     checkDeadlines();
+    checkSlowFrames();
     FenceRingMap mapping;
     uint32_t ring = 99;
     assert(!mapping.ringOf(0, &ring));

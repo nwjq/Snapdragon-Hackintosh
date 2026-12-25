@@ -38,6 +38,24 @@ bool waitForScanout(const X1ESurfaceFenceReply &reply, uint64_t submitted, uint6
     return elapsed() < budgetNs;
 }
 
+// For a frame that the GPU needs longer for than the budget: goes on in steps of the budget up to the limit, as long as the frame is
+// wanted. Only for work the table has seen: a fence that nobody submitted never comes.
+template <typename Elapsed, typename Wait, typename Wanted>
+bool waitForSlowScanout(const X1ESurfaceFenceReply &reply, uint64_t submitted, uint64_t budgetNs, uint64_t limitNs,
+                        Elapsed elapsed, Wait wait, Wanted wanted)
+{
+    if (waitForScanout(reply, submitted, budgetNs, elapsed, wait))
+        return true;
+    if (!budgetNs || submitted > reply.globalFence)
+        return false;
+    for (uint64_t step = 2 * budgetNs; step <= limitNs && wanted(); step += budgetNs) {
+        const uint64_t next = elapsed() + budgetNs; // one wait is never longer than the budget, also after one that failed at once
+        if (waitForScanout(reply, submitted, next < step ? next : step, elapsed, wait))
+            return true;
+    }
+    return false;
+}
+
 class SurfaceFenceTable {
 public:
     static constexpr uint32_t kWays = 4u;

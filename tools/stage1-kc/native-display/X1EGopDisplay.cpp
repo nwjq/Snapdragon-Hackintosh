@@ -939,6 +939,8 @@ private:
     uint64_t fGpuFrameSkips = 0;
     uint32_t fLatchTicks = 0;
     uint64_t fLatchDone = 0, fLatchHist[4] = {}, fLatchTimeouts = 0, fLatchNoFlip = 0, fLatchMaxTicks = 0;
+    // Per screen: the main swap whose GPU work takes longer than a frame should, 0 = none; how many there were, the longest in us.
+    inline static uint32_t gSlowSwap[2] = {}, gSlowFrames[2] = {}, gSlowMaxUs[2] = {};
     uint64_t fCopiesSkipped;
     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
     SwapInfo fSwapInfo[kSwapInfoRing];   // held while kSwapInfoHeld is set, sent in order afterwards
@@ -7520,7 +7522,11 @@ void XnuDisplay::copyLoop()
             const uint32_t rate = fRefreshHz >= 30 && fRefreshHz <= 240 ? fRefreshHz : 60;
             const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) :
                                     (seq && rate > 60 ? 6000000000ULL / rate : 100000000ULL);
-            const bool waitedOk = queried && x1e_gpu::waitForScanout(sf, work, budget,
+            // The first frames after login take the GPU 100 to 300 ms. Giving one up means telling the window server that it is on
+            // screen, and it would draw the next one into the buffer that really is. So the swap stays open while the GPU is at it.
+            const uint64_t limit = !refresh && seq ? 1000000000ULL : budget;
+            uint32_t &slow = gSlowSwap[fPanel ? 1 : 0];
+            const bool waitedOk = queried && x1e_gpu::waitForSlowScanout(sf, work, budget, limit,
                 [requestedAt]() {
                     uint64_t elapsed = 0;
                     absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
@@ -7534,7 +7540,16 @@ void XnuDisplay::copyLoop()
                         frameLateWork = true;
                     }
                     return ok;
+                },
+                [&]() {
+                    __atomic_store_n(&slow, seq, __ATOMIC_RELEASE); // see checkPresentLatch_gated()
+                    return __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
                 });
+            if (slow) {
+                const unsigned screen = fPanel ? 1 : 0;
+                ++gSlowFrames[screen];
+                if (frameGpuWaitUs > gSlowMaxUs[screen]) gSlowMaxUs[screen] = frameGpuWaitUs;
+            }
             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
                 fGpuFrameSkips++;
@@ -7544,6 +7559,7 @@ void XnuDisplay::copyLoop()
                     __atomic_store_n(&fFlipDoneHw, 0u, __ATOMIC_RELAXED);
                     __atomic_store_n(&fFlipDoneSeq, seq, __ATOMIC_RELEASE);
                 }
+                __atomic_store_n(&slow, 0u, __ATOMIC_RELEASE);
                 releasePreUbwc();
                 if (!waitedOk && !refresh) {   // the picture before it stays; X1EPresentLatch counts them as noflip
                     static uint64_t toldMs = 0;
@@ -7584,6 +7600,7 @@ void XnuDisplay::copyLoop()
             __atomic_store_n(&fFlipDoneHw, needsLatch ? 1u : 0u, __ATOMIC_RELAXED);
             __atomic_store_n(&fFlipDoneSeq, seq, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&gSlowSwap[fPanel ? 1 : 0], 0u, __ATOMIC_RELEASE);
         if (current && !refresh && fTraceOn) {
             if (presented)
                 tracePresent(flipped, frameLateWork, frameGpuWaitUs);
@@ -7952,9 +7969,10 @@ void XnuDisplay::publishDpuDiagProperties_gated()
     publishCursorDiag();
     {
         char lb[192];
-        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu",
+        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu slow=%u/%uus",
                  gX1EPresentLatch, fLatchDone, fLatchHist[1], fLatchHist[2], fLatchHist[3],
-                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork);
+                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork,
+                 gSlowFrames[fPanel ? 1 : 0], gSlowMaxUs[fPanel ? 1 : 0]);
         setProperty("X1EPresentLatch", lb);
         snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu relbuf=%llu",
                  gX1ESwapWaitRelease, fWaitCalls, fWaitNonBlock, fWaitBusy, fWaitReleased,
@@ -9185,8 +9203,9 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
 // release the previous swap's surfaces to WindowServer without it drawing into the buffer the DPU still scans out.
 void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
 {
-    static constexpr uint32_t kLatchTimeoutTicks = 8;   // GPU hang / lost request: never stall WindowServer for more than ~130 ms
-    fLatchTicks++;
+    static constexpr uint32_t kLatchTimeoutTicks = 8;   // lost request: never stall WindowServer for more than ~130 ms
+    // While the GPU still draws the frame the ticks do not count; copyLoop() ends that after a second at the latest.
+    fLatchTicks = __atomic_load_n(&gSlowSwap[fPanel ? 1 : 0], __ATOMIC_ACQUIRE) == fLatchSeq ? 0u : fLatchTicks + 1u;
     bool ready = false;
     if (__atomic_load_n(&fFlipDoneSeq, __ATOMIC_ACQUIRE) == fLatchSeq) {
         if (!__atomic_load_n(&fFlipDoneHw, __ATOMIC_RELAXED)) {
