@@ -7545,6 +7545,15 @@ void XnuDisplay::copyLoop()
                     __atomic_store_n(&fFlipDoneSeq, seq, __ATOMIC_RELEASE);
                 }
                 releasePreUbwc();
+                if (!waitedOk && !refresh) {   // the picture before it stays; X1EPresentLatch counts them as noflip
+                    static uint64_t toldMs = 0;
+                    const uint64_t nowMs = x1eUptimeMs();
+                    if (!toldMs || nowMs - toldMs >= 10000ULL) {
+                        toldMs = nowMs;
+                        IOLog("[x1e-disp] a frame was dropped, its GPU work was not done after %u us (job %llu, rings %llu/%llu, newest %llu, %llu dropped)\n",
+                              frameGpuWaitUs, work, sf.ringFence[0], sf.ringFence[1], sf.globalFence, fGpuFrameSkips);
+                    }
+                }
                 reinterpret_cast<OSObject *>(surface)->release();
                 IOLockLock(fCopyLock);
                 continue;
