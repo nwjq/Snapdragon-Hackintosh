@@ -110,20 +110,20 @@ int main()
     assert(budget.limit(normal, true, false) == 12);
     for (unsigned m = normal; m <= saver; ++m) {
         for (unsigned i = 0; i <= 12; ++i) {
-            // Only the active cluster needs the HID floor.
-            assert(cpuLevel(m,khz,i,0,0,false,true,true,true,true,0) == 0);
-            assert(cpuLevel(m,khz,i,0,0,true,false,false,false,false,0) == 0);
-            assert(cpuLevel(m,khz,i,5,10,true,false,true,false,true,0) == (m == saver ? 2u : 3u));
+            // Only the active cluster needs the HID floor, and none goes below 998 MHz, idle or busy.
+            assert(cpuLevel(m,khz,i,0,0,false,true,true,0) == cpuFloor);
+            assert(cpuLevel(m,khz,i,0,0,true,false,false,0) == cpuFloor && khz[cpuFloor] == 998400);
+            assert(cpuLevel(m,khz,i,5,10,true,true,false,0) == (m == saver ? 2u : 3u));
             // One full 8 ms sample moves up two points, only the third in a row gets the highest clock.
             const uint32_t top = m == saver ? 8 : 12, middle = m == saver ? 5 : 9;
-            const uint32_t once = cpuLevel(m,khz,i,100,100,true,false,true,true,true,8200);
+            const uint32_t once = cpuLevel(m,khz,i,100,100,true,true,true,8200);
             assert(once >= (i + 2 > 3 ? (i + 2 < top ? i + 2 : top) : 3) && (i > 3 || once <= 6));
-            assert(cpuLevel(m,khz,i,100,100,true,false,true,true,true,16400) >= middle);
-            assert(cpuLevel(m,khz,i,100,100,true,false,false,false,false,24600) == top);
-            assert(cpuLevel(m,khz,i,50,240,true,false,false,false,false,0) == top);
+            assert(cpuLevel(m,khz,i,100,100,true,true,true,16400) >= middle);
+            assert(cpuLevel(m,khz,i,100,100,true,false,false,24600) == top);
+            assert(cpuLevel(m,khz,i,50,240,true,false,false,0) == top);
             unsigned previous = 0;
             for (unsigned u = 0; u <= 100; ++u) {
-                auto level = cpuLevel(m,khz,i,u,u,true,false,true,true,true,saturated(u) * 8300);
+                auto level = cpuLevel(m,khz,i,u,u,true,true,true,saturated(u) * 8300);
                 assert(level >= previous && level <= (m == saver ? 8u : 12u));
                 previous = level;
             }
@@ -131,7 +131,7 @@ int main()
     }
     // A page scrolling at 3.42 GHz keeps one core 58% busy, at 1.67 GHz 64%, and settles at a moderate clock.
     unsigned settled = 12;
-    for (unsigned i = 0; i < 12; ++i) settled = cpuLevel(normal,khz,settled,settled > 5 ? 58 : 64,80,true,false,true,true,true,0);
+    for (unsigned i = 0; i < 12; ++i) settled = cpuLevel(normal,khz,settled,settled > 5 ? 58 : 64,80,true,true,true,0);
     assert(settled <= 5);
     const uint32_t slow[3] = {710, 710, 710}, fast[3] = {710, 3417, 710}, none[3] = {}, one[3] = {0, 80, 0}, full[3] = {0, 90, 0};
     assert(memoryMhz(normal, slow, none, false, false, false, false) == 547);

@@ -1727,7 +1727,7 @@ static volatile uint8_t *gX1ETsensBases[x1e_tsens::kNumControllers] = {};
 static bool gX1ETsensMapFailed = false;
 static x1e_tsens::Snapshot gX1ETsensLastSnap = {};
 static volatile int32_t gX1EThermalLimitC = 95;
-static volatile int32_t gX1EThermalState = 0; // 0=normal, 1=soft(2.52GHz), 2=crit(806MHz+GPU390)
+static volatile int32_t gX1EThermalState = 0; // 0=normal, 1=soft(2.52GHz), 2=crit(998MHz+GPU390)
 static volatile uint32_t gX1EThermalMaxLvl = 12u;
 
 static bool x1eCpuFreqEnsureMappedLocked()
@@ -2056,7 +2056,7 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
                   prev, next, whole, frac, limitC);
             __atomic_store_n(&gX1EThermalState, next, __ATOMIC_RELEASE);
         }
-        uint32_t maxLvl = (next == 2) ? 1u : (next == 1 ? 8u : 12u);
+        uint32_t maxLvl = (next == 2) ? x1e_power::cpuFloor : (next == 1 ? 8u : 12u);
         __atomic_store_n(&gX1EThermalMaxLvl, maxLvl, __ATOMIC_RELEASE);
 
         // Route 2: 5-tier GPU thermal ceiling with hysteresis so sustained OC never overheats:
@@ -2110,7 +2110,7 @@ static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const ui
                                       uint32_t totalBusyPct, uint32_t busiestCluster, bool uiActive,
                                       bool inputBoost, bool animBoost, uint32_t top1Cluster, uint32_t top2Cluster)
 {
-    uint32_t lvl = 0u;
+    uint32_t lvl = x1e_power::cpuFloor;
     const bool uiBoost = inputBoost || animBoost;
     const uint32_t fullThr = uiBoost ? 25u : 40u;
     if (maxU[d] >= fullThr || sumU[d] >= 75u || (totalBusyPct >= 75u && d == busiestCluster)) {
@@ -2125,10 +2125,6 @@ static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const ui
         lvl = 5u;  // 1670400 kHz
     } else if (maxU[d] >= 12u) {
         lvl = 3u;  // 1190400 kHz
-    } else if (maxU[d] >= 6u) {
-        lvl = 2u;  // 998400 kHz
-    } else if (maxU[d] >= 3u) {
-        lvl = 1u;  // 806400 kHz
     }
     if (uiBoost) {
         const uint32_t busyThr = inputBoost ? 60u : 50u;
@@ -2375,8 +2371,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 climbing |= mode && saturatedUs[d];
                 uint32_t wantL = mode ?
                     x1e_power::cpuLevel(mode, kX1EOppKhz, curL, maxU[d], sumU[d],
-                                        d == top1Cluster, d == top2Cluster, inputBoost, animBoost, uiActive,
-                                        saturatedUs[d]) :
+                                        d == top1Cluster, inputBoost, animBoost, saturatedUs[d]) :
                     x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                         inputBoost, animBoost, top1Cluster, top2Cluster);
                 uint32_t cap = budget.limit(mode, d == top1Cluster, inputBoost);
@@ -4917,7 +4912,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         }
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
         if (gX1ECpuFreqReady)
-            (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
+            (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[x1e_power::cpuFloor]);
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;

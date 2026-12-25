@@ -84,13 +84,18 @@ struct CpuBudget {
     }
 };
 
+// At its two lowest clocks a cluster loses wakes. Of the device interrupts that reach a core within 24 us of its going to sleep
+// in C4, 4 to 64% are handled more than a millisecond late at 710 MHz, up to 36 ms, and 1 to 8% at 806 MHz. At 998 MHz the
+// worst of 25361 took 0.53 ms. The machine draws 0.04 W more at rest, less than two runs of the same differ.
+constexpr uint32_t cpuFloor = 2;
+
 // A busy core determines the latency budget. Keep spare clusters free
 // to idle even when the compositor is presenting at 120 Hz.
 // runUs is how long a core has been saturated, up to this sample.
 inline bool saturated(uint32_t peak) { return peak >= 85u; }
 inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current,
-                         uint32_t peak, uint32_t sum, bool first, bool second,
-                         bool input, bool animation, bool frame, uint32_t runUs)
+                         uint32_t peak, uint32_t sum, bool first,
+                         bool input, bool animation, uint32_t runUs)
 {
     const bool eco = mode == saver;
     const uint32_t cap = eco ? 8u : 12u;
@@ -105,16 +110,12 @@ inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current
     // need more saturates the core there and climbs again below.
     const uint32_t margin = eco ? 135u : khz[current] > 1500000u ? 110u : 135u;
     const uint64_t need = (uint64_t)khz[current] * peak * margin / 10000u;
-    uint32_t level = 0;
+    uint32_t level = cpuFloor;
     while (level < cap && khz[level] < need)
         ++level;
     // Presenting at 120 Hz takes a few percent of one core. Holding it at a
     // high clock costs over a watt and does not deliver frames any sooner.
-    uint32_t floor = 0;
-    if (first && (input || animation))
-        floor = eco ? 2u : 3u;
-    else if (first ? frame : (second && (input || animation) && (sum >= 12u || peak >= 8u)))
-        floor = eco ? 1u : 2u;
+    uint32_t floor = first && !eco && (input || animation) ? 3u : cpuFloor;
     // A saturated core hides its real demand. The work for one frame may well
     // fill an 8 ms sample without being late, so climb in steps: launching an
     // app reaches the highest clock within 24 ms, scrolling hardly ever does.
