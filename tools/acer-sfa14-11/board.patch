@@ -117,8 +117,8 @@
      IOCommandGate *fDpuRefreshGate = nullptr;
      uint32_t fDpuRateWinStartFrame = 0;
      uint64_t fDpuRateWinStartNs = 0;
-@@ -895,7 +946,7 @@ public:
- private:
+@@ -899,7 +950,7 @@ private:
+     void holdForScan(uint64_t at, uint32_t seq);
      void keepPanelPhase_gated();
      void waitPanelSlew();
 -    bool dpuRateSwitching() const { return __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE) == 1; }
@@ -690,8 +690,8 @@
  }
  
  void XnuDisplay::setDpuUbwcMode(int mode)
-@@ -5702,9 +5915,29 @@ void XnuDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
-     display->vblTick(0);
+@@ -6048,9 +6280,29 @@ void XnuDisplay::vblFired(OSObject *owner)
+     display->vblTick(began);
  }
  
 +void XnuDisplay::restoreBacklight(uint16_t raw)
@@ -972,9 +972,9 @@
                                 preUbwc.totalBytes > kDpuSmmuSlotBytes))
              releasePreUbwc();
          if (fGpu.ready()) {
-@@ -7551,6 +7928,7 @@ void XnuDisplay::copyLoop()
-                 if (frameGpuWaitUs > gSlowMaxUs[screen]) gSlowMaxUs[screen] = frameGpuWaitUs;
-             }
+@@ -7611,6 +7988,7 @@ void XnuDisplay::copyLoop()
+             if (waitedOk && seq && appearAt && gX1EVariable.on() && !gX1EVariable.eager())
+                 holdForScan(appearAt, seq);
              const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
 +            if (!waitedOk) acerInc(acerStats.timeouts);
              if (!waitedOk || (seq && active != seq) || (refresh && active)) {

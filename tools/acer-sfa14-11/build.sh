@@ -52,6 +52,8 @@ cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa1
 display=tools/stage1-kc/native-display
 clang++ -std=c++17 -pthread "$display/test_idle_refresh.cpp" -o "$out/test-idle-refresh"
 "$out/test-idle-refresh"
+clang++ -std=c++17 "$display/test_variable_refresh.cpp" -o "$out/test-variable-refresh"
+"$out/test-variable-refresh"
 clang++ -std=c++17 "$display/test_power_meter.cpp" -o "$out/test-power-meter"
 "$out/test-power-meter"
 clang++ -std=c++17 "$display/test_power_policy.cpp" -o "$out/test-power-policy"
