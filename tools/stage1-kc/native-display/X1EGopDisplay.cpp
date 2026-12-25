@@ -395,6 +395,7 @@ public:
     IOReturn swap_set_color_matrix(IOMFBColorFixedMatrix *, IOMFBColorMatrixFunction, unsigned int) override;
     IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned int) override;
     IOReturn supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) override;
+    bool finfo_support_io_shared_queue() override {return false;}   // the family then keeps the client's port for the notifications
     IOReturn factory_portal(void *, task *) override;
     IOReturn executeFactoryConfigurations_gated() override;
     IOReturn set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) override;
@@ -507,6 +508,12 @@ private:
     static_assert(sizeof(SwapInfo) == 48, "IOMobileFramebufferLegacy::SwapInfoBlob");
     static constexpr unsigned kSwapInfoRing = 16;
     void flushSwapInfoRing_gated();
+    // Shown on the internal panel since the last tick. The window server is told at the next one, when the times have passed (shownTime): for
+    // one that has not it logs an error and leaves its display timer alone.
+    static constexpr unsigned kShownSwaps = 8;
+    inline static SwapInfo gShownSwaps[kShownSwaps] = {};
+    inline static unsigned gShownCount = 0;
+    void tellShown_gated();
 
     // Stage 2: the blob resources of the last surfaces shown (WindowServer swaps a few framebuffers in turn), each holding its
     // surface retained and its memory prepared (the host reads the pages) until RESOURCE_UNREF.
@@ -889,6 +896,7 @@ private:
     bool dpuNextVBL(uint64_t now, uint64_t period, uint64_t *due);
 public:
     bool panelPhase(uint32_t *us, uint32_t *lines = nullptr, uint32_t to = 0);
+    uint64_t shownTime(uint64_t otherwise) const;
     void panelFrame();           // a new frame
     void panelActive();          // before a new frame, a cursor move or anything that expects the normal timing
     void panelStill_gated();
@@ -1081,10 +1089,17 @@ static int x1eIdleRefreshSysctl(struct sysctl_oid *oidp, void *, int, struct sys
         gX1EDisplay->panelActive();
     return 0;
 }
+// Tell the window server when each frame was shown. Without it no app learns that either (presentedTime of a Metal drawable is 0), and the
+// display timer has nothing to line up with, see gX1EPanelPhaseUs. It is asked for when the window server opens the display.
+static int gX1EFrameInfo = 0;       // on with acer-120hz=1, boot-arg x1e-frame-info, sysctl debug.x1e_frame_info
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_frame_info, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1EFrameInfo, 0, sysctl_handle_int, "I",
+                  "Tell the window server when each frame was shown (0 or 1, from its next start)");
+static bool gX1EFramesTold = false; // it asked for that. Its timer then follows the panel, whose phase can stay where it is.
 static bool x1eAdaptivePanel();
 static x1e_display::VariableRefresh gX1EVariable;
 static int gX1EVariableOn = 1;      // boot-arg x1e-variable-refresh, sysctl debug.x1e_variable_refresh
 static uint64_t gX1ESwapAt[16], gX1EProgramAt = 0, gX1ECopyAt = 0; // when a swap is to appear: submitted, being programmed, with the copy thread
+static uint64_t gX1ESwapAhead[16]; // from the start of its composing to that time
 static uint32_t gX1EVariableFrames = 0, gX1EVariableOff = 0, gX1EVariableEager = 0, gX1EVariableRepeats = 0;
 static int x1eVariableSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
@@ -5047,6 +5062,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_panel_phase_us);
     uint32_t acer120 = 0;
     gX1EIdleRefreshOn = PE_parse_boot_argn("acer-120hz", &acer120, sizeof(acer120)) && acer120 == 1u;
+    gX1EFrameInfo = gX1EIdleRefreshOn;
+    PE_parse_boot_argn("x1e-frame-info", &gX1EFrameInfo, sizeof(gX1EFrameInfo));
+    sysctl_register_oid(&sysctl__debug_x1e_frame_info);
     PE_parse_boot_argn("x1e-idle-refresh", &gX1EIdleRefreshOn, sizeof(gX1EIdleRefreshOn));
     sysctl_register_oid(&sysctl__debug_x1e_idle_refresh);
     PE_parse_boot_argn("x1e-variable-refresh", &gX1EVariableOn, sizeof(gX1EVariableOn));
@@ -5529,6 +5547,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_swapwait_release);
             sysctl_unregister_oid(&sysctl__debug_x1e_relbuf_info);
             sysctl_unregister_oid(&sysctl__debug_x1e_panel_phase_us);
+            sysctl_unregister_oid(&sysctl__debug_x1e_frame_info);
             sysctl_unregister_oid(&sysctl__debug_x1e_idle_refresh);
             sysctl_unregister_oid(&sysctl__debug_x1e_variable_refresh);
             sysctl_unregister_oid(&sysctl__debug_x1e_variable_refresh_status);
@@ -5707,8 +5726,18 @@ IOReturn XnuDisplay::stop_hardware_gated()
     return kIOReturnSuccess;
 }
 
+void XnuDisplay::tellShown_gated()
+{
+    if (fPanel || at<uint16_t>(this, kSwapInfoHeld))
+        return;
+    for (unsigned i = 0; i < gShownCount; ++i)
+        iomfbSwapInfoDispatch(this, &gShownSwaps[i]);
+    gShownCount = 0;
+}
+
 void XnuDisplay::flushSwapInfoRing_gated()
 {
+    tellShown_gated();
     for (; fSwapInfoRead != fSwapInfoWrite; fSwapInfoRead = (fSwapInfoRead + 1) % kSwapInfoRing) {
         SwapInfo &item = fSwapInfo[fSwapInfoRead];
         item.words[4] = 0;
@@ -6061,6 +6090,7 @@ void XnuDisplay::vblTick(uint64_t hwTs)
     display->fPrevVblTs = vblTs;
     if (hwTs)
         display->fVBLDue = hwTs;
+    display->tellShown_gated();     // before the frame of this tick joins them
     // Release any latched flip & kCurrentSwap BEFORE notifying WindowServer of VBL so its immediate
     // post-VBL swap_wait(timeout=0) on another core does not collide with the outgoing frame's latch.
     if (display->fLatchPending)
@@ -6452,7 +6482,11 @@ IOReturn XnuDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsign
         fSubmitTime[idx] = mach_absolute_time();
         fSubmitWork[idx] = fGpu.ready() ? droidvm_virtgpu_submitted() : adrenoLastFence();
         fSubmitHold[idx] = adrenoHoldMark();
-        if (!fPanel) gX1ESwapAt[idx] = at<uint64_t>(rec, 0);
+        if (!fPanel) {
+            const uint64_t appearAt = at<uint64_t>(rec, 0), begunAt = at<uint64_t>(rec, 8);
+            gX1ESwapAt[idx] = appearAt;
+            gX1ESwapAhead[idx] = begunAt && appearAt > begunAt ? appearAt - begunAt : 0;
+        }
     }
     const uint8_t *r = reinterpret_cast<const uint8_t *>(rec);
     if (r && __atomic_load_n(&fBacklight, __ATOMIC_RELAXED) && r[x1e_bl::kSwapBrightnessPresent + kBrightnessOffsetDelta]) {
@@ -7335,12 +7369,13 @@ void XnuDisplay::program_hardware_gated()
             gX1EProgramAt = gX1ESwapAt[swapIdx];
             // Both are the time since boot. The window server's goes on while the machine sleeps.
             const uint64_t asleep = mach_continuous_time() - mach_absolute_time();
-            uint64_t atNs = 0, sentNs = 0, second = 0;
+            uint64_t atNs = 0, sentNs = 0, aheadNs = 0, second = 0;
             nanoseconds_to_absolutetime(1000000000ULL, &second);
             if (gX1EProgramAt > now + second && gX1EProgramAt > asleep) gX1EProgramAt -= asleep;
             absolutetime_to_nanoseconds(gX1EProgramAt, &atNs);
             absolutetime_to_nanoseconds(submittedAt ? submittedAt : now, &sentNs);
-            gX1EVariable.frame(atNs, sentNs);
+            absolutetime_to_nanoseconds(gX1ESwapAhead[swapIdx], &aheadNs);
+            gX1EVariable.frame(atNs, sentNs, aheadNs);
         }
         uint64_t vblOffNs = 0;
         {
@@ -7610,7 +7645,7 @@ void XnuDisplay::copyLoop()
                 ++gSlowFrames[screen];
                 if (frameGpuWaitUs > gSlowMaxUs[screen]) gSlowMaxUs[screen] = frameGpuWaitUs;
             }
-            if (waitedOk && seq && appearAt && gX1EVariable.on() && !gX1EVariable.eager())
+            if (waitedOk && seq && appearAt && gX1EVariable.on())
                 holdForScan(appearAt, seq);
             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
@@ -9338,13 +9373,14 @@ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
         fLatchMaxTicks = fLatchTicks;
     fLatchPending = false;
     if (!fPanel && hwTs && gX1EVariable.on() && fDpuMdp) {
-        gX1EVariable.shown(fDpuMdp[(fDpuIntfOff + kIntfFrameCount) / 4u]);
+        uint64_t shownNs = 0, atNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &shownNs);
+        shownNs -= 1000000000ULL * fDpuMdp[(fDpuIntfOff + kIntfLineCount) / 4u] / (120u * fDpuVTotal);
+        gX1EVariable.shown(fDpuMdp[(fDpuIntfOff + kIntfFrameCount) / 4u], shownNs);
         ++gX1EVariableFrames;
         // The same distance from the time asked for as the last one, to half a step.
         constexpr int64_t half = x1e_display::VariableRefresh::stepNs / 2;
         static int64_t last = 0;
-        uint64_t shownNs = 0, atNs = 0;
-        absolutetime_to_nanoseconds(hwTs, &shownNs);
         absolutetime_to_nanoseconds(gX1EProgramAt, &atNs);
         const int64_t off = static_cast<int64_t>(shownNs) - static_cast<int64_t>(atNs);
         if (gX1EVariable.eager()) ++gX1EVariableEager;
@@ -10642,6 +10678,27 @@ void XnuDisplay::waitDpuSafeBeam(uint32_t dirtyY0, uint32_t dirtyY1)
     fDpuWaitUs += ns / 1000u;
 }
 
+// The time that goes with the scan in progress, for the window server. Its display timer lines up with these times to within 1/128 of a step
+// of 4.17 ms. So they come from the line the panel is at, not from the tick, which is late by what it takes to run, and they are all
+// the same time into a scan: that at which the timer is to be, 6.5 ms before the next latch at 120 Hz (gX1EPanelPhaseUs).
+uint64_t XnuDisplay::shownTime(uint64_t otherwise) const
+{
+    if (fPanel || !fDpuMdp || fDpuIntfOff < 0x34000u || !fDpuVTotal || !fRefreshHz || !fDisplayOn || dpuRateSwitching())
+        return otherwise;
+    const boolean_t intr = ml_set_interrupts_enabled(FALSE);
+    const uint64_t now = mach_absolute_time();
+    const uint32_t line = fDpuMdp[(fDpuIntfOff + kIntfLineCount) / 4u];
+    ml_set_interrupts_enabled(intr);
+    if (line >= 6u * fDpuVTotal)
+        return otherwise;
+    uint64_t began = 0, into = 0, base = 0;
+    nanoseconds_to_absolutetime(1000000000ULL * line / (fRefreshHz * fDpuVTotal), &began);
+    int32_t us = gX1EPanelPhaseUs >= 0 ? 8333 - gX1EPanelPhaseUs : 1833;
+    nanoseconds_to_absolutetime(1000ULL * static_cast<uint32_t>(us + 10000), &into);
+    nanoseconds_to_absolutetime(10000000ULL, &base);
+    return now - began + into - base;
+}
+
 // Where in the nominal refresh period of the mach clock the panel latches a frame, and how many lines later `to` us would be.
 bool XnuDisplay::panelPhase(uint32_t *us, uint32_t *lines, uint32_t to)
 {
@@ -10727,8 +10784,8 @@ void XnuDisplay::holdForScan(uint64_t at, uint32_t seq)
         uint64_t nowNs = 0, due = 0;
         absolutetime_to_nanoseconds(now, &nowNs);
         const uint64_t since = 1000000000ULL * line / (120u * fDpuVTotal);
-        if (!scan)
-            atNs = gX1EVariable.early(atNs, nowNs, since);
+        if (!scan && !(atNs = gX1EVariable.when(atNs, nowNs, since)))
+            return;
         const auto plan = x1e_display::VariableRefresh::plan(atNs, nowNs, since);
         if (plan.repeat) {
             hw.lock();
@@ -10874,12 +10931,14 @@ void XnuDisplay::panelStill_gated()
     (void)gX1EIdleRefresh.still(hw, x1eUptimeMs());
 }
 
-// Once a second. Both clocks come from one crystal, so this acts after boot, wake and a rate switch, and then rests.
+// Once a second. Both clocks come from one crystal, so this acts after boot, wake and a rate switch, and then rests. Not when the
+// window server knows the panel's phase: at each of ten phases at most two of 960 frames were late, while a display link that had
+// started as the phase was moving kept the old one and lost frames.
 void XnuDisplay::keepPanelPhase_gated()
 {
     const int want = gX1EPanelPhaseUs;
     uint32_t at = 0;
-    if (want < 0 || fRefreshHz != 120u || gX1EPanelSlewFailures >= 3u || gX1EPanelSlewing || dpuRateSwitching() || !panelPhase(&at))
+    if (want < 0 || gX1EFramesTold || fRefreshHz != 120u || gX1EPanelSlewFailures >= 3u || gX1EPanelSlewing || dpuRateSwitching() || !panelPhase(&at))
         return;
     if (gX1EIdleRefresh.slow() || gX1EVariable.busy())   // its latches are elsewhere
         return;
@@ -11862,7 +11921,24 @@ IOReturn XnuDisplay::set_notify_tag_mask_gated(IOMFB_NotificationType type, IOMF
     at<uint32_t>(request, 120) = mask;
     return kIOReturnSuccess;
 }
-IOReturn XnuDisplay::supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) {return kIOReturnUnsupported;}
+// The names of SwapInfo::words by bit, as far as the window server uses them. The framework asks for one after the other and registers for
+// the notifications with those it knows.
+IOReturn XnuDisplay::supported_frame_info(unsigned int index, unsigned int *count, char (*name)[64], unsigned int *transport)
+{
+    static constexpr const char *kNames[] = {"Presentation_time", "Presentation_delta", "Requested_presentation"};
+    static constexpr unsigned kCount = sizeof(kNames) / sizeof(kNames[0]);
+    if (fPanel)                     // not tried with a monitor
+        return kIOReturnUnsupported;
+    gX1EFramesTold = gX1EFrameInfo;
+    if (!gX1EFrameInfo)
+        return kIOReturnUnsupported;
+    if (index >= kCount || !count || !name || !transport)
+        return kIOReturnBadArgument;
+    *count = kCount;
+    *transport = 0;     // as messages (do_swap_info_notify_gated), not through a shared queue
+    strlcpy(*name, kNames[index], sizeof(*name));
+    return kIOReturnSuccess;
+}
 IOReturn XnuDisplay::factory_portal(void *, task *) {return kIOReturnUnsupported;}
 IOReturn XnuDisplay::executeFactoryConfigurations_gated() {return kIOReturnUnsupported;}
 IOReturn XnuDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) {return kIOReturnSuccess;}
@@ -11880,6 +11956,18 @@ IOReturn XnuDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob 
     if (swapID && gX1ERelbufInfo) {
         (void)iomfbRelbufInfoDispatch(this, swapID, ts, ts);
         fRelbufSent++;
+    }
+    if (!fPanel && gX1EFrameInfo) {
+        const uint64_t appeared = shownTime(ts);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(appeared, &ns);
+        gX1EVariable.said(ns);
+        if (gShownCount == kShownSwaps)
+            tellShown_gated();
+        if (gShownCount < kShownSwaps)
+            gShownSwaps[gShownCount++] = {swapID, {x1e_display_pacing::absToContinuous(appeared, mach_absolute_time(), mach_continuous_time()),
+                                                   0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
+        return kIOReturnSuccess;
     }
     const unsigned nextWrite = (fSwapInfoWrite + 1) % kSwapInfoRing;
     if (at<uint16_t>(this, kSwapInfoHeld)) {

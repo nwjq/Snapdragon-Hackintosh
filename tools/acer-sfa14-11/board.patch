@@ -972,8 +972,8 @@
                                 preUbwc.totalBytes > kDpuSmmuSlotBytes))
              releasePreUbwc();
          if (fGpu.ready()) {
-@@ -7611,6 +7988,7 @@ void XnuDisplay::copyLoop()
-             if (waitedOk && seq && appearAt && gX1EVariable.on() && !gX1EVariable.eager())
+@@ -7647,6 +8024,7 @@ void XnuDisplay::copyLoop()
+             if (waitedOk && seq && appearAt && gX1EVariable.on())
                  holdForScan(appearAt, seq);
              const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
 +            if (!waitedOk) acerInc(acerStats.timeouts);
