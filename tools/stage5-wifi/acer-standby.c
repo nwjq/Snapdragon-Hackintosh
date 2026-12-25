@@ -56,6 +56,15 @@ static int acer_radio_sleep(struct ath12k *ar)
     return test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags) ? 0 : -EAGAIN;
 }
 
+// About two seconds after the last frame the WCN7850 stops waiting for the group frames which follow a beacon. It still
+// takes every beacon, but loses 60 to 80 % of the broadcasts on a quiet network. A null frame per second keeps it from
+// getting there. The radio sends it on its own, the host stays asleep.
+static int acer_station_keepalive(struct ath12k_link_vif *vif)
+{
+    return ath12k_mac_vif_set_keepalive(vif, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+                                        vif->ahvif->ps ? 1 : WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
+}
+
 static bool acer_radio_ready(struct ath12k *ar)
 {
     return ar->ah->state == ATH12K_HW_STATE_ON &&
@@ -98,9 +107,8 @@ static int acer_station_pm(struct ath12k *ar, int enter)
     if (!acer_radio_ready(ar)) return -ENETDOWN;
     list_for_each_entry(vif, &ar->arvifs, list) {
         if (!vif->is_up || vif->ahvif->vdev_type != WMI_VDEV_TYPE_STA) continue;
-        int off = ath12k_mac_vif_set_keepalive(vif, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
-                                              WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
-        if (!rc) rc = off;
+        int back = acer_station_keepalive(vif);
+        if (!rc) rc = back;
     }
     return rc;
 }
@@ -153,6 +161,8 @@ int nw_acer_wifi_power_save(int on)
                                                      on ? WMI_STA_PS_MODE_ENABLED : WMI_STA_PS_MODE_DISABLED);
             if (rc) break;
             vif->ahvif->ps = on;
+            rc = acer_station_keepalive(vif);
+            if (rc) break;
             ++stations;
         }
     }
