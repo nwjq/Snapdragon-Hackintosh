@@ -101,6 +101,13 @@ static inline uint32_t x1eVideoMpps(const X1EPlatformShared *shared)
                                 __atomic_load_n(&shared->videoMpps, __ATOMIC_RELAXED), ns);
 }
 
+static inline void x1ePlatformSharedFree(X1EPlatformShared *p)
+{
+    if (p->scmLock) IOLockFree(p->scmLock);
+    if (p->rpmhLock) IOLockFree(p->rpmhLock);
+    IOFree(p, sizeof(X1EPlatformShared));
+}
+
 static inline X1EPlatformShared *x1ePlatformSharedInit()
 {
     if (X1EPlatformShared *existing = x1ePlatformShared())
@@ -114,14 +121,9 @@ static inline X1EPlatformShared *x1ePlatformSharedInit()
     if (!p)
         return nullptr;
     p->scmLock = IOLockAlloc();
-    if (!p->scmLock) {
-        IOFree(p, sizeof(X1EPlatformShared));
-        return nullptr;
-    }
     p->rpmhLock = IOLockAlloc();
-    if (!p->rpmhLock) {
-        IOLockFree(p->scmLock);
-        IOFree(p, sizeof(X1EPlatformShared));
+    if (!p->scmLock || !p->rpmhLock) {
+        x1ePlatformSharedFree(p);
         return nullptr;
     }
     p->magic = kX1EPlatformSharedMagic;
@@ -129,12 +131,16 @@ static inline X1EPlatformShared *x1ePlatformSharedInit()
 
     OSNumber *num = OSNumber::withNumber(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p)), 64u);
     if (!num) {
-        IOLockFree(p->scmLock);
-        IOFree(p, sizeof(X1EPlatformShared));
+        x1ePlatformSharedFree(p);
         return nullptr;
     }
-    plat->setProperty("X1EPlatformSharedPtr", num);
+    // Four drivers call this as they start, in any order and at the same time. With two structures they would not share a lock.
+    plat->lockForArbitration();
+    const bool first = !x1ePlatformShared();
+    if (first) plat->setProperty("X1EPlatformSharedPtr", num);
+    plat->unlockForArbitration();
     num->release();
+    if (!first) x1ePlatformSharedFree(p);
     return x1ePlatformShared();
 }
 
