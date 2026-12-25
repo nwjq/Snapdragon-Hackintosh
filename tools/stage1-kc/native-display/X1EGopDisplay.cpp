@@ -2244,6 +2244,12 @@ static int x1eCpuGovQuietSysctl(struct sysctl_oid *oidp, void *, int, struct sys
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_quiet_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eCpuGovQuietSysctl, "I", "CPU governor period on a quiet machine in ms (0=always 16)");
 
+// Frames of the built-in panel that came a beat or two late in a 120 Hz stream, and when the last one did.
+static uint64_t gX1EFrameLateNs;
+static uint32_t gX1EFramesLate;
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_frames_late, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, &gX1EFramesLate, 0, sysctl_handle_int, "IU",
+                  "frames that came late in a 120 Hz stream");
+
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
@@ -2299,6 +2305,10 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         animation = {};
     }
     const bool animBoost = animation.active;
+    const uint64_t lateAt = __atomic_load_n(&gX1EFrameLateNs, __ATOMIC_RELAXED);
+    uint64_t sampleNs = 0;
+    absolutetime_to_nanoseconds(sampleTime, &sampleNs);
+    bool late = animBoost && lateAt && sampleNs < lateAt + x1e_power::frameFloorNs;
     static uint32_t quietTicks = 0u;
     bool quiet = false, climbing = false;
 
@@ -2372,7 +2382,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 climbing |= mode && saturatedUs[d];
                 uint32_t wantL = mode ?
                     x1e_power::cpuLevel(mode, kX1EOppKhz, curL, maxU[d], sumU[d],
-                                        d == top1Cluster, inputBoost, animBoost, saturatedUs[d]) :
+                                        d == top1Cluster, inputBoost, animBoost, saturatedUs[d], late) :
                     x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                         inputBoost, animBoost, top1Cluster, top2Cluster);
                 uint32_t cap = budget.limit(mode, d == top1Cluster, inputBoost);
@@ -2412,7 +2422,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                                           kX1EOppKhz[nextL[2]] / 1000u };
                 const uint32_t want = x1e_power::memoryMhz(mode, mhz, maxU, inputBoost, uiActive || animBoost,
                     x1eVideoMpps(shared),
-                    shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED));
+                    shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED), late);
                 const uint32_t fixed = __atomic_load_n(&x1e_memory_vote::gFixedMhz, __ATOMIC_RELAXED);
                 x1e_memory_vote::set(fixed ? fixed : hold.step(want, elapsedNs));
             }
@@ -5045,6 +5055,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
     sysctl_register_oid(&sysctl__debug_x1e_power);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_quiet_ms);
+    sysctl_register_oid(&sysctl__debug_x1e_frames_late);
     sysctl_register_oid(&sysctl__debug_x1e_power_ring);
     sysctl_register_oid(&sysctl__debug_x1e_power_secs);
     sysctl_register_oid(&sysctl__debug_x1e_memory_mhz);
@@ -10599,7 +10610,12 @@ void XnuDisplay::panelFrame()
     const X1EPlatformShared *shared = x1ePlatformShared();
     uint64_t input = 0;
     absolutetime_to_nanoseconds(shared ? __atomic_load_n(&shared->lastUserInputAbs, __ATOMIC_RELAXED) : 0ULL, &input);
-    [[maybe_unused]] const uint64_t ticks = gX1EIdleRefresh.frame(hw, ns / 1000ULL, input && input + 160000000ULL > ns);
+    const uint64_t ticks = gX1EIdleRefresh.frame(hw, ns / 1000ULL, input && input + 160000000ULL > ns);
+    static x1e_power::FrameBeat beat;
+    if (beat.late(ticks)) {
+        __atomic_store_n(&gX1EFrameLateNs, ns, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gX1EFramesLate, 1u, __ATOMIC_RELAXED);
+    }
 }
 
 // Every tick. Only at 120 Hz: the slower rates are within the range the panel states.

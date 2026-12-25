@@ -89,13 +89,31 @@ struct CpuBudget {
 // worst of 25361 took 0.53 ms. The machine draws 0.04 W more at rest, less than two runs of the same differ.
 constexpr uint32_t cpuFloor = 2;
 
+// At 120 Hz a page scrolling beside a translucent sidebar takes most of a beat at 1.19 GHz. The clock then swings around what a
+// frame needs, and one frame in eight comes late, against one in sixty with 1.44 GHz as the lowest of all clusters. That costs
+// nothing there, and 0.25 W on a plain page, which does without. So a late frame asks for it, for two seconds.
+constexpr uint32_t frameFloor = 4;
+constexpr uint64_t frameFloorNs = 2000000000ULL;
+struct FrameBeat {
+    uint32_t beats = 0; // of the last eight frames, those one beat after the one before
+
+    // With the 120 Hz beats since the frame before. True when frames came at every beat, and this one missed one or two.
+    bool late(uint64_t distance)
+    {
+        if (!distance) return false; // two in one beat
+        const bool missed = (distance == 2 || distance == 3) && __builtin_popcount(beats) >= 4;
+        beats = (beats << 1 | (distance == 1)) & 0xffu;
+        return missed;
+    }
+};
+
 // A busy core determines the latency budget. Keep spare clusters free
 // to idle even when the compositor is presenting at 120 Hz.
-// runUs is how long a core has been saturated, up to this sample.
+// runUs is how long a core has been saturated, up to this sample. late: frames came late a moment ago, see FrameBeat.
 inline bool saturated(uint32_t peak) { return peak >= 85u; }
 inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current,
                          uint32_t peak, uint32_t sum, bool first,
-                         bool input, bool animation, uint32_t runUs)
+                         bool input, bool animation, uint32_t runUs, bool late = false)
 {
     const bool eco = mode == saver;
     const uint32_t cap = eco ? 8u : 12u;
@@ -115,7 +133,7 @@ inline uint32_t cpuLevel(uint32_t mode, const uint32_t khz[13], uint32_t current
         ++level;
     // Presenting at 120 Hz takes a few percent of one core. Holding it at a
     // high clock costs over a watt and does not deliver frames any sooner.
-    uint32_t floor = first && !eco && (input || animation) ? 3u : cpuFloor;
+    uint32_t floor = eco ? cpuFloor : late ? frameFloor : first && (input || animation) ? 3u : cpuFloor;
     // A saturated core hides its real demand. The work for one frame may well
     // fill an 8 ms sample without being late, so climb in steps: launching an
     // app reaches the highest clock within 24 ms, scrolling hardly ever does.
@@ -182,9 +200,10 @@ struct GpuBudget {
 // videoMpps is 125 for 1080p60, 500 for 4K60. A 25 frame 1080p video with 2736 MHz takes 0.6 to 0.9 W more than with the
 // clock its frames on screen ask for.
 inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t maxU[3], bool input, bool frames,
-                          uint32_t videoMpps, bool npu)
+                          uint32_t videoMpps, bool npu, bool late = false)
 {
     const bool save = mode == saver;
+    const uint32_t rest = late && !save ? 1440 : 1190; // what a cluster has without asking
     uint32_t want = 547;
     auto atLeast = [&](uint32_t v) { if (want < v) want = v; };
     if (frames) atLeast(save ? 768 : 1555);
@@ -194,7 +213,7 @@ inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t m
     if (npu) atLeast(4224);
     for (unsigned c = 0; c < 3; ++c) {
         // A core at its lowest clocks cannot use more, and short housekeeping bursts land there all the time.
-        if (maxU[c] < 45 || mhz[c] < 1200) continue;
+        if (maxU[c] < 45 || mhz[c] <= rest) continue;
         const bool fast = mhz[c] >= 2200;
         if (saturated(maxU[c])) atLeast(fast ? (save ? 2736 : 4224) : (save ? 1555 : 2736));
         else atLeast(fast ? (save ? 1555 : 2092) : (save ? 768 : 1555));

@@ -111,7 +111,12 @@ int main()
     for (unsigned m = normal; m <= saver; ++m) {
         for (unsigned i = 0; i <= 12; ++i) {
             // Only the active cluster needs the HID floor, and none goes below 998 MHz, idle or busy.
-            assert(cpuLevel(m,khz,i,0,0,false,true,true,0) == cpuFloor);
+            assert(cpuLevel(m,khz,i,0,0,false,true,false,0) == cpuFloor);
+            assert(cpuLevel(m,khz,i,0,0,false,false,true,0) == cpuFloor);
+            // After a late frame no cluster goes below 1.44 GHz.
+            for (unsigned u = 0; u <= 100; ++u)
+                assert(m == saver || khz[cpuLevel(m,khz,i,u,u,u & 1,u & 2,true,0,true)] >= 1440000);
+            assert(cpuLevel(saver,khz,i,0,0,true,true,true,0,true) == cpuFloor);
             assert(cpuLevel(m,khz,i,0,0,true,false,false,0) == cpuFloor && khz[cpuFloor] == 998400);
             assert(cpuLevel(m,khz,i,5,10,true,true,false,0) == (m == saver ? 2u : 3u));
             // One full 8 ms sample moves up two points, only the third in a row gets the highest clock.
@@ -133,6 +138,21 @@ int main()
     unsigned settled = 12;
     for (unsigned i = 0; i < 12; ++i) settled = cpuLevel(normal,khz,settled,settled > 5 ? 58 : 64,80,true,true,true,0);
     assert(settled <= 5);
+    // Only a stream at every beat can be late. 60, 30 and 25 frames a second, a pause and a second frame within a beat are not.
+    {
+        FrameBeat beat;
+        auto count = [&](std::initializer_list<unsigned> distances, unsigned times) {
+            unsigned n = 0;
+            while (times--) for (unsigned d : distances) n += beat.late(d);
+            return n;
+        };
+        assert(count({1}, 100) == 0 && count({2}, 1) == 1 && count({1}, 7) == 0 && count({3}, 1) == 1 && count({1}, 8) == 0);
+        assert(count({4}, 1) == 0 && count({1}, 8) == 0 && count({40}, 1) == 0 && count({1, 0}, 8) == 0);
+        assert(count({2}, 100) == 5 && count({4}, 100) == 0 && count({5, 5, 4}, 100) == 0 && count({2, 1, 2, 2}, 100) == 0);
+        assert(count({1, 1, 1, 2}, 100) >= 98); // 96 frames a second are a stream that misses a beat all the time
+    }
+    const uint32_t atFloor[3] = {1440, 1440, 1440}, busy[3] = {0, 90, 0};
+    assert(memoryMhz(normal, atFloor, busy, false, true, 0, false, true) == 1555 && memoryMhz(normal, atFloor, busy, false, true, 0, false) == 2736);
     const uint32_t slow[3] = {710, 710, 710}, fast[3] = {710, 3417, 710}, none[3] = {}, one[3] = {0, 80, 0}, full[3] = {0, 90, 0};
     assert(memoryMhz(normal, slow, none, false, false, false, false) == 547);
     assert(memoryMhz(normal, fast, one, false, false, false, false) == 2092);
