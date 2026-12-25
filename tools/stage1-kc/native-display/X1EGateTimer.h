@@ -1,5 +1,6 @@
 // Runs a function inside a work loop's gate at a given time, as IOTimerEventSource does. That one lets the kernel run it late to batch wakeups: at the
 // display's 8.3 ms by 1 ms, and by up to 2 ms while nobody touches the machine.
+// Kernel-high rather than high: the calls of a group wait for each other, and some of the high ones spin until a firmware answers.
 #pragma once
 
 #include <IOKit/IOLib.h>
@@ -18,7 +19,7 @@ public:
         timer->loop_ = loop;
         timer->owner_ = owner;
         timer->action_ = action;
-        timer->call_ = thread_call_allocate_with_options(fired, timer, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+        timer->call_ = thread_call_allocate_with_options(fired, timer, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
         if (timer->call_) return timer;
         loop->release();
         IOFreeType(timer, X1EGateTimer);
