@@ -11421,6 +11421,20 @@ bool XnuDisplay::createDisplayAttributes()
     return true;
 }
 
+// The device tree declares the built-in screen adaptive, the same place that MobileGestalt reads.
+static bool x1eAdaptivePanel()
+{
+    static int known = -1;
+    if (known < 0) {
+        known = 0;
+        if (IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/disp0", gIODTPlane)) {
+            known = node->getProperty("supports-apt") != nullptr;
+            node->release();
+        }
+    }
+    return known > 0;
+}
+
 IOReturn XnuDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *attributes, bool) const
 {
     static bool logged = false;
@@ -11440,6 +11454,13 @@ IOReturn XnuDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes 
     words[3] = abs;     // max mach absolute time
     words[4] = 0;       // step fixed
     words[5] = 0;       // step mach absolute time
+    if (!fPanel && fRefreshHz == 120u && x1eAdaptivePanel()) {
+        // What the panel states, 48 to 120 Hz, and the step of a Mac with such a screen.
+        words[2] = (uint64_t(1) << 32) / 48u;
+        nanoseconds_to_absolutetime(1000000000ULL / 48u, &words[3]);
+        words[4] = 4166000u;
+        nanoseconds_to_absolutetime(1000000000ULL / 240u, &words[5]);
+    }
     return 1;
 }
 
