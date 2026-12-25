@@ -61,3 +61,4 @@
 0061-x1e-idle-c4-first.patch
 0062-x1e-sleep-quiet-irqs.patch
 0063-x1e-idle-show-overdue-cores.patch
+0064-x1e-idle-no-cl5-by-default.patch

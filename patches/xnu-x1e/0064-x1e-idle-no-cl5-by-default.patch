@@ -1,0 +1,37 @@
+Subject: [PATCH] x1e: stop at CL4 by default
+
+A thread that has to wait for a cluster to leave CL5 runs 1.9 ms late, against
+0.2 ms for CL4. CL5 saved nothing in return: 3.90 and 3.80 W with a still screen,
+2.58 and 2.54 W with a dark one, 6.61 and 6.62 W scrolling. acer-idle=3 or
+debug.x1e_idle=3 brings it back.
+
+Also say what the deep states need from the CPU governor: no cluster below
+998 MHz, or device interrupts fail to wake their core.
+---
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -1529,6 +1529,15 @@
+  * times of the cluster were long enough. Firmware refuses when a sibling is just
+  * waking up, then the core still gets C4.
+  *
++ * CL5 stays off unless asked for (acer-idle=3). A thread that has to wait for it
++ * runs 1.9 ms late, with CL4 0.2 ms, and it drew no less, screen on or off.
++ *
++ * The clusters have to run at 998 MHz or more for this. At 710 and 806 MHz a
++ * device interrupt that arrives while its core goes to sleep may not wake it: the
++ * device holds its line up, the GIC shows nothing pending, and the core sleeps on
++ * for up to 36 ms, until something else wakes it. cpuFloor in the CPU governor
++ * (X1EPowerPolicy.h) sees to that.
++ *
+  * A core that PSCI has only just started must stay out of all of these. If it
+  * asks for C4 too soon, everything seems fine, and half a second later the
+  * machine resets with nothing in any log.
+@@ -1713,7 +1722,7 @@
+ static void
+ x1e_idle_init(void)
+ {
+-	uint32_t panel = 0, level = X1E_IDLE_LEVELS - 1u;
++	uint32_t panel = 0, level = 2u;
+ 	if (!PE_parse_boot_argn("acer-panel", &panel, sizeof(panel)) || panel != 2u) {
+ 		return;
+ 	}
