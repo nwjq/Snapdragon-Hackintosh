@@ -113,10 +113,6 @@ int main()
             // Only the active cluster needs the HID floor, and none goes below 998 MHz, idle or busy.
             assert(cpuLevel(m,khz,i,0,0,false,true,false,0) == cpuFloor);
             assert(cpuLevel(m,khz,i,0,0,false,false,true,0) == cpuFloor);
-            // After a late frame no cluster goes below 1.44 GHz.
-            for (unsigned u = 0; u <= 100; ++u)
-                assert(m == saver || khz[cpuLevel(m,khz,i,u,u,u & 1,u & 2,true,0,true)] >= 1440000);
-            assert(cpuLevel(saver,khz,i,0,0,true,true,true,0,true) == cpuFloor);
             assert(cpuLevel(m,khz,i,0,0,true,false,false,0) == cpuFloor && khz[cpuFloor] == 998400);
             assert(cpuLevel(m,khz,i,5,10,true,true,false,0) == (m == saver ? 2u : 3u));
             // One full 8 ms sample moves up two points, only the third in a row gets the highest clock.
@@ -138,6 +134,44 @@ int main()
     unsigned settled = 12;
     for (unsigned i = 0; i < 12; ++i) settled = cpuLevel(normal,khz,settled,settled > 5 ? 58 : 64,80,true,true,true,0);
     assert(settled <= 5);
+    // Work of so many microseconds at 1.92 GHz each beat, a third of it spent waiting for memory, on another cluster each time.
+    {
+        FrameClock clock;
+        uint32_t level[3] = {2, 2, 2}, run[3] = {};
+        unsigned lowest = 0, highest = 0, late = 0;
+        auto frames = [&](uint32_t us, unsigned n, uint32_t mode = normal, unsigned settle = 30) {
+            lowest = 12; highest = late = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                uint32_t peak[3] = {4, 4, 4};
+                const unsigned c = i % 3;
+                const uint32_t took = us / 3 + static_cast<uint32_t>((uint64_t)us * 2 / 3 * khz[6] / khz[level[c]]);
+                peak[c] = took > 8000 ? 100 : took * 100 / 8000;
+                const uint32_t l = clock.step(mode, khz, level, peak, run, true, true, 8 * ms);
+                level[0] = level[1] = level[2] = l;
+                if (i < settle) continue;
+                if (lowest > l) lowest = l;
+                if (highest < l) highest = l;
+                late += took > 7000;
+            }
+        };
+        frames(600, 400); assert(lowest == 3 && highest == 3 && !late);        // a caret, a clock
+        frames(5300, 400); assert(lowest >= 5 && highest <= 7 && !late);       // a plain page: 1.67 to 2.19 GHz
+        frames(7200, 400); assert(lowest >= 7 && highest <= 9 && !late);       // a heavy one: 2.19 to 2.71 GHz
+        const uint32_t kept = level[0];
+        // The clock is there again after a pause, for the first frame. Without one it is up to the load.
+        uint32_t none[3] = {}, rest[3] = {2, 2, 2};
+        for (unsigned i = 0; i < 100; ++i) assert(!clock.step(normal, khz, rest, none, run, false, false, 16 * ms));
+        assert(clock.step(normal, khz, rest, none, run, false, true, ms) == kept);
+        for (unsigned i = 0; i < 100; ++i) (void)clock.step(normal, khz, rest, none, run, false, false, 16 * ms);
+        assert(!clock.step(normal, khz, rest, none, run, false, true, ms));
+        // A program that computes on one cluster does not take the others along.
+        for (unsigned i = 0; i < 30; ++i) {
+            const uint32_t at[3] = {12, 3, 3}, peak[3] = {100, 20, 5}, ran[3] = {FrameClock::longUs, 0, 0};
+            const uint32_t l = clock.step(normal, khz, at, peak, ran, true, true, 8 * ms);
+            assert(i < 13 || l == 3);
+        }
+        frames(7200, 400, saver); assert(highest <= 7);
+    }
     // Only a stream at every beat can be late. 60, 30 and 25 frames a second, a pause and a second frame within a beat are not.
     {
         FrameBeat beat;
@@ -151,21 +185,23 @@ int main()
         assert(count({2}, 100) == 5 && count({4}, 100) == 0 && count({5, 5, 4}, 100) == 0 && count({2, 1, 2, 2}, 100) == 0);
         assert(count({1, 1, 1, 2}, 100) >= 98); // 96 frames a second are a stream that misses a beat all the time
     }
-    const uint32_t atFloor[3] = {1440, 1440, 1440}, busy[3] = {0, 90, 0};
-    assert(memoryMhz(normal, atFloor, busy, false, true, 0, false, true) == 1555 && memoryMhz(normal, atFloor, busy, false, true, 0, false) == 2736);
+    // A core that a frame fills is not short of memory, one that computes on for 100 ms is.
+    const uint32_t all[3] = {2515, 2515, 2515}, busy[3] = {0, 90, 0}, brief[3] = {0, 16000, 0}, longer[3] = {0, 100000, 0};
+    assert(memoryMhz(normal, all, busy, brief, false, true, true, 0, false) == 2092 && memoryMhz(normal, all, busy, longer, false, true, true, 0, false) == 4224);
+    assert(memoryMhz(normal, all, busy, brief, false, true, false, 0, false) == 4224);
     const uint32_t slow[3] = {710, 710, 710}, fast[3] = {710, 3417, 710}, none[3] = {}, one[3] = {0, 80, 0}, full[3] = {0, 90, 0};
-    assert(memoryMhz(normal, slow, none, false, false, false, false) == 547);
-    assert(memoryMhz(normal, fast, one, false, false, false, false) == 2092);
-    assert(memoryMhz(normal, fast, full, false, false, false, false) == 4224);
+    assert(memoryMhz(normal, slow, none, none, false, false, false, false, false) == 547);
+    assert(memoryMhz(normal, fast, one, none, false, false, false, false, false) == 2092);
+    assert(memoryMhz(normal, fast, full, none, false, false, false, false, false) == 4224);
     const uint32_t mid[3] = {710, 1440, 710};
-    assert(memoryMhz(normal, slow, one, false, false, false, false) == 547);
-    assert(memoryMhz(normal, mid, one, false, false, false, false) == 1555);
-    assert(memoryMhz(normal, mid, full, false, false, false, false) == 2736);
-    assert(memoryMhz(normal, slow, none, false, true, false, false) == 1555);
-    assert(memoryMhz(normal, slow, none, true, true, false, false) == 2092);
-    assert(memoryMhz(saver, slow, none, false, false, false, true) == 4224);
-    assert(memoryMhz(normal, slow, none, false, true, 52, false) == 1555 && memoryMhz(normal, slow, none, false, true, 498, false) == 2092);
-    assert(memoryMhz(normal, slow, none, false, true, 995, false) == 2736 && memoryMhz(normal, slow, none, false, true, ~0u, false) == 2736);
+    assert(memoryMhz(normal, slow, one, none, false, false, false, false, false) == 547);
+    assert(memoryMhz(normal, mid, one, none, false, false, false, false, false) == 1555);
+    assert(memoryMhz(normal, mid, full, none, false, false, false, false, false) == 2736);
+    assert(memoryMhz(normal, slow, none, none, false, true, false, false, false) == 1555);
+    assert(memoryMhz(normal, slow, none, none, true, true, false, false, false) == 2092);
+    assert(memoryMhz(saver, slow, none, none, false, false, false, false, true) == 4224);
+    assert(memoryMhz(normal, slow, none, none, false, true, false, 52, false) == 1555 && memoryMhz(normal, slow, none, none, false, true, false, 498, false) == 2092);
+    assert(memoryMhz(normal, slow, none, none, false, true, false, 995, false) == 2736 && memoryMhz(normal, slow, none, none, false, true, false, ~0u, false) == 2736);
     VideoRate rate; uint32_t mpps = 0; unsigned news = 0;
     for (uint64_t t = 1; t < 3000; t += 40) news += rate.frame(t * ms, 1920 * 1088, &mpps);
     assert(news >= 5 && mpps >= 51 && mpps <= 54);
@@ -173,8 +209,8 @@ int main()
     assert(videoLoad(1, 52, 40 * ms) == 52 && !videoLoad(1, 52, 1000 * ms) && !videoLoad(0, 52, 0));
     for (unsigned bits = 0; bits < 64; ++bits) { // the saver never asks for more
         const uint32_t *clock = bits & 16 ? fast : slow, *used = bits & 32 ? full : one;
-        assert(memoryMhz(saver, clock, used, bits & 1, bits & 2, bits & 4 ? 600 : 0, bits & 8) <=
-               memoryMhz(normal, clock, used, bits & 1, bits & 2, bits & 4 ? 600 : 0, bits & 8));
+        assert(memoryMhz(saver, clock, used, none, bits & 1, bits & 2, false, bits & 4 ? 600 : 0, bits & 8) <=
+               memoryMhz(normal, clock, used, none, bits & 1, bits & 2, false, bits & 4 ? 600 : 0, bits & 8));
     }
     assert(gpuLoad(50, 550, 1250) == 22 && gpuLoad(50, 1250, 1250) == 50 && gpuLoad(50, 550, 0) == 50);
     VideoClock video; // a stream starts at the top, 1080p25 then goes to the lowest clock, 4K60 to the middle one, 4K120 stays

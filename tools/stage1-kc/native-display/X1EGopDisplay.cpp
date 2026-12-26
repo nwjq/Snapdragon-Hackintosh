@@ -2246,8 +2246,7 @@ static int x1eCpuGovQuietSysctl(struct sysctl_oid *oidp, void *, int, struct sys
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_quiet_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eCpuGovQuietSysctl, "I", "CPU governor period on a quiet machine in ms (0=always 16)");
 
-// Frames of the built-in panel that came a beat or two late in a 120 Hz stream, and when the last one did.
-static uint64_t gX1EFrameLateNs;
+// Frames of the desktop on the built-in panel that came a beat or two late in a 120 Hz stream.
 static uint32_t gX1EFramesLate;
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_frames_late, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, &gX1EFramesLate, 0, sysctl_handle_int, "IU",
                   "frames that came late in a 120 Hz stream");
@@ -2307,10 +2306,6 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         animation = {};
     }
     const bool animBoost = animation.active;
-    const uint64_t lateAt = __atomic_load_n(&gX1EFrameLateNs, __ATOMIC_RELAXED);
-    uint64_t sampleNs = 0;
-    absolutetime_to_nanoseconds(sampleTime, &sampleNs);
-    bool late = animBoost && lateAt && sampleNs < lateAt + x1e_power::frameFloorNs;
     static uint32_t quietTicks = 0u;
     bool quiet = false, climbing = false;
 
@@ -2375,23 +2370,32 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             }
 
             static uint32_t saturatedUs[3];
+            static x1e_power::FrameClock frameClock;
             uint32_t nextL[3] = { gX1EClusterHwLvl[0], gX1EClusterHwLvl[1], gX1EClusterHwLvl[2] };
             bool anyChange = false;
             for (uint32_t d = 0; d < 3u; ++d) {
-                uint32_t curL = gX1EClusterHwLvl[d];
                 const uint64_t fullUs = saturatedUs[d] + elapsedNs / 1000u;
                 saturatedUs[d] = !x1e_power::saturated(maxU[d]) ? 0u : fullUs < 1000000u ? static_cast<uint32_t>(fullUs) : 1000000u;
                 climbing |= mode && saturatedUs[d];
-                uint32_t wantL = mode ?
+            }
+            uint32_t frameL = mode ? frameClock.step(mode, kX1EOppKhz, nextL, maxU, saturatedUs, animBoost, uiActive, elapsedNs) : 0u;
+            for (uint32_t d = 0; d < 3u; ++d) {
+                uint32_t curL = gX1EClusterHwLvl[d];
+                const bool paced = frameL && saturatedUs[d] < x1e_power::FrameClock::longUs;
+                uint32_t wantL = paced ? frameL : mode ?
                     x1e_power::cpuLevel(mode, kX1EOppKhz, curL, maxU[d], sumU[d],
-                                        d == top1Cluster, inputBoost, animBoost, saturatedUs[d], late) :
+                                        d == top1Cluster, inputBoost, animBoost, saturatedUs[d]) :
                     x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                         inputBoost, animBoost, top1Cluster, top2Cluster);
                 uint32_t cap = budget.limit(mode, d == top1Cluster, inputBoost);
                 if (cap > thermalMaxLvl) cap = thermalMaxLvl;
                 if (wantL > cap) wantL = cap;
 
-                if (wantL > curL) {
+                if (paced) {
+                    nextL[d] = wantL;
+                    gX1EClusterHoldTicks[d] = 0u;
+                    gX1EClusterDownDiv[d] = 0u;
+                } else if (wantL > curL) {
                     nextL[d] = wantL;
                     gX1EClusterHoldTicks[d] = mode ? ((inputBoost || animBoost) ? 4u : 2u) :
                                                      ((inputBoost || animBoost) ? 16u : 6u);
@@ -2422,9 +2426,9 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 static x1e_power::MemoryHold hold;
                 const uint32_t mhz[3] = { kX1EOppKhz[nextL[0]] / 1000u, kX1EOppKhz[nextL[1]] / 1000u,
                                           kX1EOppKhz[nextL[2]] / 1000u };
-                const uint32_t want = x1e_power::memoryMhz(mode, mhz, maxU, inputBoost, uiActive || animBoost,
-                    x1eVideoMpps(shared),
-                    shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED), late);
+                const uint32_t want = x1e_power::memoryMhz(mode, mhz, maxU, saturatedUs, inputBoost, uiActive || animBoost,
+                    frameL != 0u, x1eVideoMpps(shared),
+                    shared && __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED));
                 const uint32_t fixed = __atomic_load_n(&x1e_memory_vote::gFixedMhz, __ATOMIC_RELAXED);
                 x1e_memory_vote::set(fixed ? fixed : hold.step(want, elapsedNs));
             }
@@ -7284,6 +7288,8 @@ void XnuDisplay::program_hardware_gated()
         if (fLastFrameTime)
             absolutetime_to_nanoseconds(now - fLastFrameTime, &gap);
         fLastFrameTime = now;
+        if (!fPanel && gap >= 50000000ULL)
+            x1eWakeCpuGovAsync();   // back to the clock of the frames before the pause, in time for the next one
         uint64_t vblOffNs = 0;
         {
             const uint64_t ticks = fTicks - fLastMainTick;
@@ -10640,10 +10646,8 @@ void XnuDisplay::panelFrame(uint32_t layers)
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     const uint64_t ticks = gX1EIdleRefresh.frame(hw, ns / 1000ULL, !desktop);
     static x1e_power::FrameBeat beat;
-    if (desktop && beat.late(ticks)) {
-        __atomic_store_n(&gX1EFrameLateNs, ns, __ATOMIC_RELAXED);
+    if (desktop && beat.late(ticks))
         __atomic_fetch_add(&gX1EFramesLate, 1u, __ATOMIC_RELAXED);
-    }
 }
 
 // Every tick. Only at 120 Hz: the slower rates are within the range the panel states.
