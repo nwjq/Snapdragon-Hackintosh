@@ -1,0 +1,130 @@
+Subject: [PATCH] x1e: 16 KB VM pages over the 4 KB granule
+
+The kernel gave out memory in the hardware's 4 KB pages, so a program built
+for a Mac's 16 KB pages took four faults where a Mac takes one, and every
+page's bookkeeping four times over.
+
+Let the VM work in 16 KB pages and write four PTEs for each (PAGE_RATIO 4),
+as Apple's own 4 KB SoCs with more than 1 GB of RAM do. User maps, the shared
+region and the commpage follow. x1e-vm16k=0 goes back to 4 KB pages.
+
+Two places relied on 4 KB pages. Memory outside the kernel's span is probed
+once for each hardware page, as another owner's memory may start in the middle
+of a VM page. An early device mapping reserves the address space it maps, also
+when the device starts in the middle of a page.
+
+Print the CPU's own word on granules, access flags and range TLBI at boot.
+
+Same approach as linux64_vm16k of xnulinux (APSL-2.0, Copyright (c) 2026
+Heyang Zhou and contributors).
+---
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -801,7 +801,7 @@
+ #if defined(__arm64__)
+ 	if (result->is_64bit_addr) {
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-		vm_map_pageshift = FOURK_PAGE_SHIFT;
++		vm_map_pageshift = PAGE_SHIFT;
+ #else
+ 		/* enforce 16KB alignment of VM map entries */
+ 		vm_map_pageshift = SIXTEENK_PAGE_SHIFT;
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -593,9 +593,15 @@
+ 
+ 
+ 	{
+-		/* Native non-Apple 4K builds expose the hardware page size at any RAM size. */
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-		PAGE_SHIFT_CONST = ARM_PGSHIFT;
++		/*
++		 * VM pages of 16 KB over the 4 KB granule (PAGE_RATIO 4), as Apple's own 4 KB SoCs with more than 1 GB of RAM run and
++		 * as xnulinux does (linux64_vm16k, APSL-2.0): a quarter of the faults, and the page size the system's programs are
++		 * built for. x1e-vm16k=0 goes back to 4 KB.
++		 */
++		uint32_t vm16k = 1;
++		PE_parse_boot_argn("x1e-vm16k", &vm16k, sizeof(vm16k));
++		PAGE_SHIFT_CONST = vm16k ? PAGE_MAX_SHIFT : ARM_PGSHIFT;
+ #else
+ 		/*
+ 		 * Select the advertised kernel page size.
+@@ -618,7 +624,7 @@
+ #endif
+ 
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-		page_shift_user32 = ARM_PGSHIFT;
++		page_shift_user32 = PAGE_SHIFT_CONST;
+ #else
+ 		/* 32-bit apps always see 16KB page size */
+ 		page_shift_user32 = PAGE_MAX_SHIFT;
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -165,8 +165,8 @@
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) PAGE_SHIFT;
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) PAGE_SHIFT;
+ #else
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+@@ -609,6 +609,9 @@
+ {
+ 	uint64_t bits = 0;
+ 	uint64_t mmfr0 = __builtin_arm_rsr64("ID_AA64MMFR0_EL1");
++	/* the granules (TGran), HAFDBS and the range TLBI as the CPU reports them */
++	printf("x1e: %u KB pages, MMFR0 %#llx MMFR1 %#llx ISAR0 %#llx\n", PAGE_SIZE >> 10, mmfr0,
++	    __builtin_arm_rsr64("ID_AA64MMFR1_EL1"), __builtin_arm_rsr64("ID_AA64ISAR0_EL1"));
+ 
+ 	if ((mmfr0 & ID_AA64MMFR0_EL1_ECV_MASK) >= ID_AA64MMFR0_EL1_ECV_EN) {
+ 		gARM_FEAT_ECV = 1;
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -89,7 +89,7 @@
+ 		virtual_space_start = round_page(virtual_space_start);
+ 
+ 		start = virtual_space_start;
+-		virtual_space_start += round_page(size);
++		virtual_space_start += alloc_size;      /* a device's 4 KB offset into a 16 KB page may take one more page */
+ 
+ 		assert(flags == VM_WIMG_WCOMB || flags == VM_WIMG_IO);
+ 
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7947,12 +7947,17 @@
+ 	pte |= ARM_PTE_NG;
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 	write_pte_strong(ptep, pte);
+-	/* The loader's map called the page free; a load the system refuses says it is another owner's. */
++	/*
++	 * The loader's map called the page free; a load the system refuses says it is another owner's. Owners change at 4 KB
++	 * boundaries, so ask once for each hardware page.
++	 */
+ 	extern bool ml_memory_probe(vm_offset_t va);
+-	if (!ml_memory_probe(va)) {
+-		write_pte_strong(ptep, ARM_PTE_EMPTY);
+-		flush_mmu_tlb_region(va, PAGE_SIZE);
+-		return KERN_PROTECTION_FAILURE;
++	for (vm_map_address_t at = va; at < va + PAGE_SIZE; at += ARM_PGBYTES) {
++		if (!ml_memory_probe(at)) {
++			write_pte_strong(ptep, ARM_PTE_EMPTY);
++			flush_mmu_tlb_region(va, PAGE_SIZE);
++			return KERN_PROTECTION_FAILURE;
++		}
+ 	}
+ 	os_atomic_or(&vm_outside_valid[page / 64], bit, release);
+ 	return KERN_SUCCESS;
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -791,7 +791,7 @@
+ #endif /* CODE_SIGNING_MONITOR */
+ 			int vm_map_pageshift = PAGE_SHIFT;
+ #if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-			vm_map_pageshift = FOURK_PAGE_SHIFT;
++			vm_map_pageshift = PAGE_SHIFT;
+ #else
+ 			if (is_64bit ||
+ 			    page_shift_user32 == SIXTEENK_PAGE_SHIFT) {

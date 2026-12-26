@@ -64,3 +64,4 @@
 0064-x1e-idle-no-cl5-by-default.patch
 0065-x1e-idle-show-unanswered-cores.patch
 0066-x1e-user-va-47-bit.patch
+0067-x1e-vm-pages-16k.patch
