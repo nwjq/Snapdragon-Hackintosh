@@ -108,7 +108,7 @@ struct Mock : x1e_vt_dec::IDecBridge {
     }
     bool decEmit(uint32_t, uint32_t surface, uint32_t, uint32_t) override { return surface == 8; }
     bool decDrain(uint32_t, bool) override { assert(!"drain with pictures on the way"); return false; }
-    void run() {
+    template <class Before> void play(Before beforeStop) {
         // Convert the existing Annex-B fixture to a format description and sample.
         const uint8_t *au = kX1EDecAvcAu;
         // The 320x240 fixture has SPS[4..26), PPS[30..35) and IDR[38..end).
@@ -150,7 +150,11 @@ struct Mock : x1e_vt_dec::IDecBridge {
         send(WireBuilder(cc("dfin"), 0, uuid, 11));
         ready = true;
         wait(done);
+        beforeStop();
         session.stopSession();
+    }
+    void run() {
+        play([] {});
         for (int i = 1; i <= 6; i++) assert(replies[i] == 1);
         bool ok = failure == Failure::Idle || failure == Failure::Poll ||
                   failure == Failure::Submit || failure == Failure::Busy;
@@ -161,6 +165,33 @@ struct Mock : x1e_vt_dec::IDecBridge {
         assert(outputs == (ok ? 6u : (failure == Failure::Late ? 1u : 0u)));
         if (ok) assert(!cancels && !finish);
         else assert(cancels && finish == x1e_vt_dec::kVtInvCancelled);
+    }
+};
+
+// The app is killed with a picture on its way to it. Its acknowledgement never comes, and the thread that
+// stops the session is the one that reads the answers of all apps.
+struct AppKilled : Mock {
+    AppKilled() : Mock(Failure::Busy) { ready = true; }
+    std::atomic<bool> shown{false};
+    std::chrono::steady_clock::time_point began{};
+    bool sendToGuest(uint32_t cid, const uint8_t *data, uint32_t n) override {
+        WireHeader h{};
+        assert(parseHeader(data, n, h));
+        if (h.type != cc("Demt")) return Mock::sendToGuest(cid, data, n);
+        shown = true;
+        return true;
+    }
+    bool decOpen(const X1EVtVpuDecOpenReq &, uint32_t &slot) override { slot = ++opens; return true; }
+    void run() {
+        done = true;
+        began = std::chrono::steady_clock::now();
+        play([&] {
+            for (int i = 0; i < 2000 && !shown; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            assert(shown);
+            began = std::chrono::steady_clock::now();
+        });
+        assert(std::chrono::steady_clock::now() - began < std::chrono::milliseconds(500));
+        assert(closes == 1);
     }
 };
 
@@ -355,8 +386,9 @@ int main() {
         checkAv1(1920, 1080, 1920, 1088);
         checkAv1(3840, 2176, 3856, 2176);
         checkAv1(4096, 2176, 4096, 2176);
+        AppKilled().run();
         Av1Playback().run();
         DirectPlayback().run();
-        puts("PASS replay, credits, completion, cancellation, AV1 priming, hidden references and decoding in place");
+        puts("PASS replay, credits, completion, cancellation, killed app, AV1 priming, hidden references and decoding in place");
     }
 }

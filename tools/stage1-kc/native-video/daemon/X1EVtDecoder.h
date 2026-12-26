@@ -913,6 +913,7 @@ private:
     bool     started = false;
     bool     workerRunning = false;
     bool     stopping = false;
+    bool     gone = false;      /* the app has left, or its answers can no longer be read: do not wait for any */
     bool     faulted = false;
     bool     firstAuSubmitted = false;
 
@@ -1002,7 +1003,7 @@ private:
                            int32_t &outErr, uint32_t &outSurfId, uint8_t outUuid[16]) {
         std::unique_lock<std::mutex> lk(mu);
         const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        while (!waitReply.done && (!stopping || expectType == cc("Demt"))) {
+        while (!waitReply.done && !gone && (!stopping || expectType == cc("Demt"))) {
             if (cv.wait_until(lk, dl) == std::cv_status::timeout) break;
         }
         const bool ok = waitReply.waiting && waitReply.type == expectType &&
@@ -1648,7 +1649,7 @@ public:
     void stopSession() {
         {
             std::lock_guard<std::mutex> lk(mu);
-            stopping = true;
+            stopping = gone = true;
             cv.notify_all();
         }
         if (workerThread.joinable()) {
