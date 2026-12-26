@@ -1,0 +1,23 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index f0e1a0e..3b1c5f3 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -19,7 +19,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v60-x1e-ro-tex-unroll4-nm1226+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v61-x1e-ro-tex-unroll4-nm1226+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -238,6 +238,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         std::free(ctx);
+         return NM_AIR_ERR_IR3_COMPILE_FAILED;
+     }
++    // Mesa assumes Vulkan's limit of 65535 workgroups. Metal has none, and a check of the thread
++    // position against a larger number would be folded away.
++    for (unsigned &count : ctx->ir3->nir_options.max_workgroup_count) count = 0u;
+     if (ctx->ir3->gen >= 7) {
+         if (chip_id == NM_AIR_CHIP_ADRENO_750) {
+             // Adreno 750 (0x43051401, a7xx_gen3) hardware hazard: Mesa's gen7 delay_slots (non_alu=5,

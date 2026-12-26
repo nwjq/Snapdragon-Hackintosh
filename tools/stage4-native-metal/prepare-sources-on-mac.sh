@@ -24,6 +24,7 @@
 #                        + patches/NativeMetal-x1e-runtime-fixes.patch and patches/frontend-runtime-fixes.patch: fixes of command
 #                          submission and resource lifetime, from 2c77683 6790a6d ade6b0b bd92010 dc1a084 e82098e f00ab65 and
 #                          sqlsec/Snapdragon-Hackintosh 03937b3
+#                        + patches/NativeMetal-x1e-large-dispatch.patch: more than 65535 threadgroups in one dispatch
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -73,6 +74,9 @@ if ! grep -q ConstInlineAsm src/cpp/air-to-nir/include/air_to_nir/air_module.hpp
 fi
 if ! grep -q nm_a740_pack_null_texture_descriptor src/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-runtime-fixes.patch"
+fi
+if ! grep -q max_workgroup_count src/cpp/air-to-nir/src/air_to_nir_cabi.cpp; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-large-dispatch.patch"
 fi
 
 if [ ! -d mesa ]; then
