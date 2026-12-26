@@ -1,0 +1,70 @@
+Subject: [PATCH] x1e: invalidate long ranges with one TLBI
+
+Oryon has the range forms of TLBI (FEAT_TLBIRANGE). Without them each unmap or
+protection change sends one broadcast for every 4 KB page, and the whole ASID
+past a limit.
+
+A range costs far more here than on Apple's cores: up to 5 microseconds however
+short it is, where one page takes about 12 nanoseconds. mprotect of one 16 KB
+page took 5.0 microseconds with ranges only and takes 0.7 with this patch. So
+send single pages below 65 of them and a range from there on.
+
+They bring phys_attribute_clear_range into the build, which no Apple SoC runs
+with several PTEs to a VM page: step by VM page there, or each page is handled
+PAGE_RATIO times.
+---
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7486,7 +7486,8 @@
+ 	const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+ 	assert(end >= start);
+ 	assert((end - start) <= pt_attr_twig_size(pt_attr));
+-	const uint64_t pmap_page_size = pt_attr_page_size(pt_attr);
++	/* one step per VM page: its first PTE stands for all PAGE_RATIO of them */
++	const uint64_t pmap_page_size = pt_attr_page_size(pt_attr) * PAGE_RATIO;
+ 	vm_map_address_t va = start;
+ 	pt_entry_t     *pte_p, *start_pte_p, *end_pte_p, *curr_pte_p;
+ 	tt_entry_t     *tte_p;
+@@ -7503,7 +7504,7 @@
+ 		start_pte_p = &pte_p[pte_index(pt_attr, start)];
+ 		end_pte_p = start_pte_p + ((end - start) >> pt_attr_leaf_shift(pt_attr));
+ 		assert(end_pte_p >= start_pte_p);
+-		for (curr_pte_p = start_pte_p; curr_pte_p < end_pte_p; curr_pte_p++, va += pmap_page_size) {
++		for (curr_pte_p = start_pte_p; curr_pte_p < end_pte_p; curr_pte_p += PAGE_RATIO, va += pmap_page_size) {
+ 			if (__improbable(npages++ && pmap_pending_preemption())) {
+ 				return va;
+ 			}
+@@ -10670,6 +10671,11 @@
+ static_assert(ARM64_FULL_TLB_FLUSH_THRESHOLD < (1ULL << (sizeof(ppnum_t) * 8)),
+     "ARM64_FULL_TLB_FLUSH_THRESHOLD is too large so that the integer conversion"
+     "of npages to 32 bits below may truncate.");
++
++#if __ARM_RANGE_TLBI__ && defined(BCM2837)
++/* Oryon takes microseconds over a TLBI for a range, however short, and tens of nanoseconds over one for a page. */
++uint32_t x1e_tlbi_range_min = 65;
++#endif
+ 
+ static void
+ flush_mmu_tlb_region_asid_async(
+@@ -10700,7 +10706,11 @@
+ 		return;
+ 	}
+ #if __ARM_RANGE_TLBI__
++#if defined(BCM2837)
++	if (npages >= x1e_tlbi_range_min) {
++#else
+ 	if (npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
++#endif
+ 		/**
+ 		 * Note that casting npages to 32 bits here is always safe thanks to
+ 		 * the ARM64_FULL_TLB_FLUSH_THRESHOLD check above.
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -24,6 +24,7 @@
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ #define ARM_PARAMETERIZED_PMAP    1      /* user pmaps are 47 bits wide, the kernel's 39 */
++#define __ARM_RANGE_TLBI__        1      /* Oryon has FEAT_TLBIRANGE (ISAR0.TLB 2): one TLBI for a range */
+ 
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
