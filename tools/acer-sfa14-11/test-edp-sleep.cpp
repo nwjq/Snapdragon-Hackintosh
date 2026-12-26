@@ -155,4 +155,24 @@ int main()
     assert(!c.wake(cold) && c.off && c.cut && c.errors == 1);
     cold.noHpd = false;
     assert(c.wake(cold) && !c.off);
+
+    // Something records when the panel goes dark: the supply stays, and goes when the recording ends.
+    PanelIo mic;
+    mic.hasSupply = true;
+    Sleep m;
+    assert(!m.recording(mic, true) && m.suspend(mic) && m.off && !m.cut && mic.fed);
+    assert(m.wake(mic) && !m.off && mic.fed && !mic.supplies);          // still recording: an ordinary wake, no training
+    assert(m.suspend(mic) && !m.recording(mic, false) && m.cut && !mic.fed && m.cuts == 1);
+    assert(m.wake(mic) && mic.fed && !m.cut && !memcmp(mic.regs, mic.firmware, configBytes));
+    // A recording begins with the panel dark: power comes back after the off time, the link only at the next wake.
+    assert(m.suspend(mic) && !mic.fed);
+    assert(m.recording(mic, true) && mic.fed && m.off && m.cut && mic.clock - mic.cutTime >= minOffMs);
+    assert(!m.recording(mic, true));                                    // asked again: nothing was off
+    assert(!m.recording(mic, false) && !mic.fed && m.cut);
+    assert(m.recording(mic, true));
+    mic.clock += 5000;
+    assert(m.wake(mic) && !m.off && !m.cut && mic.fed && m.answerMs <= 10); // the panel has long been up
+    assert(!memcmp(mic.regs, mic.firmware, configBytes) && mic.cmd == sendVideo && !m.errors && !m.retries);
+    assert(!m.recording(mic, false) && mic.fed);                        // the screen is on: nothing to switch
+    assert(m.suspend(mic) && !mic.fed && m.wake(mic));
 }

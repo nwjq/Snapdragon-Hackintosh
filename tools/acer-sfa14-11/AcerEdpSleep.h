@@ -7,6 +7,8 @@
 // TLMM pin 54 feeds the panel. Windows cuts it whenever the display is off,
 // which saves about 1 W. The panel then forgets its link configuration, so
 // save what the firmware trained and repeat that training at power on.
+// The microphones in the lid hang on the same pin. It stays on, or comes back
+// without a link, for as long as something records.
 namespace acer_edp {
 constexpr uint32_t hw = 0, intr = 0x24, main = 0x400, state = 0x404, ready = 0x440;
 constexpr uint32_t idleSent = 8, maskBits = 0x24924924, enable = 1;
@@ -21,11 +23,39 @@ struct Sleep {
     bool off = false;
     unsigned entries = 0, exits = 0, errors = 0;
     uint32_t sink = 0, lane = 0, link = 0;
-    bool cut = false;
+    bool cut = false;                    // the panel lost its link configuration
+    bool mic = false;                    // something records
+    bool spared = false, fed = false;    // off with the supply on, for the microphones: never cut, or back on
     unsigned cuts = 0, retries = 0, stage = 0; // stage: where the last power on got to
     uint64_t cutAt = 0;
     uint32_t answerMs = 0, wakeMs = 0;
     uint8_t config[configBytes] = {};
+
+    template<class IO> void drop(IO &io)
+    {
+        io.supply(false);
+        cutAt = io.now();
+        if (!cut) ++cuts;
+        cut = true;
+        spared = fed = false;
+    }
+
+    template<class IO> void waitDark(IO &io)
+    {
+        const uint64_t dark = io.now() - cutAt;
+        if (dark < minOffMs) io.pause(static_cast<unsigned>(minOffMs - dark));
+    }
+
+    // True: the microphones had no power until now.
+    template<class IO> bool recording(IO &io, bool on)
+    {
+        mic = on;
+        if (!on && (spared || fed)) drop(io);
+        if (!on || !cut || fed) return false;
+        waitDark(io);
+        io.supply(true);
+        return fed = true;
+    }
 
     template<class IO> bool train(IO &io, uint32_t bit, uint8_t code, uint32_t want)
     {
@@ -79,8 +109,7 @@ struct Sleep {
                 io.supply(false);
                 cutAt = io.now();
             }
-            const uint64_t dark = io.now() - cutAt;
-            if (dark < minOffMs) io.pause(static_cast<unsigned>(minOffMs - dark));
+            waitDark(io);
             io.supply(true);
             const uint64_t on = io.now();
             // HPD can pulse about 20 ms after power on, long before the panel
@@ -93,7 +122,7 @@ struct Sleep {
             }
             answerMs = static_cast<uint32_t>(io.now() - on);
             if (answered && bringUp(io)) {
-                cut = off = false;
+                cut = off = fed = false;
                 ++exits;
                 wakeMs = static_cast<uint32_t>(io.now() - begin);
                 return true;
@@ -120,7 +149,7 @@ struct Sleep {
                 lane = io.dpcd(laneStatus, 3);
                 if (sink == d0 && (link & enable) && lane != UINT32_MAX &&
                     (lane & trained) == trained) {
-                    off = false;
+                    off = spared = false;
                     ++exits;
                     return true;
                 }
@@ -155,10 +184,8 @@ struct Sleep {
                 if (sink == d3 && !(link & enable)) {
                     ++entries;
                     if (saved && io.supplied()) {
-                        cut = true;
-                        ++cuts;
-                        io.supply(false);
-                        cutAt = io.now();
+                        if (mic) spared = true;
+                        else drop(io);
                     }
                     return true;
                 }
@@ -243,6 +270,22 @@ struct Panel {
         }
     };
 
+    // For x1e_audio::gMicSupply. Without a pin the supply was never cut.
+    static bool recording(IOLock *lock, bool on)
+    {
+        if (!lock) return false;
+        IOLockLock(lock);
+        bool back = false;
+        if (supply && hpd) {
+            IO io{nullptr, at(supply), at(hpd)};
+            back = session.recording(io, on);
+        } else {
+            session.mic = on;
+        }
+        IOLockUnlock(lock);
+        return back;
+    }
+
     void setSleep(IOService *display, IOLock *lock, bool sleep)
     {
         if (!lock || (!sleep && !map)) return;
@@ -262,9 +305,10 @@ struct Panel {
         if (!session.off) OSSafeReleaseNULL(map);
         char info[230];
         snprintf(info, sizeof(info), "off=%u ok=%u entries=%u exits=%u errors=%u power=%#x link=%#x lanes=%#x "
-                 "cut=%u cuts=%u retries=%u stage=%u ready=%ums wake=%ums",
+                 "cut=%u cuts=%u mic=%u%s retries=%u stage=%u ready=%ums wake=%ums",
                  session.off, ok, session.entries, session.exits, session.errors,
-                 session.sink, session.link, session.lane, session.cut, session.cuts, session.retries, session.stage,
+                 session.sink, session.link, session.lane, session.cut, session.cuts,
+                 session.mic, session.spared || session.fed ? " powered" : "", session.retries, session.stage,
                  session.answerMs, session.wakeMs);
         display->setProperty("AcerEdpSleep", info);
     }

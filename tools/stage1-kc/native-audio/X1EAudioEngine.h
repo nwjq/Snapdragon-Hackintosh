@@ -313,6 +313,7 @@ struct EngineState {
     volatile uint32_t micGraphOk = 0;
     volatile uint32_t spkRunning = 0;
     volatile uint32_t micRunning = 0;
+    bool micSupplied = false; // asked for, see gMicSupply
     volatile uint32_t writeSent = 0;
     volatile uint32_t writeDone = 0;
     volatile uint32_t readSent = 0;
@@ -1485,9 +1486,16 @@ static void stopOutputPath()
     spkGraphsCmd(X1E_AR_OP_GRAPH_STOP);
 }
 
+// Set on a board whose microphones share a supply with something that is switched off. True: it was off just now.
+inline bool (*gMicSupply)(bool on) = nullptr;
+
 static void startInputPath()
 {
     if (gEng.micRunning || !gEng.micGraphOk) return;
+    if (gMicSupply && !gEng.micSupplied) {
+        gEng.micSupplied = true;
+        if (gMicSupply(true)) IOSleep(20);
+    }
     if (!micGraphsCmd(X1E_AR_OP_GRAPH_PREPARE) || !micGraphsCmd(X1E_AR_OP_GRAPH_START)) return;
     gEng.capPos = framesNow();
     gEng.capLead.start();
@@ -1499,11 +1507,16 @@ static void startInputPath()
 
 static void stopInputPath()
 {
-    if (!gEng.micRunning) return;
-    if (gEng.ctl) __atomic_and_fetch(&gEng.ctl->state, ~X1EAudioInputRunning, __ATOMIC_ACQ_REL);
-    gEng.micRunning = 0u;
-    gEng.capture = {};
-    micGraphsCmd(X1E_AR_OP_GRAPH_STOP);
+    if (gEng.micRunning) {
+        if (gEng.ctl) __atomic_and_fetch(&gEng.ctl->state, ~X1EAudioInputRunning, __ATOMIC_ACQ_REL);
+        gEng.micRunning = 0u;
+        gEng.capture = {};
+        micGraphsCmd(X1E_AR_OP_GRAPH_STOP);
+    }
+    if (gEng.micSupplied) {
+        gEng.micSupplied = false;
+        (void)gMicSupply(false);
+    }
 }
 
 static void handleCaptureAnswer(const X1EArAnswer &a)
@@ -1922,7 +1935,7 @@ static void workerThread(void *, wait_result_t)
         else if (!(want & 1u) && gEng.spkRunning) stopOutputPath();
 
         if ((want & 2u) && !gEng.micRunning) startInputPath();
-        else if (!(want & 2u) && gEng.micRunning) stopInputPath();
+        else if (!(want & 2u) && (gEng.micRunning || gEng.micSupplied)) stopInputPath();
 
         X1EArAnswer answer;
         // No queued periods or probes. HAL, diagnostics, sleep and GPR

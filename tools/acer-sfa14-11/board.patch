@@ -592,7 +592,7 @@
      fVBLHold = 0;
      PE_parse_boot_argn("xnudisplay-vbl-hold", &fVBLHold, sizeof(fVBLHold));
      {
-@@ -5283,8 +5497,17 @@ bool XnuDisplay::start(IOService *provider)
+@@ -5283,8 +5497,19 @@ bool XnuDisplay::start(IOService *provider)
          IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
          return false;
      }
@@ -605,6 +605,8 @@
 +    uint32_t preset = 0;
 +    if (panel == 2 && usePanel)
 +        PE_parse_boot_argn("acer-hidpi", &preset, sizeof(preset));
++    if (usePanel)
++        x1e_audio::gMicSupply = [](bool on) { return acer_edp::Panel::recording(gX1EEdpAuxLock, on); };
 +    const auto canvas = preset == 1 ? acer_panel::largest :
 +                        panel == 2 ? acer_panel::canvasFor(preset) : acer_panel::native;
 +    const size_t bytes = usePanel ? canvas.stride() * canvas.h : fVideo.v_rowBytes * fVideo.v_height;
