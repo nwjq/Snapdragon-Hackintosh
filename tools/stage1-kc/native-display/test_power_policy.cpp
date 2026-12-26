@@ -10,6 +10,8 @@ int main()
                             2188800,2515200,2707200,2976000,3206400,3417600};
     assert(interactionNs(normal) < interactionNs(legacy));
     assert(interactionNs(saver) < interactionNs(normal));
+    assert(sampleRestNs(0) == 8000000 && sampleRestNs(100000) == 7900000 && sampleRestNs(6999999) == 1000001);
+    assert(!sampleRestNs(7000000) && !sampleRestNs(8300000) && !sampleRestNs(50000000));
     // Exercise the actual 8/16 ms feedback loop at different scan phases.
     for (unsigned phase = 0; phase < 16000; phase += 500) {
         for (unsigned hz : {24u, 30u, 60u, 120u}) {

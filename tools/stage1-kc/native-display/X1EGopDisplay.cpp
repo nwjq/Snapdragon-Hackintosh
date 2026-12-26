@@ -2260,6 +2260,19 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         return;
 
     X1EPlatformShared *shared = x1ePlatformShared();
+    static uint64_t lastTick = 0;
+    const uint64_t sampleTime = mach_absolute_time();
+    uint64_t elapsedNs = 0;
+    if (lastTick && sampleTime >= lastTick)
+        absolutetime_to_nanoseconds(sampleTime - lastTick, &elapsedNs);
+    const uint64_t restNs = gov == 3 && lastTick ? x1e_power::sampleRestNs(elapsedNs) : 0u;
+    if (restNs) {
+        uint64_t dl = 0;
+        clock_interval_to_deadline(static_cast<uint32_t>(restNs), kNanosecondScale, &dl);
+        thread_call_enter_delayed(gX1ECpuGovCall, dl);
+        return;
+    }
+    lastTick = sampleTime;
     const bool boostEnabled = (__atomic_load_n(&gX1EInputBoost, __ATOMIC_RELAXED) != 0);
     const uint32_t mode = shared ? __atomic_load_n(&shared->powerMode, __ATOMIC_ACQUIRE) : 0;
     bool inputBoost = false;
@@ -2277,7 +2290,6 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     static uint64_t lastThermalSample = 0;
     static int32_t budgetTempMc = 0;
     static x1e_power::CpuBudget budget;
-    const uint64_t sampleTime = mach_absolute_time();
     uint64_t sinceThermal = 0;
     if (sampleTime >= lastThermalSample)
         absolutetime_to_nanoseconds(sampleTime - lastThermalSample, &sinceThermal);
@@ -2294,11 +2306,6 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     bool uiActive = delivered != 0;
     gX1ECpuGovLastFrames = frames;
     static x1e_power::Animation animation;
-    static uint64_t lastTick = 0;
-    uint64_t elapsedNs = 0;
-    if (lastTick && sampleTime >= lastTick)
-        absolutetime_to_nanoseconds(sampleTime - lastTick, &elapsedNs);
-    lastTick = sampleTime;
     if (gov == 3 && boostEnabled && elapsedNs) {
         const bool video = shared && __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED);
         animation.sample(delivered, elapsedNs / 1000, video || mode == x1e_power::saver);

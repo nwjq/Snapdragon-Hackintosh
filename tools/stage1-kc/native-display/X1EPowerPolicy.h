@@ -10,6 +10,12 @@ inline uint64_t interactionNs(uint32_t mode)
     return mode == saver ? 96000000ULL : mode == normal ? 160000000ULL : 550000000ULL;
 }
 
+// The governor looks every 8 or 16 ms, and at once with input or the first frame after a pause. That can be a fraction of a
+// millisecond after its last look. The core that handles the input is busy just then, which reads as a full load: moving the
+// pointer had a third of these samples full, and the clocks near their top for a fifth of the time, while no core was ever full
+// for longer than 16 ms. How long to wait until the sample spans a frame, 0 to judge it now.
+inline uint64_t sampleRestNs(uint64_t elapsedNs) { return elapsedNs < 7000000ULL ? 8000000ULL - elapsedNs : 0; }
+
 // The sampling period changes from 16 to 8 ms during animation. Counting
 // consecutive non-empty ticks therefore drops the boost on a smooth 60 Hz
 // stream and even on 120 Hz when the timer straddles a frame boundary.
