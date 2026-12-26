@@ -28,6 +28,7 @@
 #include "X1EAudioPeriods.h"
 #include "X1EAudioStandby.h"
 #include "X1ESoundWireDout.h"
+#include "X1ESoundWireLink.h"
 #include "X1EPlatformShared.h"
 
 extern "C" {
@@ -160,6 +161,11 @@ struct SwrMaster {
     uint32_t slaveCount = 0;
     uint64_t devId[4] = {};
     uint32_t rdTimeouts = 0;
+    bool stopped = false; // no clock: its registers must not be touched
+
+    uint32_t read(uint32_t off) { return rd32(mmio.va, off); }
+    void write(uint32_t off, uint32_t v) { wr32(mmio.va, off, v); }
+    void delay(uint32_t us) { IODelay(us); }
 
     static uint32_t packCmd(uint8_t data, uint8_t dev, uint8_t id, uint16_t reg) {
         return (uint32_t)reg | ((uint32_t)id << 16) | ((uint32_t)dev << 20) | ((uint32_t)data << 24);
@@ -202,7 +208,7 @@ struct SwrMaster {
         return writeReg(dev, reg, (uint8_t)((cur & ~mask) | (val & mask)));
     }
 
-    bool bringUp(uint64_t phys) {
+    bool bringUp(uint64_t phys, uint32_t linkMs, uint32_t attachMs) {
         if (!mmio.open(phys, 0x10000u)) return false;
         const uintptr_t m = mmio.va;
         version = rd32(m, 0x00u);
@@ -220,11 +226,11 @@ struct SwrMaster {
         wr32(m, 0x5008u, 0xFFFFFFFFu);
         wr32(m, 0x5004u, 0x1FFFFu);
         wr32(m, 0x004u, 3u);
-        for (unsigned i = 0; i < 300 && !(rd32(m, 0x5064u) & 1u); ++i)
+        for (unsigned i = 0; i < linkMs && !(rd32(m, 0x5064u) & 1u); ++i)
             IOSleep(1);
         linkStatus = rd32(m, 0x5064u);
         devStatus = 0;
-        for (unsigned i = 0; i < 150; ++i) {
+        for (unsigned i = 0; i < attachMs / 5u; ++i) {
             devStatus = rd32(m, 0x1090u);
             if (devStatus & 0x3FFFCu) {
                 IOSleep(15); // allow second WSA884x on same bus to enumerate
@@ -345,8 +351,12 @@ struct EngineState {
     MmioMap txMap;
     MmioMap wsa0Map;
     MmioMap wsa2Map;
+    MmioMap lpassCcMap;
     SwrMaster swr0;
     SwrMaster swr2;
+    uint32_t sidesUp = 0;           // bit0 left pair, bit1 right pair: answered when last asked
+    uint32_t sideResets[2] = {};    // set up again because they did not
+    uint32_t linkErrors[2] = {};    // the link did not stop or start in time
     SoundWireTrial dout;
     uint32_t doutFailurePort = 0;
     uint32_t doutExpected = 0;
@@ -447,7 +457,7 @@ static void sampleAmplifiers()
             const bool valid = bus.readReg(dev, 0x120u + bank, &enabled) &&
                 bus.readReg(dev, 0x122u + bank, &interval) && bus.readReg(dev, 0x124u + bank, &offset) &&
                 bus.readReg(dev, 0x3430u, &pa) && bus.readReg(dev, 0x3435u, &state) &&
-                bus.readReg(dev, 0x348bu, &wd);
+                bus.readReg(dev, 0x348bu, &wd) && interval == 7u && offset == dev; // see amplifiersAnswer()
             (void)bus.readReg(dev, 0x3438u, &err0);
             (void)bus.readReg(dev, 0x3439u, &err1);
             (void)bus.readReg(dev, 0x3076u, &paSt0);
@@ -1008,7 +1018,7 @@ static void initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
 
 static void setSwrPortsForPlayback(SwrMaster &swr, bool enable)
 {
-    if (!swr.mmio.va) return;
+    if (!swr.mmio.va || !(swr.devStatus & 0x3Cu)) return;
     const uint32_t curr = rd32(swr.mmio.va, 0x104Cu) & 1u;
     const uint32_t next = curr ^ 1u;
     const uint16_t sBankOff = next ? 0x10u : 0x00u;
@@ -1096,78 +1106,176 @@ static void disableSpeakersHardware()
     sampleAmplifiers();
 }
 
+// The two pairs share nothing but the clock source: each has its own macro, bus master, clock gate and shutdown pin.
+static constexpr struct { uint64_t macro, bus; uint32_t cgcr, sdPin; const char *name; } kSides[2] = {
+    { kWsa0MacroPhys, kWsa0SwrPhys, 0xB0u, 12u, "left" },
+    { kWsa2MacroPhys, kWsa2SwrPhys, 0xD8u, 13u, "right" },
+};
+static MmioMap &sideMacro(unsigned side) { return side ? gEng.wsa2Map : gEng.wsa0Map; }
+static SwrMaster &sideBus(unsigned side) { return side ? gEng.swr2 : gEng.swr0; }
+
+// Everything the macro needs. Without its clocks it forgets part of it: the frame counter, the clock rate and the boost mode.
+static void initWsaMacro(unsigned side, bool resetBus)
+{
+    MmioMap &m = sideMacro(side);
+    if (!m.open(kSides[side].macro, 0x1000u)) return;
+    const uintptr_t w = m.va;
+    wr32(w, 0x088u, (rd32(w, 0x088u) & ~1u) | 1u); // CDC_WSA_TOP_FREQ_MCLK: 9.6 MHz
+    wr32(w, 0x000u, rd32(w, 0x000u) | 1u);         // CDC_WSA_CLK_RST_CTRL_MCLK_CONTROL
+    wr32(w, 0x004u, rd32(w, 0x004u) | 1u);         // CDC_WSA_CLK_RST_CTRL_FS_CNT_CONTROL
+    // Route WSA RX_INT0 <- RX0 (1) and RX_INT1 <- RX1 (2)
+    wr32(w, 0x100u, (rd32(w, 0x100u) & ~0xFu) | 1u);
+    wr32(w, 0x108u, (rd32(w, 0x108u) & ~0xFu) | 2u);
+    // Enable RX0/RX1 interpolator: COMP_EN OFF (matches Yoga Slim 7x UCM2), CFG1 = 2.4MHz + SMART_BST,
+    // RX_PATH_CTL = 48 kHz + CLK_EN + unmute BEFORE latching RX_VOL_CTL!
+    for (uint32_t rx = 0; rx < 2u; ++rx) {
+        const uint32_t off = 0x400u + rx * 0x80u;
+        wr32(w, off + 0x04u, rd32(w, off + 0x04u) & ~0x02u);        // CFG0: clear COMP_EN (bit 1)
+        wr32(w, off + 0x08u, rd32(w, off + 0x08u) | 0x09u);         // CFG1: SPKR_RATE_FS_2P4 (bit3) | SMART_BST_EN (bit0)
+        wr32(w, off + 0x10u, (rd32(w, off + 0x10u) & ~3u) | 3u);    // CFG3: DC_DCOEFF=3
+        wr32(w, off + 0x4Cu, rd32(w, off + 0x4Cu) | 1u);            // DSMDEM_CTL: CLK_EN
+        wr32(w, off + 0x00u, (rd32(w, off + 0x00u) & ~0x3Fu) | 0x24u); // RX_PATH_CTL: CLK_EN (0x20) | 48kHz (0x04), PGA_MUTE=0
+        IODelay(50);
+        wr32(w, off + 0x14u, 0x00u);                                // RX_VOL_CTL: 0 dB (UCM2=84) latched AFTER CLK_EN; WSA884x PA stays -6 dB
+    }
+    // Boost paths: BOOST0 = 0x500/0x504, BOOST1 = 0x540/0x544 (fixes 0x580 typo that hit COMPANDER0!)
+    wr32(w, 0x500u, rd32(w, 0x500u) | 0x10u);                       // BOOST0_BOOST_PATH_CTL: CLK_EN
+    wr32(w, 0x540u, rd32(w, 0x540u) | 0x10u);                       // BOOST1_BOOST_PATH_CTL: CLK_EN
+    wr32(w, 0x504u, (rd32(w, 0x504u) & ~0x7Cu) | 0x44u);            // BOOST0_BOOST_CTL MODE_1
+    wr32(w, 0x544u, (rd32(w, 0x544u) & ~0x7Cu) | 0x44u);            // BOOST1_BOOST_CTL MODE_1
+    // CDC_WSA_CLK_RST_CTRL_SWR_CONTROL: clock of the bus master (bit 0), after a reset (bit 1) or as it was left
+    if (resetBus) {
+        wr32(w, 0x008u, rd32(w, 0x008u) | 2u);
+        IODelay(20);
+        wr32(w, 0x008u, rd32(w, 0x008u) | 1u);
+        IODelay(20);
+        wr32(w, 0x008u, rd32(w, 0x008u) & ~2u);
+    } else {
+        wr32(w, 0x008u, rd32(w, 0x008u) | 1u);
+    }
+}
+
+// Pulse lpassaudiocc (0x06B6C000) swr_audio_cgcr resets per mainline lpasscc-sc8280xp.c:
+//   WSA0 = offset 0xB0 bit 1, WSA2 = offset 0xD8 bit 1
+static void pulseCgcr(unsigned side)
+{
+    if (!gEng.lpassCcMap.open(kLpassCcPhys, 0x1000u)) return;
+    const uintptr_t cc = gEng.lpassCcMap.va;
+    const uint32_t off = kSides[side].cgcr;
+    wr32(cc, off, rd32(cc, off) | 2u);
+    (void)rd32(cc, off);
+    IODelay(20);
+    wr32(cc, off, rd32(cc, off) & ~2u);
+    (void)rd32(cc, off);
+}
+
+static void initWsaSwr(unsigned side, uint32_t linkMs, uint32_t attachMs)
+{
+    SwrMaster &swr = sideBus(side);
+    if (!swr.bringUp(kSides[side].bus, linkMs, attachMs)) return;
+    for (uint8_t dev = 1; dev <= 2; ++dev) {
+        if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+        initWsa884xChip(swr, dev, gEng.ampOtpId[2u * side + (dev - 1u)]);
+    }
+    // Leave SoundWire data ports & PA FSM OFF until startOutputPath() begins valid PDM stream, but give both banks
+    // the slots amplifiersAnswer() looks for.
+    setSwrPortsForPlayback(swr, false);
+    setSwrPortsForPlayback(swr, false);
+}
+
 static void initWsaAndSwr()
 {
-    auto initWsaMacro = [](MmioMap &m, uint64_t phys) {
-        if (!m.open(phys, 0x1000u)) return;
-        const uintptr_t w = m.va;
-        wr32(w, 0x088u, (rd32(w, 0x088u) & ~1u) | 1u); // CDC_WSA_TOP_FREQ_MCLK: 9.6 MHz
-        wr32(w, 0x000u, rd32(w, 0x000u) | 1u);         // CDC_WSA_CLK_RST_CTRL_MCLK_CONTROL
-        wr32(w, 0x004u, rd32(w, 0x004u) | 1u);         // CDC_WSA_CLK_RST_CTRL_FS_CNT_CONTROL
-        // CDC_WSA_CLK_RST_CTRL_SWR_CONTROL (0x008): reset pulse RST_EN(1)=1 -> CLK_EN(0)=1 -> RST_EN=0
-        wr32(w, 0x008u, (rd32(w, 0x008u) | 2u));
-        IODelay(20);
-        wr32(w, 0x008u, (rd32(w, 0x008u) | 1u));
-        IODelay(20);
-        wr32(w, 0x008u, (rd32(w, 0x008u) & ~2u) | 1u);
-        // Route WSA RX_INT0 <- RX0 (1) and RX_INT1 <- RX1 (2)
-        wr32(w, 0x100u, (rd32(w, 0x100u) & ~0xFu) | 1u);
-        wr32(w, 0x108u, (rd32(w, 0x108u) & ~0xFu) | 2u);
-        // Enable RX0/RX1 interpolator: COMP_EN OFF (matches Yoga Slim 7x UCM2), CFG1 = 2.4MHz + SMART_BST,
-        // RX_PATH_CTL = 48 kHz + CLK_EN + unmute BEFORE latching RX_VOL_CTL!
-        for (uint32_t rx = 0; rx < 2u; ++rx) {
-            const uint32_t off = 0x400u + rx * 0x80u;
-            wr32(w, off + 0x04u, rd32(w, off + 0x04u) & ~0x02u);        // CFG0: clear COMP_EN (bit 1)
-            wr32(w, off + 0x08u, rd32(w, off + 0x08u) | 0x09u);         // CFG1: SPKR_RATE_FS_2P4 (bit3) | SMART_BST_EN (bit0)
-            wr32(w, off + 0x10u, (rd32(w, off + 0x10u) & ~3u) | 3u);    // CFG3: DC_DCOEFF=3
-            wr32(w, off + 0x4Cu, rd32(w, off + 0x4Cu) | 1u);            // DSMDEM_CTL: CLK_EN
-            wr32(w, off + 0x00u, (rd32(w, off + 0x00u) & ~0x3Fu) | 0x24u); // RX_PATH_CTL: CLK_EN (0x20) | 48kHz (0x04), PGA_MUTE=0
-            IODelay(50);
-            wr32(w, off + 0x14u, 0x00u);                                // RX_VOL_CTL: 0 dB (UCM2=84) latched AFTER CLK_EN; WSA884x PA stays -6 dB
-        }
-        // Boost paths: BOOST0 = 0x500/0x504, BOOST1 = 0x540/0x544 (fixes 0x580 typo that hit COMPANDER0!)
-        wr32(w, 0x500u, rd32(w, 0x500u) | 0x10u);                       // BOOST0_BOOST_PATH_CTL: CLK_EN
-        wr32(w, 0x540u, rd32(w, 0x540u) | 0x10u);                       // BOOST1_BOOST_PATH_CTL: CLK_EN
-        wr32(w, 0x504u, (rd32(w, 0x504u) & ~0x7Cu) | 0x44u);            // BOOST0_BOOST_CTL MODE_1
-        wr32(w, 0x544u, (rd32(w, 0x544u) & ~0x7Cu) | 0x44u);            // BOOST1_BOOST_CTL MODE_1
-    };
-    initWsaMacro(gEng.wsa0Map, kWsa0MacroPhys);
-    initWsaMacro(gEng.wsa2Map, kWsa2MacroPhys);
+    initWsaMacro(0, true);
+    initWsaMacro(1, true);
     IOSleep(5);
-
-    // Pulse lpassaudiocc (0x06B6C000) swr_audio_cgcr resets per mainline lpasscc-sc8280xp.c:
-    //   WSA0 = offset 0xB0 bit 1, WSA2 = offset 0xD8 bit 1
-    MmioMap ccMap;
-    if (ccMap.open(kLpassCcPhys, 0x1000u)) {
-        auto pulseCgcr = [&](uint32_t off) {
-            wr32(ccMap.va, off, rd32(ccMap.va, off) | 2u);
-            (void)rd32(ccMap.va, off);
-            IODelay(20);
-            wr32(ccMap.va, off, rd32(ccMap.va, off) & ~2u);
-            (void)rd32(ccMap.va, off);
-        };
-        pulseCgcr(0xB0u);
-        pulseCgcr(0xD8u);
-        ccMap.close();
-        IOSleep(5);
-    }
-
-    auto initWsaSwr = [](SwrMaster &swr, uint64_t phys, unsigned baseIdx) {
-        if (!swr.bringUp(phys)) return;
-        for (uint8_t dev = 1; dev <= 2; ++dev) {
-            if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
-            initWsa884xChip(swr, dev, gEng.ampOtpId[baseIdx + (dev - 1u)]);
-        }
-        // Leave SoundWire data ports & PA FSM OFF until startOutputPath() begins valid PDM stream
-    };
-    initWsaSwr(gEng.swr0, kWsa0SwrPhys, 0u);
-    initWsaSwr(gEng.swr2, kWsa2SwrPhys, 2u);
+    pulseCgcr(0);
+    pulseCgcr(1);
+    IOSleep(5);
+    initWsaSwr(0, 300u, 750u);
+    initWsaSwr(1, 300u, 750u);
     sampleAmplifiers();
     gEng.stage = 50;
     IOLog("X1EAudio: SWR0 ver=0x%x lnk=0x%x devs=0x%x n=%u | SWR2 ver=0x%x lnk=0x%x devs=0x%x n=%u otp=%x/%x/%x/%x\n",
           gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
           gEng.swr2.version, gEng.swr2.linkStatus, gEng.swr2.devStatus, gEng.swr2.slaveCount,
           gEng.ampOtpId[0], gEng.ampOtpId[1], gEng.ampOtpId[2], gEng.ampOtpId[3]);
+}
+
+static void logSide(unsigned side, const char *what)
+{
+    const SwrMaster &bus = sideBus(side);
+    const uintptr_t m = bus.mmio.va, cc = gEng.lpassCcMap.va;
+    IOLog("X1EAudio: %s speakers %s (link=0x%x devices=0x%x irq=0x%x cgcr=0x%x)\n", kSides[side].name, what,
+          m ? rd32(m, 0x5064u) : 0u, m ? rd32(m, 0x1090u) : 0u, m ? rd32(m, 0x5000u) : 0u,
+          cc ? rd32(cc, kSides[side].cgcr) : 0u);
+}
+
+// Around giving the LPASS clocks back, with all of them on.
+static void stopSpeakerBuses()
+{
+    for (unsigned side = 0; side < 2; ++side) {
+        SwrMaster &bus = sideBus(side);
+        const uintptr_t w = sideMacro(side).va;
+        if (!w || !bus.mmio.va || bus.stopped) continue;
+        if (!stopSoundWire(bus) && !gEng.linkErrors[side]++) logSide(side, "keep their link running at the clock stop");
+        wr32(w, 0x008u, rd32(w, 0x008u) & ~1u); // SWR_CONTROL: the clock of the bus master
+        bus.stopped = true;
+    }
+}
+
+static void startSpeakerBuses()
+{
+    for (unsigned side = 0; side < 2; ++side) {
+        SwrMaster &bus = sideBus(side);
+        if (!bus.stopped) continue;
+        initWsaMacro(side, false);
+        pulseCgcr(side);
+        bus.stopped = false;
+        if (!startSoundWire(bus) && !gEng.linkErrors[side]++) logSide(side, "have no link after the clock stop");
+    }
+}
+
+static bool speakersAnswer(unsigned side)
+{
+    return sideBus(side).mmio.va && amplifiersAnswer(sideBus(side));
+}
+
+// The steps of boot for one side, about 70 ms. The shutdown pin comes first: whatever state the pair is in, it ends there.
+static void resetSpeakers(unsigned side)
+{
+    if (gEng.lpiMap.va) {
+        const uint32_t out = kSides[side].sdPin * 0x1000u + 4u;
+        wr32(gEng.lpiMap.va, out, 0u);
+        IOSleep(10);
+        wr32(gEng.lpiMap.va, out, 2u);
+        IOSleep(15);
+    }
+    initWsaMacro(side, true);
+    IOSleep(5);
+    pulseCgcr(side);
+    IOSleep(5);
+    initWsaSwr(side, 20u, 100u);
+}
+
+// A pair that is off the bus makes no sound and raises no error, so ask all four before every start (about 1 ms).
+static void checkSpeakers()
+{
+    for (unsigned side = 0; side < 2; ++side) {
+        bool up = speakersAnswer(side);
+        if (!up) {
+            IOSleep(2);
+            up = speakersAnswer(side);
+        }
+        if (!up) {
+            logSide(side, "do not answer, setting them up again");
+            ++gEng.sideResets[side];
+            resetSpeakers(side);
+            up = speakersAnswer(side);
+            logSide(side, up ? "answer again" : "STILL DO NOT ANSWER, no sound from this side");
+        }
+        if (up) gEng.sidesUp |= 1u << side;
+        else gEng.sidesUp &= ~(1u << side);
+    }
 }
 
 static void bringUpLpassHardware()
@@ -1353,6 +1461,7 @@ static void fillPeriods()
 static void startOutputPath()
 {
     if (gEng.spkRunning || !gEng.spkGraphOk) return;
+    checkSpeakers();
     if (!spkGraphsCmd(X1E_AR_OP_GRAPH_PREPARE) || !spkGraphsCmd(X1E_AR_OP_GRAPH_START)) return;
     // The DSP plays the first period at once, so it is the one whose time is now.
     gEng.playFrame = framesNow();
@@ -1656,10 +1765,13 @@ static void handleStandby()
                       __atomic_load_n(&gEng.stepReq, __ATOMIC_ACQUIRE) ||
                       __atomic_load_n(&gEng.doutState, __ATOMIC_ACQUIRE);
     bool ok = false;
-    if (cmd == 1 && !busy && x1eAudioGlinkIsUp())
+    if (cmd == 1 && !busy && x1eAudioGlinkIsUp()) {
+        if (!gClocks.pending) stopSpeakerBuses();
         ok = gClocks.release(gEng.prmMask, vote);
+    }
     if (cmd == 2 && x1eAudioGlinkIsUp())
         ok = gClocks.restore(vote);
+    if (!gClocks.pending) startSpeakerBuses(); // also when the release was refused
 
     IOLockLock(gEng.lock);
     if (cmd == 1) {
@@ -1861,7 +1973,7 @@ static inline void formatStatus(char *buf, size_t cap)
         "mh=0x%x gs=0x%x spk(ok=%u,run=%u,wr=%u/%u) mic(ok=%u,run=%u,rd=%u/%u,pk=%d,mn=%d,nz=%u) "
         "gpr(rx=%u,op=0x%x,st=0x%x) hal=%u dout=%d periodErr=%u pcmNZ=%u doutFail=%u/0x%x/0x%x/0x%x "
         "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x idleWaits=%u "
-        "park=%u/%u/%u ms=%u/%u",
+        "park=%u/%u/%u ms=%u/%u sides=%s/%s resets=%u/%u linkErr=%u/%u",
         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
@@ -1882,7 +1994,9 @@ static inline void formatStatus(char *buf, size_t cap)
         __atomic_load_n(&gEng.ampState[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[3], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gEng.idleWaits, __ATOMIC_RELAXED), gPm.entries, gPm.exits, gPm.errors, gPm.offMs, gPm.onMs);
+        __atomic_load_n(&gEng.idleWaits, __ATOMIC_RELAXED), gPm.entries, gPm.exits, gPm.errors, gPm.offMs, gPm.onMs,
+        gEng.sidesUp & 1u ? "up" : "DOWN", gEng.sidesUp & 2u ? "up" : "DOWN", gEng.sideResets[0], gEng.sideResets[1],
+        gEng.linkErrors[0], gEng.linkErrors[1]);
 }
 
 static inline void formatSync(char *buf, size_t cap)

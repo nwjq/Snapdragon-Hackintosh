@@ -92,6 +92,8 @@ clang++ -std=c++17 -I"$display" tools/acer-sfa14-11/test-adsp-standby.cpp "$out/
 audio=tools/stage1-kc/native-audio
 clang++ -std=c++17 "$audio/test_audio_standby.cpp" -o "$out/test-audio-standby"
 "$out/test-audio-standby"
+clang++ -std=c++17 "$audio/test_audio_link.cpp" -o "$out/test-audio-link"
+"$out/test-audio-link"
 clang++ -std=c++17 "$audio/test_audio_periods.cpp" -o "$out/test-audio-periods"
 "$out/test-audio-periods"
 clang -std=c11 -I"$audio" "$audio/test_audioreach_host.c" "$audio/X1EAudioReach.c" "$audio/X1EGpr.c" -o "$out/test-audioreach"
