@@ -199,7 +199,7 @@ struct AppKilled : Mock {
 // temporal unit produces two hidden references and one visible picture.
 struct Av1Playback : Mock {
     Av1Playback() : Mock(Failure::Busy, cc("av01")) {}
-    unsigned polls = 0, visible = 0;
+    unsigned polls = 0, visible = 0, decoded = 0;
     std::atomic<unsigned> emptyPolls{0};
     int decSubmit(uint32_t, const uint8_t *, uint32_t, uint64_t token) override {
         if (!ready) return 0;
@@ -214,7 +214,7 @@ struct Av1Playback : Mock {
         }
         if (++polls == 1) {
             // Mapping the buffers of a 4K stream takes longer than 100 ms.
-            if (!outputs) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            if (!decoded) std::this_thread::sleep_for(std::chrono::milliseconds(150));
             return 0;
         }
         ev.token = submitted.front();
@@ -229,11 +229,11 @@ struct Av1Playback : Mock {
         return 1;
     }
     bool decDrain(uint32_t, bool) override {
-        assert(outputs > 0); // No drain between priming and its completion.
+        assert(decoded > 0); // No drain between priming and its completion.
         return true;
     }
     bool decEmit(uint32_t, uint32_t surface, uint32_t, uint32_t) override {
-        assert(surface == (outputs ? 8u : 0u));
+        assert(surface == (decoded++ ? 8u : 0u));
         if (surface) ++visible;
         return true;
     }
@@ -275,6 +275,86 @@ struct Av1Playback : Mock {
         }
         session.stopSession();
         assert(visible == 1 && !cancels && closes == 1);
+    }
+};
+// After a seek Safari sends the frames since the last key frame, marked DoNotOutput, and waits for the answer to each. The decoder
+// must still get four of them at once. The error of a frame that was answered before it failed goes to the next answer.
+struct SeekCatchUp : Mock {
+    const uint64_t bad;
+    explicit SeekCatchUp(uint64_t failing) : Mock(Failure::Busy, cc("av01")), bad(failing) {}
+    static constexpr int kFrames = 6;
+    std::atomic<int> answers[kFrames + 1]{};
+    std::atomic<int> errors{0};
+    unsigned hidden = 0, visible = 0;
+    size_t deepest = 0;
+    bool sendToGuest(uint32_t cid, const uint8_t *data, uint32_t n) override {
+        WireHeader h{};
+        assert(parseHeader(data, n, h));
+        if (h.type == cc("Demt")) {
+            WireParam token{}, err{}, inf{};
+            assert(findParam(data, n, cc(",frm"), token) && findParam(data, n, cc(",err"), err) && findParam(data, n, cc(",inf"), inf));
+            const uint64_t t = be64(token.value);
+            errors += be32(err.value) != 0;
+            assert(be32(inf.value) == (t == kFrames && !be32(err.value) ? 1u : 3u));
+            WireBuilder ack(h.type, kFlagReply, uuid, h.request);
+            ack.s32(cc(",err"), 0);
+            session.onGuestReply(h, ack.buf.data(), ack.buf.size(), nullptr, 0);
+            ++answers[t];
+            return true;
+        }
+        return Mock::sendToGuest(cid, data, n);
+    }
+    int decSubmit(uint32_t, const uint8_t *, uint32_t, uint64_t token) override {
+        submitted.push_back(token);
+        deepest = std::max(deepest, submitted.size());
+        return 1;
+    }
+    int decPoll(uint32_t, X1EVtVpuDecPollResp &ev, uint32_t) override {
+        if (submitted.empty() || deepest < 4) return 0;
+        ev.token = submitted.front();
+        submitted.pop_front();
+        ev.raw_idx = 1;
+        if (ev.token == bad) {
+            ev.status = -12909;
+            ev.raw_idx = UINT32_MAX;
+        }
+        return 1;
+    }
+    bool decDrain(uint32_t, bool) override { return true; }
+    bool decEmit(uint32_t, uint32_t surface, uint32_t, uint32_t) override { ++(surface ? visible : hidden); return true; }
+    void run() {
+        AtomVec fmt;
+        fmt.begin(cc("av01"));
+        fmt.buf.resize(86);
+        put32(fmt.buf.data() + 32, (1920u << 16) | 1080u);
+        const uint8_t av1c[] = {0x81, 8, 0x0c, 0};
+        fmt.atom(cc("av1C"), av1c, sizeof(av1c));
+        fmt.end(0);
+        WireBuilder start(cc("dsta"), 0, uuid, 10);
+        start.addPara(cc(",fds"), cc("=fds"), fmt.buf.data(), fmt.buf.size());
+        send(start);
+        for (int token = 1; token <= kFrames; ++token) {
+            const uint8_t data[] = {0x32, 1, 0};
+            AtomVec sample;
+            sample.begin(cc("sbuf"));
+            sample.atom(cc("sdat"), data, sizeof(data));
+            sample.end(0);
+            WireBuilder frame(cc("dfrm"), 0, uuid, token);
+            frame.s64(cc(",frm"), token);
+            frame.u32(cc(",dfl"), token == kFrames ? 9u : 0xbu);
+            frame.sampleChunk(cc(",sbf"), sample.buf.data(), sample.buf.size());
+            send(frame);
+            for (int i = 0; i < 2000 && !answers[token]; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            assert(answers[token] == 1 && replies[token] == 1);
+        }
+        send(WireBuilder(cc("dfin"), 0, uuid, 20));
+        for (int i = 0; i < 2000 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(done && !finish);
+        session.stopSession();
+        for (int token = 1; token <= kFrames; ++token) assert(answers[token] == 1);
+        assert(deepest >= 4 && deepest <= 5 && closes == 1 && errors == (bad ? 1 : 0));
+        // A failure of the frame before the last leaves nothing to show in its place.
+        assert(hidden + visible == (bad ? kFrames - 1u : unsigned(kFrames)) && visible == (bad == kFrames - 1u ? 0u : 1u));
     }
 };
 // Decoding in place. Frame 1 is written into the guest's surface, 2 is dropped and leaves its place to 3, the decoder cannot write the
@@ -388,7 +468,8 @@ int main() {
         checkAv1(4096, 2176, 4096, 2176);
         AppKilled().run();
         Av1Playback().run();
+        for (uint64_t failing : {0, 2, 5}) SeekCatchUp(failing).run();
         DirectPlayback().run();
-        puts("PASS replay, credits, completion, cancellation, killed app, AV1 priming, hidden references and decoding in place");
+        puts("PASS replay, credits, completion, cancellation, killed app, AV1 priming, hidden references, seeking and decoding in place");
     }
 }

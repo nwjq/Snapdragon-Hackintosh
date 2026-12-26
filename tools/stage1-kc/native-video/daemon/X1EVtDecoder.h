@@ -934,6 +934,7 @@ private:
         bool     emitted = false;
         bool     acked = false;
         bool     armed = false;
+        bool     answered = false;  /* the app already has its Demt, see answerAhead() */
         std::vector<uint8_t> annexB;
     };
     std::deque<AuItem> frames;
@@ -962,6 +963,7 @@ private:
     uint32_t totalSubmitted = 0;
     uint32_t totalEmitted   = 0;
     uint32_t rejectLogCount = 0;
+    int32_t  lateErr        = 0;    /* of a frame answered ahead, for the next answer. Worker thread only. */
 
     static void logSessionErr(const char *fmt, ...) __attribute__((format(printf, 1, 2))) {
         va_list ap;
@@ -1040,6 +1042,28 @@ private:
         int32_t ackErr = 0;
         uint32_t dummySid = 0;
         (void)waitForGuestReply(cc("Demt"), reqId, 1500u, ackErr, dummySid, nullptr);
+    }
+
+    /* A frame that is decoded only for the ones after it has nothing to hand over: answer it once the decoder has it.
+     * Safari sends the next frame after that answer, and after a seek it goes through all frames since the last key frame
+     * this way. One at a time, the decoder ran at 60 percent of its speed. The frame stays in the queue until it is decoded
+     * and counts towards kAsyncReplyCap, so the app cannot get further ahead than with frames it shows. */
+    void answerAhead() {
+        for (;;) {
+            uint64_t token = 0;
+            uint32_t dfl = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (stopping || faulted) return;
+                auto f = frames.begin();
+                while (f != frames.end() && f->answered) ++f;
+                if (f == frames.end() || !f->submitted || !f->replied || (f->dfl & 3u) != 3u) return;
+                f->answered = true;
+                token = f->token;
+                dfl = f->dfl;
+            }
+            sendDemtAndWaitAck(token, dfl, std::exchange(lateErr, 0), false, nullptr);
+        }
     }
 
     /* A picture of the guest's pool to decode a frame into. */
@@ -1208,6 +1232,7 @@ private:
                 }
             }
 
+            answerAhead();
             while (armNext()) {}
 
             /* 轮询 VPU 输出事件（仅 1ms，避免阻塞编码会话） */
@@ -1217,6 +1242,7 @@ private:
                 lastProgress = std::chrono::steady_clock::now();
                 uint32_t dfl = 1u;
                 bool matched = false;
+                bool answered = false;
                 bool intermediate = false;
                 uint64_t syncReq = 0;
                 {
@@ -1235,6 +1261,7 @@ private:
                             }
                             dfl = f.dfl;
                             matched = true;
+                            answered = f.answered;
                             if (!(f.dfl & 1u) && !f.replied) syncReq = f.dfrmReq;
                             break;
                         }
@@ -1255,12 +1282,15 @@ private:
                 }
                 const bool dropped = (ev.flags & X1E_VPU_DEC_POLL_DROPPED) != 0u || ev.raw_idx == 0xFFFFFFFFu;
                 const bool doNotOutput = (dfl & 2u) != 0u;
-                if (!matched || ev.status != 0 || dropped || doNotOutput) {
+                const int32_t err = ev.status || !matched || answered ? ev.status : std::exchange(lateErr, 0);
+                if (!matched || err != 0 || dropped || doNotOutput) {
                     if (ev.raw_idx != 0xFFFFFFFFu) {
                         bridge.decEmit(clientId, 0u, vpuSlot, ev.raw_idx);
                     }
-                    if (matched) {
-                        sendDemtAndWaitAck(ev.token, dfl, ev.status ? ev.status : 0, false, nullptr);
+                    if (answered) {
+                        if (err) lateErr = err;
+                    } else if (matched) {
+                        sendDemtAndWaitAck(ev.token, dfl, err, false, nullptr);
                     }
                 } else {
                     int32_t emitErr = 0;
@@ -1350,7 +1380,7 @@ private:
                 sendStatusReply(cc("dfrm"), item.dfrmReq, kVtInvCancelled, true, 0u);
             } else if ((item.dfl & 1u) && !item.replied) {
                 sendStatusReply(cc("dfrm"), item.dfrmReq, kVtInvCancelled, true, 1u);
-            } else {
+            } else if (!item.answered) {
                 sendDemtAndWaitAck(item.token, item.dfl | 1u, kVtInvCancelled, false, nullptr);
             }
         }
