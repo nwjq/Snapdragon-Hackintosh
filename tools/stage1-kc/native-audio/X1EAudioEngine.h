@@ -667,7 +667,7 @@ static bool bringUpPrm()
     return (okMask & 0x3u) == 0x3u; // MACRO + DCODEC votes required for LPASS MMIO
 }
 
-// ---- Step 40: LDO rails (ldob15=1.8V, ldob12=1.2V) via RPMh active TCS 2 ----
+// ---- Step 40: LDO rails (ldob15=1.8V, ldob12=1.2V), through the TCS and the lock every driver shares ----
 static void voteWsaRails()
 {
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
@@ -680,12 +680,22 @@ static void voteWsaRails()
         }
         const QcomRscLayout layout = qcom_rsc_layout(rd32(rscMap.va, 0u));
         auto sendRpmh = [&](uint32_t addr, uint32_t val) {
+            constexpr unsigned kTcs = 1u;
+            constexpr uint32_t irqBit = 1u << kTcs;
+            X1ERpmhLockGuard lock;
             QcomRpmhWrite writes[16];
-            const unsigned n = qcom_rpmh_active_request(&layout, 2u, &addr, &val, 1u, writes, 16u);
+            const unsigned n = qcom_rpmh_active_request(&layout, kTcs, &addr, &val, 1u, writes, 16u);
+            wr32(rscMap.va, kRscTcsOff, rd32(rscMap.va, kRscTcsOff) | irqBit);
+            wr32(rscMap.va, kRscTcsOff + layout.irq_clear, irqBit);
             for (unsigned i = 0; i < n; ++i) wr32(rscMap.va, kRscTcsOff + writes[i].offset, writes[i].value);
-            IOSleep(2);
-            const unsigned m = qcom_rpmh_finish(&layout, 2u, writes, 16u);
+            bool done = false;
+            for (unsigned i = 0; n && i < 200u && !done; ++i) {
+                done = (rd32(rscMap.va, kRscTcsOff + layout.irq_status) & irqBit) != 0u;
+                if (!done) IODelay(50);
+            }
+            const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16u);
             for (unsigned i = 0; i < m; ++i) wr32(rscMap.va, kRscTcsOff + writes[i].offset, writes[i].value);
+            return done;
         };
         static const struct { const char *name; uint32_t mv; uint32_t bit; } rails[3] = {
             { "ldob15", 1800u, 0u }, // WSA884x vdd-1p8
@@ -695,10 +705,12 @@ static void voteWsaRails()
         for (unsigned r = 0; r < 3u; ++r) {
             QcomRpmhResource res;
             if (qcom_cmd_db_find(db, kCmdDbSize, rails[r].name, &res) == 0) {
-                sendRpmh(res.address + 8u, 7u);           // HPM
-                sendRpmh(res.address + 0u, rails[r].mv);  // voltage mV
-                sendRpmh(res.address + 4u, 1u);           // enable
-                gEng.railMask |= (1u << rails[r].bit);
+                const bool mode = sendRpmh(res.address + 8u, 7u);           // HPM
+                const bool volts = sendRpmh(res.address + 0u, rails[r].mv); // voltage mV
+                if (sendRpmh(res.address + 4u, 1u) && mode && volts)        // enable
+                    gEng.railMask |= (1u << rails[r].bit);
+                else
+                    IOLog("X1EAudio: power supply %s did not confirm\n", rails[r].name);
             }
         }
     }
