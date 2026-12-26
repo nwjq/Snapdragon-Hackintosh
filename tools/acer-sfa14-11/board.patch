@@ -449,7 +449,7 @@
  static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IOService *,
                                            void *messageArgument, vm_size_t)
  {
-@@ -4910,6 +5072,11 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+@@ -4956,6 +5118,11 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
              if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
                  gpuFn();
          }
@@ -459,8 +459,8 @@
 +        acerAdspStandby(true);
 +        acerDspStandby(true);
          __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+         x1eUseCores(x1e_power::CoreSpan::all);
          if (gX1ECpuFreqReady)
-             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[x1e_power::cpuFloor]);
 @@ -4663,7 +4819,16 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
              acknowledgeSleepWakeNotification(messageArgument);
          return kIOReturnSuccess;

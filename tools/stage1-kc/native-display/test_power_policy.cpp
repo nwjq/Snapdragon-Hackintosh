@@ -220,6 +220,13 @@ int main()
     assert(video.step(500, 1, false) == 366 && video.step(995, 1, false) == 481 && video.step(995, 1, false) == 481);
     assert(video.step(500, 1, false) == 481 && video.step(500, 1, false) == 366 && video.step(52, 1, false) == 366);
     assert(video.step(52, 1, false) == 192 && video.step(52, 2, false) == 481 && video.step(52, 2, true) == 481);
+    CoreSpan span; // the first cluster after a tenth of a second of light load, all after 14 ms of a full one
+    for (int i = 0; i < 6; ++i) assert(span.step(normal, 60, 16 * ms) == CoreSpan::all);
+    assert(span.step(normal, 60, 16 * ms) == CoreSpan::first && span.step(normal, 299, 100 * ms) == CoreSpan::first);
+    assert(span.step(normal, 400, 8 * ms) == CoreSpan::first && span.step(normal, 400, 8 * ms) == CoreSpan::all);
+    for (int i = 0; i < 40; ++i) assert(span.step(normal, i % 5 ? 60 : 160, 16 * ms) == CoreSpan::all); // not calm for long
+    for (int i = 0; i < 40; ++i) span.step(saver, 10, 16 * ms);
+    assert(span.cores == CoreSpan::first && span.step(legacy, 10, 16 * ms) == CoreSpan::all);
     MemoryHold hold;
     assert(hold.step(547, 0) == 547 && hold.step(4224, 8 * ms) == 4224);
     for (int i = 0; i < 3; ++i) assert(hold.step(547, 16 * ms) == 4224);

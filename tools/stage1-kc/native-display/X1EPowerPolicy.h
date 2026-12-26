@@ -265,6 +265,26 @@ inline uint32_t memoryMhz(uint32_t mode, const uint32_t mhz[3], const uint32_t m
     return want;
 }
 
+// Which cores the scheduler may use. The three clusters are alike, and each takes power of its own for every time it wakes. The
+// scheduler takes the last one for efficiency cores, where it puts the kernel's threads, and spreads applications over the
+// other two. A frame passes through all of these, so a page that moved had all three clusters up 120 times a second, and took
+// 0.4 W more than on the first alone. That one is enough for a light load, and a heavy one gets all of them within 16 ms.
+struct CoreSpan {
+    static constexpr uint32_t all = 0xfffu, first = 0x00fu;
+    static constexpr uint64_t fullNs = 14000000ULL, calmNs = 100000000ULL;
+    uint32_t fullPct = 300, calmPct = 160; // 100 is one core
+    uint32_t cores = all;
+    uint64_t highNs = 0, lowNs = 0;
+    uint32_t step(uint32_t mode, uint32_t busyPct, uint64_t elapsedNs)
+    {
+        highNs = busyPct >= fullPct ? highNs + elapsedNs : 0;
+        lowNs = busyPct < calmPct ? lowNs + elapsedNs : 0;
+        if (mode == legacy || highNs >= fullNs) cores = all;
+        else if (lowNs >= calmNs) cores = first;
+        return cores;
+    }
+};
+
 // Pixels a second through the video block, measured over half a second.
 struct VideoRate {
     uint64_t startNs = 0, pixels = 0;

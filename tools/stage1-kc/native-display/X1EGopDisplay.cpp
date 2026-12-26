@@ -1998,6 +1998,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW | 
 
 extern "C" uint32_t avenrun[3];
 extern "C" uint32_t sched_load_average;
+extern "C" void sched_perfcontrol_update_recommended_cores(uint32_t cores);
 
 static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
 {
@@ -2246,6 +2247,25 @@ static int x1eCpuGovQuietSysctl(struct sysctl_oid *oidp, void *, int, struct sys
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_quiet_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eCpuGovQuietSysctl, "I", "CPU governor period on a quiet machine in ms (0=always 16)");
 
+static int gX1ECoreSpan = 1;
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_core_span, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECoreSpan, 0, sysctl_handle_int, "I",
+                  "keep a light load on the first processor cluster (0=always use all)");
+static uint32_t gX1ECoreSpanChanges;
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_core_span_changes, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, &gX1ECoreSpanChanges, 0,
+                  sysctl_handle_int, "IU", "times the processor clusters in use changed");
+static void x1eUseCores(uint32_t cores)
+{
+    static uint32_t used = x1e_power::CoreSpan::all;
+    if (!gX1ECpuFreqLock) return;
+    IOLockLock(gX1ECpuFreqLock);
+    if (used != cores) {
+        used = cores;
+        sched_perfcontrol_update_recommended_cores(cores);
+        ++gX1ECoreSpanChanges;
+    }
+    IOLockUnlock(gX1ECpuFreqLock);
+}
+
 // Frames of the desktop on the built-in panel that came a beat or two late in a 120 Hz stream.
 static uint32_t gX1EFramesLate;
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_frames_late, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, &gX1EFramesLate, 0, sysctl_handle_int, "IU",
@@ -2364,6 +2384,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
             uint32_t totalBusyPct = sumU[0] + sumU[1] + sumU[2];
             quiet = totalBusyPct < 60u; // of 1200, half a core
+            static x1e_power::CoreSpan span;
+            x1eUseCores(span.step(__atomic_load_n(&gX1ECoreSpan, __ATOMIC_RELAXED) ? mode : x1e_power::legacy, totalBusyPct, elapsedNs));
             budget.sample(totalBusyPct, elapsedNs, budgetTempMc);
             uint32_t busiestCluster = 0u;
             if (sumU[1] > sumU[busiestCluster]) busiestCluster = 1u;
@@ -4935,6 +4957,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 gpuFn();
         }
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+        x1eUseCores(x1e_power::CoreSpan::all);
         if (gX1ECpuFreqReady)
             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[x1e_power::cpuFloor]);
         if (messageArgument)
@@ -5069,6 +5092,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_power);
     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_quiet_ms);
     sysctl_register_oid(&sysctl__debug_x1e_frames_late);
+    sysctl_register_oid(&sysctl__debug_x1e_core_span);
+    sysctl_register_oid(&sysctl__debug_x1e_core_span_changes);
     sysctl_register_oid(&sysctl__debug_x1e_power_ring);
     sysctl_register_oid(&sysctl__debug_x1e_power_secs);
     sysctl_register_oid(&sysctl__debug_x1e_memory_mhz);
