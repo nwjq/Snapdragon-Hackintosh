@@ -46,6 +46,7 @@
 #include "../X1EVideoParavirtAbi.h"
 #include "HevcMultiTileDpbRewriter.h"
 #include "X1EEmitWindow.h"
+#include "X1EPixelConvert.h"
 #include "X1EVpu33Limits.h"
 
 namespace {
@@ -863,26 +864,7 @@ public:
             const uint32_t copyW = std::min<uint32_t>(w, info.width);
             const uint32_t copyH = std::min<uint32_t>(h, info.height);
             if (srcStr >= 4ULL * w && uint64_t(copyH) * srcStr <= info.bytes_copied) {
-                for (uint32_t y = 0; y < copyH; ++y) {
-                    const uint8_t *src = surfBuf + y * srcStr;
-                    uint8_t *dy = dstY + y * dstYStride;
-                    for (uint32_t x = 0; x < copyW; ++x) {
-                        int B = src[4 * x + 0], G = src[4 * x + 1], R = src[4 * x + 2];
-                        dy[x] = uint8_t(((47 * R + 157 * G + 16 * B + 128) >> 8) + 16);
-                    }
-                }
-                for (uint32_t y = 0; y < copyH / 2; ++y) {
-                    const uint8_t *s0 = surfBuf + (2 * y) * srcStr;
-                    const uint8_t *s1 = surfBuf + (2 * y + 1) * srcStr;
-                    uint8_t *duv = dstUV + y * dstUVStride;
-                    for (uint32_t x = 0; x < copyW / 2; ++x) {
-                        int B = (s0[8 * x + 0] + s0[8 * x + 4] + s1[8 * x + 0] + s1[8 * x + 4]) >> 2;
-                        int G = (s0[8 * x + 1] + s0[8 * x + 5] + s1[8 * x + 1] + s1[8 * x + 5]) >> 2;
-                        int R = (s0[8 * x + 2] + s0[8 * x + 6] + s1[8 * x + 2] + s1[8 * x + 6]) >> 2;
-                        duv[2 * x + 0] = uint8_t(((-26 * R - 87 * G + 112 * B + 128) >> 8) + 128);
-                        duv[2 * x + 1] = uint8_t(((112 * R - 102 * G - 10 * B + 128) >> 8) + 128);
-                    }
-                }
+                x1e_px::bgraTo420v(surfBuf, srcStr, dstY, dstYStride, dstUV, dstUVStride, copyW, copyH);
                 ok = true;
             }
         } else {
