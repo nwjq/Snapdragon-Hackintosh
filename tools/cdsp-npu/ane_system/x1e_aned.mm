@@ -554,8 +554,8 @@ static std::string current_runtime_fingerprint() {
     h = fnv1a_file_update(h, kSkelPrimaryPath);
     h = fnv1a_file_update(h, kSkelSecondaryPath);
     char out[64];
-    snprintf(out, sizeof(out), "skel=%016llx:plan=v%u",
-             (unsigned long long)h, x1e_ane::kX1ePlanCacheVer);
+    snprintf(out, sizeof(out), "skel=%016llx:plan=v%u:cmp=v%u",
+             (unsigned long long)h, x1e_ane::kX1ePlanCacheVer, x1e_ane::kX1eCompareRuleVer);
     st0 = cur0;
     st1 = cur1;
     cachedFp = out;

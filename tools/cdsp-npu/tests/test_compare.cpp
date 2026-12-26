@@ -212,6 +212,15 @@ int main() {
         verify("prob_negative_value", false);
     }
 
+    // The smaller maps of the same model are judged alike, down to 64x64.
+    for (unsigned side : {32u, 64u, 96u}) {
+        const unsigned n = side * side;
+        std::vector<float> ref(n, 0.5f), actual = ref;
+        actual[0] += 0.125f;
+        const std::string name = "prob_side_" + std::to_string(side);
+        check(name.c_str(), {pack_f32(actual)}, {pack_f32(ref)}, {{n, side, side, true}}, side >= 64u);
+    }
+
     if (failures > 0) {
         std::fprintf(stderr, "TOTAL FAILURES: %d\n", failures);
         return 1;

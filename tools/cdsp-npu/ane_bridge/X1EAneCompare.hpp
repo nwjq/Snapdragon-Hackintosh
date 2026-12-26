@@ -24,6 +24,9 @@ struct CompareTensorSpec {
     uint32_t row_stride_bytes = 0u; /* 0 = unknown; >0 = caller-supplied true row stride in bytes */
 };
 
+// Part of the runtime fingerprint. Raise it when the rule below changes, so that stored verdicts are judged again.
+static constexpr unsigned kX1eCompareRuleVer = 2u;
+
 struct CompareSummary {
     bool ok = false;
     double min_cos = 1.0;
@@ -216,7 +219,9 @@ static inline CompareSummary compare_surface_bytes_strict(
             const bool sparse_compat = (peak <= 2.5 && cos_v > 0.99 && max_abs <= 0.02 * peak && rel_l2 <= 0.05);
             const bool hdr_compat = (allow_whitelisted_hdr && peak > 2.5 && cos_v >= 0.999 && rel_l2 <= 0.03 && max_abs <= 0.02 * peak);
             const double over_005_ratio = static_cast<double>(over_005) / static_cast<double>(sp.elms);
-            const bool prob_compat = (sp.elms >= 65536u &&
+            // Probability maps: a few steep edges land one step apart in half precision. The share of such
+            // elements limits it, so the smaller maps of the same model, from 64x64 on, are judged alike.
+            const bool prob_compat = (sp.elms >= 4096u &&
                                       min_a >= -1e-3 && min_b >= -1e-3 && peak <= 1.01 &&
                                       norm_ratio >= 0.98 && norm_ratio <= 1.02 &&
                                       cos_v >= 0.9999 && rel_l2 <= 0.01 &&
@@ -227,8 +232,8 @@ static inline CompareSummary compare_surface_bytes_strict(
         if (!pass) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
-                          "mismatch out=%zu idx=%zu cos=%.6f max_abs=%.6f rel_l2=%.6f norm_ratio=%.4f peak=%.6f",
-                          j, worst_i, cos_v, max_abs, rel_l2, norm_ratio, peak);
+                          "mismatch out=%zu idx=%zu cos=%.6f max_abs=%.6f rel_l2=%.6f norm_ratio=%.4f peak=%.6f over=%zu/%u",
+                          j, worst_i, cos_v, max_abs, rel_l2, norm_ratio, peak, over_005, sp.elms);
             res.ok = false;
             res.note = buf;
             return res;
