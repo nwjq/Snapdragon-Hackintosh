@@ -9,7 +9,7 @@ OUT_LOCAL="$ROOT/build/stage4-native-metal"
 MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of an Apple Silicon Mac (Xcode, Rust nightly, Homebrew llvm@22 + bison)
 mkdir -p "$OUT_LOCAL"
 
-scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1ENpuOffload.hpp,X1EFreeWakeup.hpp,patches/frontend-smooth.patch,patches/frontend-upstream-1224.patch,patches/frontend-upstream-1226.patch,patches/frontend-surface-sync.patch} "$MAC_HOST":~/x1e-native-metal/
+scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1ENpuOffload.hpp,X1EFreeWakeup.hpp,patches/frontend-*.patch} "$MAC_HOST":~/x1e-native-metal/
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -55,17 +55,18 @@ python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/"{X1EMetalPackCache,X1ENpuOffload,X1EFreeWakeup}.hpp "$OBJ/"
+for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync; do
+  (cd "$OBJ" && git apply --check "$WORK/$layer.patch" && git apply "$WORK/$layer.patch")
+done
 PHOTOS_LDFLAGS=()
 if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then
   mkdir -p "$OBJ/photos"
   cp "$WORK/photos/"{Gallery,Target,Policy,Packing,Ticket,Receipt,Trace}.hpp "$OBJ/photos/"
-  # Apply only to the generated translation unit, never to the pinned source tree.
+  # Apply only to the generated translation unit, never to the pinned source tree. The optional layer comes last, so
+  # that the layers above have one source to fit and not two.
   (cd "$OBJ" && git apply --check "$WORK/photos/frontend.patch" && git apply "$WORK/photos/frontend.patch")
   PHOTOS_LDFLAGS=(-framework CoreGraphics -framework CoreVideo)
 fi
-for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync; do
-  (cd "$OBJ" && git apply --check "$WORK/$layer.patch" && git apply "$WORK/$layer.patch")
-done
 compile_pids=()
 AIR_FLAGS=(
   "${COMMON_FLAGS[@]}"

@@ -14,7 +14,7 @@ X1E_PHOTOS_XR=1 tools/stage4-native-metal/build-bundle-on-mac.sh
 
 Both `X1E_PHOTOS_XR` and `X1E_PHOTOS_XR_TRACE` default to `0` and take effect only at build time. The command above builds XR with tracing disabled. For diagnostics, prefix it with `X1E_PHOTOS_XR_TRACE=1`. Rebuild without tracing for normal use. The plugin never reads these switches from the runtime environment, preferences or marker files.
 
-The build script patches only the generated Objective-C++ frontend. It stops if the patch no longer matches the pinned v59 inputs. Back up the installed bundle and record its digest before replacing it. Verify the new signature, save your work and restart the graphical session. Confirm that Photos and WindowServer both load the new bundle. To roll back, restore the saved bundle or rebuild and install with `X1E_PHOTOS_XR=0`. Verify the signature again and restart the graphical session.
+The build script patches only the generated Objective-C++ frontend, after the other frontend patches. It stops if the patch no longer matches. Back up the installed bundle and record its digest before replacing it. Verify the new signature, save your work and restart the graphical session. Confirm that Photos and WindowServer both load the new bundle. To roll back, restore the saved bundle or rebuild and install with `X1E_PHOTOS_XR=0`. Verify the signature again and restart the graphical session.
 
 ## Scope
 

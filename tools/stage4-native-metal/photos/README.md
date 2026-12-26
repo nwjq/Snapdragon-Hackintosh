@@ -14,7 +14,7 @@ X1E_PHOTOS_XR=1 tools/stage4-native-metal/build-bundle-on-mac.sh
 
 `X1E_PHOTOS_XR` 和 `X1E_PHOTOS_XR_TRACE` 默认都是 `0`，仅在构建时生效。上面的命令生成关闭 TRACE 的 XR 版。诊断时在同一命令前加 `X1E_PHOTOS_XR_TRACE=1`，恢复正式版时重新构建。插件不会从运行时环境、偏好设置或标记文件读取这两个开关。
 
-构建脚本只对生成的 Objective-C++ 前端应用补丁，无法匹配固定的 v59 输入时会停止。安装前另存当前插件并记录摘要，换包后验签。保存工作后重启图形会话，核对照片和 WindowServer 都加载了新包。回退时恢复先前的备份，或用 `X1E_PHOTOS_XR=0` 重建并安装，再次验签并重启图形会话。
+构建脚本只对生成的 Objective-C++ 前端应用补丁，放在其他前端补丁之后，对不上时会停止。安装前另存当前插件并记录摘要，换包后验签。保存工作后重启图形会话，核对照片和 WindowServer 都加载了新包。回退时恢复先前的备份，或用 `X1E_PHOTOS_XR=0` 重建并安装，再次验签并重启图形会话。
 
 ## 适用范围
 

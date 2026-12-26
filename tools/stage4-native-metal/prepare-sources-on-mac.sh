@@ -36,7 +36,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-smooth.patch,NativeMetal-x1e-upstream-1224.patch,NativeMetal-x1e-upstream-1226.patch,NativeMetal-x1e-surface-sync.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-x1e-spill.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e,mesa-85fda3b-x1e}-*.patch \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -96,5 +96,5 @@ if [ ! -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a ]; then
     src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
     src/util/libmesa_util.a src/util/libmesa_util_simd.a
 fi
-echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + smooth + upstream-1224 + upstream-1226 + surface-sync, Mesa 85fda3b + ir3 and spill fixes"
+echo "~/$WORK_DIR ready: NativeMetal f884d7e and Mesa 85fda3b with their patches"
 REMOTE_EOF
