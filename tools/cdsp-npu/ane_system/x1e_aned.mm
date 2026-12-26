@@ -476,7 +476,7 @@ static GateDecision parse_gate_state(const std::string &s) {
  * persisted demotion from a transient DSP outage would keep the model on CPU
  * across reboots (seen 2026-12-17 on cr_td: "alloc staging input buf failed").
  * EXEC_GRAPH execution errors belong here as well: on 2026-12-20 one outage of
- * seven seconds demoted twelve graphs for good, half of them after three clean
+ * nine seconds demoted eleven graphs for good, eight of them after three clean
  * passes, and text recognition took three times as long from then on. A graph
  * that really cannot run costs one short attempt every five minutes.
  * Deterministic failures (layout/capacity mismatches, numeric compare
