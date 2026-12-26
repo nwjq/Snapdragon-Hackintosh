@@ -1,4 +1,4 @@
-// Exercise the SFA14-11 USB2 event relay with an identity-mapped 4 KiB DMA pages.
+// Exercise the SFA14-11 USB2 event relay with identity-mapped DMA pages.
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -9,7 +9,8 @@ using ppnum_t = unsigned;
 using boolean_t = int;
 struct XhciTrb { uint64_t param; uint32_t status, control; };
 static XhciTrb page[1280];
-extern "C" boolean_t pmap_valid_page(ppnum_t p) { return p >= 1 && p <= 5; }
+static int PAGE_SHIFT = 12; // the kernel's own page size, 4 or 16 KB. The memory is at 4096..24575.
+extern "C" boolean_t pmap_valid_page(ppnum_t p) { return ((uint64_t(p) + 1) << PAGE_SHIFT) > 4096 && (uint64_t(p) << PAGE_SHIFT) < 24576; }
 extern "C" vm_offset_t ml_static_ptovirt(vm_offset_t pa) {
     assert(pa >= 4096 && pa < 24576);
     return uintptr_t(&page[(pa - 4096) / 16]);
@@ -27,6 +28,9 @@ int main()
     assert(cameraCommand(0x80d) == 0xd);
     assert(cameraCommand(2) == 2);
     assert(!cameraTrb(0) && !cameraTrb(4097) && !cameraTrb(24576));
+    PAGE_SHIFT = 14;
+    assert(cameraTrb(4096) && cameraTrb(24560) && !cameraTrb(0) && !cameraTrb(32768));
+    PAGE_SHIFT = 12;
     for (unsigned i = 0; i < 3; ++i) {
         page[4*i] = {0x1100u + 256*i, 16, 0};
         irQueue[i].reset(4096 + 64*i);

@@ -19,7 +19,7 @@ extern "C" boolean_t pmap_valid_page(ppnum_t);
 // Only consume the ERST and context pointers supplied by the USB host.
 static volatile XhciTrb *cameraTrb(uint64_t pa)
 {
-    if (!pa || (pa & 15) || pa >= (1ULL << 36) || !pmap_valid_page(pa >> 12)) return nullptr;
+    if (!pa || (pa & 15) || pa >= (1ULL << 36) || !pmap_valid_page(static_cast<ppnum_t>(pa >> PAGE_SHIFT))) return nullptr;
     return reinterpret_cast<volatile XhciTrb *>(ml_static_ptovirt(pa));
 }
 
