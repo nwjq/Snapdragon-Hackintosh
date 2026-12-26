@@ -6,13 +6,15 @@
 // The memory at its end has a vote of its own all the time, see X1EMemoryVote.h.
 namespace x1e_pas_bus {
 struct Vote { const char *name; uint32_t on, off; };
-// Encoding as in Linux bcm-voter.c: commit, valid, average << 14, peak. ACV takes an enable bit instead of a bandwidth.
-static constexpr uint32_t kFull = 0x60003fffu, kNone = 0x40000000u, kLeast = 0x60004001u;
+// Encoding as in Linux bcm-voter.c: commit, valid, average << 14, peak. ACV takes bits instead of a bandwidth: 8 turns it on, 2 asks
+// for its performance mode. Windows always holds both. Without the mode the CPUs get half of what the memory can do at its two
+// highest clocks: reads by 12 threads 49 GB/s and with it 100, at 1555 and 2092 MHz the same with and without.
+static constexpr uint32_t kFull = 0x60003fffu, kNone = 0x40000000u, kLeast = 0x60004001u, kFast = 0x6000000au;
 static constexpr Vote kPath[] = {
     { "CE0", kFull, kNone },        // the engine
     { "SN3", kFull, kNone },        // second aggregate bus
     { "SN0", kFull, kLeast },       // system bus, which Linux never lets go of altogether
-    { "ACV", 0x60000008u, kNone },
+    { "ACV", kFast, kFast },
 };
 static constexpr unsigned kVotes = sizeof(kPath) / sizeof(kPath[0]); // one request takes four
 static uint32_t gAddress[kVotes];
