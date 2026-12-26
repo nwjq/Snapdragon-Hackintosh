@@ -572,6 +572,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
 
 /* ---- IO lifecycle & realtime mix/capture -------------------------------- */
 
+static _Atomic uint64_t gInputRead = 0; /* host time of the last read, 0 while the microphone is off */
+
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
     if (o != kDevice) return kAudioHardwareBadObjectError;
@@ -583,7 +585,6 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         } else {
             const uint32_t st = gControl->state;
             if (st & X1EAudioOutputReady) (void)callSel(X1EAudioStartOutput);
-            if (st & X1EAudioInputReady)  (void)callSel(X1EAudioStartInput);
             const uint64_t host   = mach_absolute_time();
             const uint64_t anchor = gControl->out_anchor_host;
             gZeroOrigin = (host > anchor && gHostTicksPerFrame > 0.0)
@@ -604,9 +605,26 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     if (gIoUsers > 0 && --gIoUsers == 0) {
         (void)callSel(X1EAudioStopOutput);
         (void)callSel(X1EAudioStopInput);
+        atomic_store(&gInputRead, 0);
     }
     pthread_mutex_unlock(&gLock);
     return 0;
+}
+
+/* The server reads the input only while a client records, but it does not say so beforehand. Started with every
+ * sound, the microphone and its whole path ran behind music and video. It starts with the first read, and stops when
+ * there was none for a second while something else still plays. */
+static void followInput(bool read) {
+    const uint64_t now = mach_absolute_time();
+    if (read) {
+        if (!atomic_exchange(&gInputRead, now) && (gControl->state & X1EAudioInputReady))
+            (void)callSel(X1EAudioStartInput);
+        return;
+    }
+    uint64_t last = atomic_load(&gInputRead);
+    if (last && now > last && now - last > (uint64_t)(gHostTicksPerFrame * X1E_AUDIO_RATE) &&
+        atomic_compare_exchange_strong(&gInputRead, &last, 0))
+        (void)callSel(X1EAudioStopInput);
 }
 
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client,
@@ -674,7 +692,9 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         diag->frames_total += frames;
         if (t > gControl->out_written) gControl->out_written = t;
         gControl->out_written_host = mach_absolute_time();
+        followInput(false);
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && gIn) {
+        followInput(true);
         Float32 *dst = (Float32 *)mainBuf;
         uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
         const uint64_t written = gControl->in_written;
