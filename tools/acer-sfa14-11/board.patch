@@ -612,7 +612,7 @@
      if (memory) {
          // Bare-metal X1E80100 UEFI GOP framebuffer: write-only Write-Combining mapping.
          // Gunyah EL2 maps 0xe4800000 non-cacheable, so never read from fScanout; diff against
-@@ -5297,6 +5520,37 @@ bool XnuDisplay::start(IOService *provider)
+@@ -5297,6 +5520,45 @@ bool XnuDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -645,6 +645,14 @@
 +            fVideo.v_height = canvas.h;
 +            fDpuHeight = acer_panel::height;
 +            fVideo.v_rowBytes = canvas.stride();
++            // The kernel writes a panic into the same memory. With the old line length its text comes out torn.
++            // Release the console first: its buffers have room for the old number of columns only.
++            PE_Video shape = fVideo;
++            shape.v_baseAddr = (fVideo.v_baseAddr & ~3UL) | 1UL; // a physical address
++            shape.v_length = bytes;
++            shape.v_offset = 0;
++            PE_initialize_console(nullptr, kPEReleaseScreen);
++            PE_initialize_console(&shape, kPEAcquireScreen);
 +        }
 +    }
      uint32_t scale = 2;
