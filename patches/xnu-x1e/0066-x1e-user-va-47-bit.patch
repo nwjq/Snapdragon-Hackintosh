@@ -1,0 +1,190 @@
+Subject: [PATCH] x1e: give programs the 47-bit address space of a Mac
+
+With 4 KiB pages a user pmap had a level-1 root, 512 GiB. Programs lay out
+their memory for 128 TiB: V8 reserves 1 TiB for its sandbox and picks random
+places in it for shared memory. Most of them lay past our end, so WebGPU in
+Chrome failed at the start or lost its device midway.
+
+The hardware already walks TTBR0 from level 0 for the pointer codes, through a
+one-entry table in front of the root. Make that level-0 table the root itself.
+The kernel keeps its own tables. x1e-user-va47=0 goes back to 39 bits.
+
+Same approach as patch 0075 of UniXNU-xiaomipad8pro (BSD-2-Clause-Patent,
+Copyright (c) 2026, Leo Zhang).
+---
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -303,7 +303,7 @@
+ virtual_address_size SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2, oidp)
+-	int return_value = 64 - T0SZ_BOOT;
++	int return_value = 64 - T0SZ_HW;        /* the width TTBR0 is walked with, not that of the kernel's own tables */
+ 	return SYSCTL_OUT(req, &return_value, sizeof(return_value));
+ }
+ 
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -325,6 +325,30 @@
+ const struct page_table_attr * const native_pt_attr = &pmap_pt_attr_16k;
+ #else /* !__ARM_16K_PG__ */
+ const struct page_table_attr * const native_pt_attr = &pmap_pt_attr_4k;
++
++/*
++ * User pmaps are as wide as on a Mac, 47 bits. The hardware walks TTBR0 from level 0 already (T0SZ_HW), so the root is that level-0
++ * table: 256 entries at the start of a page. The kernel keeps its level-1 root in TTBR1. x1e-user-va47=0 puts users back on 39 bits.
++ */
++static const struct page_table_attr pmap_pt_attr_4k_user = {
++	.pta_level_info = pmap_table_level_info_4k,
++	.pta_root_level = PMAP_TT_L0_LEVEL,
++	.pta_commpage_level = PMAP_TT_L1_LEVEL,
++	.pta_max_level  = PMAP_TT_L3_LEVEL,
++	.pta_ops = &native_pt_ops,
++	.ap_ro = ARM_PTE_AP(AP_RORO),
++	.ap_rw = ARM_PTE_AP(AP_RWRW),
++	.ap_rona = ARM_PTE_AP(AP_RONA),
++	.ap_rwna = ARM_PTE_AP(AP_RWNA),
++	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
++	.ap_x = ARM_PTE_PNX,
++	.pta_page_size  = 4096,
++	.pta_pagezero_size = 4096,
++	.pta_page_shift = 12,
++	.pta_va_valid_mask = ARM_PTE_REGION_MASK(T0SZ_HW),
++};
++_Static_assert((T0SZ_HW - 16) / 9 == PMAP_TT_L0_LEVEL, "the hardware walks TTBR0 from level 0");
++SECURITY_READ_ONLY_LATE(static bool) pmap_user_va47 = true;
+ #endif /* !__ARM_16K_PG__ */
+ 
+ 
+@@ -527,6 +551,7 @@
+ 
+ #  ifdef XNU_TARGET_OS_OSX
+ SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = MACH_VM_MAX_ADDRESS;
++SECURITY_READ_ONLY_LATE(static vm_map_offset_t) pmap_user_va_end = MACH_VM_MAX_ADDRESS;
+ #  else
+ SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = 0x0;
+ #  endif
+@@ -2396,6 +2421,10 @@
+ 
+ 
+ 
++	PE_parse_boot_argn("x1e-user-va47", &pmap_user_va47, sizeof(pmap_user_va47));
++	if (!pmap_user_va47) {
++		arm64_pmap_max_offset_default = pmap_user_va_end = 0x7FFE000000ULL;
++	}
+ 	if (PE_parse_boot_argn("arm_maxoffset", &maxoffset, sizeof(maxoffset))) {
+ 		maxoffset = trunc_page(maxoffset);
+ 		if ((maxoffset >= pmap_max_offset(FALSE, ARM_PMAP_MAX_OFFSET_MIN))
+@@ -3092,8 +3121,8 @@
+ 	p->type = PMAP_TYPE_USER;
+ 
+ #if ARM_PARAMETERIZED_PMAP
+-	/* Default to the native pt_attr */
+-	p->pmap_pt_attr = native_pt_attr;
++	/* Every pmap made here is a user's: a task's, the shared region's or the commpage's. */
++	p->pmap_pt_attr = pmap_user_va47 ? &pmap_pt_attr_4k_user : native_pt_attr;
+ #endif /* ARM_PARAMETERIZED_PMAP */
+ #if __ARM_MIXED_PAGE_SIZE__
+ 	if (flags & PMAP_CREATE_FORCE_4K_PAGES) {
+@@ -3124,14 +3153,18 @@
+ 	}
+ 
+ 	p->ttep = ml_static_vtop((vm_offset_t)p->tte);
+-	p->hw_tte = pmap_tt1_allocate(p, pmap_root_alloc_size(p), 0);
+-	if (!p->hw_tte) {
+-		pmap_tt1_deallocate(p, p->tte, pmap_root_alloc_size(p), 0);
+-		p->tte = NULL;
+-		local_kr = KERN_RESOURCE_SHORTAGE;
+-		goto tt1_alloc_fail;
++	p->hw_tte = NULL;
++	p->hw_ttep = p->ttep;
++	if (!pmap_user_va47) {  /* a level-1 root needs a one-entry level-0 table in front of it */
++		p->hw_tte = pmap_tt1_allocate(p, pmap_root_alloc_size(p), 0);
++		if (!p->hw_tte) {
++			pmap_tt1_deallocate(p, p->tte, pmap_root_alloc_size(p), 0);
++			p->tte = NULL;
++			local_kr = KERN_RESOURCE_SHORTAGE;
++			goto tt1_alloc_fail;
++		}
++		p->hw_ttep = ml_static_vtop((vm_offset_t)p->hw_tte);
+ 	}
+-	p->hw_ttep = ml_static_vtop((vm_offset_t)p->hw_tte);
+ 	PMAP_TRACE(4, PMAP_CODE(PMAP__TTE), VM_KERNEL_ADDRHIDE(p), VM_KERNEL_ADDRHIDE(p->min), VM_KERNEL_ADDRHIDE(p->max), p->ttep);
+ 
+ 	/* nullify the translation table */
+@@ -3139,10 +3172,12 @@
+ 		p->tte[i] = ARM_TTE_TYPE_FAULT;
+ 	}
+ 
+-	for (i = 0; i < tte_index_max; i++) {
+-		p->hw_tte[i] = ARM_TTE_TYPE_FAULT;
++	if (p->hw_tte) {
++		for (i = 0; i < tte_index_max; i++) {
++			p->hw_tte[i] = ARM_TTE_TYPE_FAULT;
++		}
++		p->hw_tte[0] = (p->ttep & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+ 	}
+-	p->hw_tte[0] = (p->ttep & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+ 
+ 	FLUSH_PTE();
+ 
+@@ -3430,8 +3465,8 @@
+ 	if (pmap->hw_tte) {
+ 		pmap_tt1_deallocate(pmap, pmap->hw_tte, pmap_root_alloc_size(pmap), 0);
+ 		pmap->hw_tte = (tt_entry_t *) NULL;
+-		pmap->hw_ttep = 0;
+ 	}
++	pmap->hw_ttep = 0;
+ 
+ 	assert((tt_free_entry_t*)pmap->tt_entry_free == NULL);
+ 
+@@ -12029,7 +12064,7 @@
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_MIN) {
+ 		max_offset_ret = min_max_offset;
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_MAX) {
+-		max_offset_ret = MACH_VM_MAX_ADDRESS;
++		max_offset_ret = pmap_user_va_end;
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_DEVICE) {
+ 		if (arm64_pmap_max_offset_default) {
+ 			max_offset_ret = arm64_pmap_max_offset_default;
+@@ -13060,7 +13095,7 @@
+ 	uint64_t tcr_value = pmap_get_pt_attr(pmap)->pta_tcr_value;
+ 	return 64 - ((tcr_value >> TCR_T0SZ_SHIFT) & TCR_TSZ_MASK);
+ #else
+-	return 64 - T0SZ_BOOT;
++	return 64 - (pmap_user_va47 ? T0SZ_HW : T0SZ_BOOT);
+ #endif
+ }
+ 
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -136,8 +136,8 @@
+ #if defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #else
+-/* macOS 27's libmalloc reserves fixed ranges up to 0x7d80000000+: use the whole 39-bit (T0SZ 25) user space, 32 MiB short of its end. */
+-#define MACH_VM_MAX_ADDRESS_RAW 0x0000007FFE000000ULL
++/* As on a Mac: programs lay out their memory for it, V8 for one takes 1 TiB. pmap.c gives user pmaps a level-0 root for it. */
++#define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #endif
+ 
+ /*
+@@ -294,7 +294,7 @@
+ 
+ #if XNU_KERNEL_PRIVATE
+ #define VM_KERNEL_STRIP_MASK            (-1ULL << (64 - T1SZ_BOOT))
+-#define VM_USER_STRIP_MASK              (-1ULL >> (T0SZ_BOOT))
++#define VM_USER_STRIP_MASK              (-1ULL >> (T0SZ_HW))
+ #define _VM_KERNEL_STRIP_PTR(_va)       ({((_va) & 1ULL << 55) ? ((_va) | VM_KERNEL_STRIP_MASK) : ((_va) & VM_USER_STRIP_MASK);})
+ #else /* XNU_KERNEL_PRIVATE */
+ 
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -23,6 +23,7 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++#define ARM_PARAMETERIZED_PMAP    1      /* user pmaps are 47 bits wide, the kernel's 39 */
+ 
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
