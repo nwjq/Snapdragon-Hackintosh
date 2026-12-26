@@ -29,6 +29,9 @@
 #                          level, from sqlsec/Snapdragon-Hackintosh eb81bd3, which adapts 24d1597
 #                        + patches/NativeMetal-x1e-threadgroup-memory.patch and patches/frontend-threadgroup-memory.patch: threadgroup
 #                          memory slots of more than 4 KiB, from sqlsec/Snapdragon-Hackintosh 7cbb44b
+#                        + patches/frontend-compositor-pacing.patch: tells Core Animation alone that the GPU is of family Apple3, or the
+#                          compositor waits for the GPU at every 128th change of render target. yzddmr6/onepluspad-2pro-macos
+#                          (BSD-2-Clause-Patent) reports that family to every process
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against

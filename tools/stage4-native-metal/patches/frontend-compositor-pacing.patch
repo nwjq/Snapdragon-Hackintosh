@@ -1,0 +1,23 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+index 6abf471..4bbcc8a 100644
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -32764,6 +32764,18 @@ - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+             }();
+             return sEnableMetal3;
+         }
++        case MTLGPUFamilyApple3: {
++            // Core Animation asks this to know how it has to pace the GPU: without it the compositor waits, in the middle of
++            // a frame, for all work so far each time it has changed the render target 128 times. The blur beneath a toolbar gets
++            // there in two of five updates of a scrolling page. The answer also lets it ask for pixel format 550 ('b3a8'), which
++            // this driver refuses. Everybody else hears that this is no Apple GPU.
++            Dl_info caller{};
++            if (dladdr(__builtin_extract_return_addr(__builtin_return_address(0)), &caller) && caller.dli_fname) {
++                const char *file = strrchr(caller.dli_fname, '/');
++                if (file && !strcmp(file, "/QuartzCore")) return YES;
++            }
++            [[fallthrough]];
++        }
+         default: {
+             static const int sTestAppleFam = []() {
+                 const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
