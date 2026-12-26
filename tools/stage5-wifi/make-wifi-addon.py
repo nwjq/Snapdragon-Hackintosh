@@ -15,6 +15,8 @@
 #   --join FILE   (default build/stage5-wifi/join.txt): network name on line 1, WPA2 passphrase on line 2, written by the
 #                 user. X1EWifi joins that network once the supplicant is on the control socket; never logged, never
 #                 exposed through sysctl. The lab ESP then holds the key in plain text: delete the file when done.
+#
+# --file NAME=PATH adds any other file, for whatever driver looks for that name. It can be given more than once.
 import argparse
 import struct
 from pathlib import Path
@@ -31,6 +33,7 @@ def main():
     ap.add_argument("--bt-fw-dir", type=Path, default=Path("/lib/firmware/qca"))
     ap.add_argument("--bundle", type=Path, default=ROOT / "build/stage5-wifi/bundle")
     ap.add_argument("--join", type=Path, default=ROOT / "build/stage5-wifi/join.txt")
+    ap.add_argument("--file", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("output", type=Path)
     a = ap.parse_args()
     blobs = [(n, (a.fw_dir / n).read_bytes()) for n in FILES]
@@ -49,6 +52,11 @@ def main():
         assert len(lines) >= 1 and 1 <= len(lines[0]) <= 32, "join.txt: line 1 must be the network name (1-32 bytes)"
         assert len(lines) < 2 or len(lines[1]) == 0 or 8 <= len(lines[1]) <= 63, "join.txt: passphrase must be 8-63 chars"
         blobs.append(("join.txt", a.join.read_bytes()))
+    for extra in a.file:
+        name, _, path = extra.partition("=")
+        assert 0 < len(name.encode()) < 48 and name not in dict(blobs), f"--file {extra}: NAME must be new and 1-47 bytes"
+        blobs.append((name, Path(path).read_bytes()))
+    assert len(blobs) <= 16, "X1EWifi takes at most 16 files"
     header = 24 + 64 * len(blobs)
     at = (header + 4095) & ~4095
     entries, body = [], bytearray()

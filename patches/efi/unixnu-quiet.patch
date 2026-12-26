@@ -9,7 +9,7 @@ diff --git a/UniXNUPkg/Library/UniXNULib/Menu.c b/UniXNUPkg/Library/UniXNULib/Me
 +#include "AcerSplash.h"
 
  #define TICK_MS             100
-@@ -84,4 +85,55 @@
+@@ -84,4 +85,83 @@
  }
 
 +STATIC
@@ -34,6 +34,34 @@ diff --git a/UniXNUPkg/Library/UniXNULib/Menu.c b/UniXNUPkg/Library/UniXNULib/Me
 +                  (Ui->Width - Size) / 2, (Ui->Height - Size) / 2, Size, Size, 0);
 +    FreePool (Mark);
 +  }
++}
++
++// The owner's picture next to unixnu.toml, written by boot-picture.sh.
++STATIC
++BOOLEAN
++DrawBootPicture (
++  IN UNIXNU_UI      *Ui,
++  IN UNIXNU_CONFIG  *Config
++  )
++{
++  VOID     *File;
++  UINT32   *Screen;
++  UINTN    Size;
++  BOOLEAN  Drawn;
++
++  if (EFI_ERROR (UniXNUReadFile (Config->Volume, L"\\EFI\\UniXNU\\Boot.bmp", &File, &Size))) {
++    return FALSE;
++  }
++  Drawn  = FALSE;
++  Screen = AllocatePool ((UINTN)Ui->Width * Ui->Height * sizeof (*Screen));
++  if (Screen != NULL) {
++    Drawn = acerSplashBmp (File, Size, Screen, Ui->Width, Ui->Height) &&
++            !EFI_ERROR (Ui->Gop->Blt (Ui->Gop, (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)Screen, EfiBltBufferToVideo,
++                                      0, 0, 0, 0, Ui->Width, Ui->Height, 0));
++    FreePool (Screen);
++  }
++  FreePool (File);
++  return Drawn;
 +}
 +
 +STATIC
@@ -65,14 +93,14 @@ diff --git a/UniXNUPkg/Library/UniXNULib/Menu.c b/UniXNUPkg/Library/UniXNULib/Me
 +
  UINTN
  UniXNUMenuRun (
-@@ -99,5 +151,5 @@
+@@ -99,5 +179,5 @@
    UINTN          Selected;
    UINTN          Previous;
 -  UINTN          Index;
 +  BOOLEAN        Quiet;
    BOOLEAN        HasInput;
    BOOLEAN        UserActive;
-@@ -125,17 +177,13 @@
+@@ -125,17 +205,15 @@
    }
 
 -  UniXNUUiDrawFrame (Ui, Config);
@@ -94,26 +122,28 @@ diff --git a/UniXNUPkg/Library/UniXNULib/Menu.c b/UniXNUPkg/Library/UniXNULib/Me
 +          (Config->Entries[Selected].Args != NULL) &&
 +          (StrnCmp (Config->Entries[Selected].Args, L"-aq ", 4) == 0);
 +  if (Quiet) {
-+    DrawBootMark (Ui);
++    if (!DrawBootPicture (Ui, Config)) {
++      DrawBootMark (Ui);
++    }
 +  } else {
 +    DrawMenu (Ui, Config, Selected, HasInput);
    }
 
-@@ -174,5 +222,5 @@
+@@ -174,5 +252,5 @@
      INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
 
 -    if (Second != LastShownSecond) {
 +    if (!Quiet && (Second != LastShownSecond)) {
        DrawCountdown (Ui, Config, RemainingMs, HasInput);
        LastShownSecond = Second;
-@@ -195,5 +243,5 @@
+@@ -195,5 +273,5 @@
        }
 
 -      if (!UserActive && (RotateMs > 0) && (Count > 1)) {
 +      if (!Quiet && !UserActive && (RotateMs > 0) && (Count > 1)) {
          RotateAccum += TICK_MS;
          if (RotateAccum >= RotateMs) {
-@@ -212,4 +260,12 @@
+@@ -212,4 +290,12 @@
          // highlight returns to the default before the key applies.
          //
 +        if (Quiet) {

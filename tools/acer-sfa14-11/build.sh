@@ -134,7 +134,8 @@ clang++ -std=c++17 tools/acer-sfa14-11/test-usb-idle.cpp -o "$out/test-usb-idle"
 clang++ -std=c++17 tools/acer-sfa14-11/test-pwm.cpp -o "$out/test-pwm"
 "$out/test-pwm"
 clang++ -std=c++17 tools/acer-sfa14-11/test-panel.cpp -o "$out/test-panel"
-"$out/test-panel"
+# ACER_BOOT_PICTURE: the boot-picture.bin of boot-picture.sh, to show instead of the mark.
+"$out/test-panel" ${ACER_BOOT_PICTURE:+"$ACER_BOOT_PICTURE"}
 clang++ -std=c++17 -I"$out" tools/acer-sfa14-11/test-timing.cpp -o "$out/test-timing"
 "$out/test-timing"
 
@@ -148,7 +149,8 @@ bash tools/stage5-wifi/build-supplicant-macos.sh
 bundle="$ROOT/build/stage5-wifi/bundle"
 codesign --verify --strict "$bundle/x1e-wpa_supplicant"
 python3 -I tools/stage5-wifi/make-wifi-addon.py --fw-dir "$X1E_WIFI_FW_DIR" \
-  --bt-fw-dir "${ACER_BT_FW_DIR:-/nonexistent}" --join /nonexistent --bundle "$bundle" "$out/kc-x1e.macho.gpuaddon"
+  --bt-fw-dir "${ACER_BT_FW_DIR:-/nonexistent}" --join /nonexistent --bundle "$bundle" \
+  ${ACER_BOOT_PICTURE:+--file "boot-picture.bin=$ACER_BOOT_PICTURE"} "$out/kc-x1e.macho.gpuaddon"
 if [[ "$X1E_KC_PROFILE" == 26C60 ]]; then
   python3 -B tools/stage1-kc/verify_26c60.py --model Mac16,8 \
     --apple-kc build/26C60/kc-26C60-vma2.bin "$out/kc-x1e.macho"

@@ -512,7 +512,7 @@
          uint32_t typecPan = 0;
          PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
          if (typecPan > 3u) typecPan = 2u;
-@@ -5209,18 +5396,20 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+@@ -5209,18 +5396,52 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
          IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
      }
      gX1ECursorSysctlsRegistered = true;
@@ -534,6 +534,38 @@
  
  #include "X1EExternalDisplay.h"
  
++// The owner's boot picture, an entry of the firmware sidecar. The loader puts
++// the sidecar below topOfKernelData, memory that XNU never gives to the VM, so
++// it can be read again at any time. If this returns an error, nothing is drawn.
++static const char *acerBootPicture(uint8_t *scanout, acer_panel::Canvas canvas, acer_panel::Canvas view)
++{
++    uint64_t range[2] = {};
++    if (IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane)) {
++        OSData *data = OSDynamicCast(OSData, map->getProperty("GpuAddon"));
++        if (data && data->getLength() == sizeof(range))
++            memcpy(range, data->getBytesNoCopy(), sizeof(range));
++        map->release();
++    }
++    if (!range[0] || !range[1]) return "no sidecar";
++    IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(range[0], range[1], kIODirectionIn);
++    IOMemoryMap *map = memory ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
++    OSSafeReleaseNULL(memory);
++    if (!map) return "no mapping";
++    unsigned long long size = 0;
++    const unsigned char *picture = acerSplashEntry(reinterpret_cast<const unsigned char *>(map->getVirtualAddress()),
++                                                   range[1], "boot-picture.bin", &size);
++    constexpr size_t bytes = 2 * acer_panel::width * sizeof(unsigned);
++    unsigned *lines = nullptr;
++    const char *error = nullptr;
++    if (!picture) error = "none";
++    else if (!acerSplashValid(picture, size, acer_panel::width, acer_panel::height)) error = "damaged";
++    else if (!(lines = static_cast<unsigned *>(IOMalloc(bytes)))) error = "no memory";
++    else acerSplashPicture(picture, lines, reinterpret_cast<volatile unsigned *>(scanout), canvas.w, canvas.h, view.w, view.h);
++    if (lines) IOFree(lines, bytes);
++    map->release();
++    return error;
++}
++
  bool XnuDisplay::start(IOService *provider)
  {
      if (fPanel) return startExternalHead(provider);
@@ -580,7 +612,7 @@
      if (memory) {
          // Bare-metal X1E80100 UEFI GOP framebuffer: write-only Write-Combining mapping.
          // Gunyah EL2 maps 0xe4800000 non-cacheable, so never read from fScanout; diff against
-@@ -5297,6 +5520,33 @@ bool XnuDisplay::start(IOService *provider)
+@@ -5297,6 +5520,37 @@ bool XnuDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -590,15 +622,19 @@
 +    if (usePanel) {
 +        const auto source = preset == 1 ? acer_panel::hidpi : canvas;
 +        if (quietBoot) {
-+            // Widening the stride exposes bytes outside the GOP image. Use
-+            // aligned, write-only stores, including padding between rows.
-+            volatile uint64_t *dst = reinterpret_cast<volatile uint64_t *>(fScanout);
-+            for (size_t i = 0; i < bytes / sizeof(*dst); ++i)
-+                dst[i] = 0;
-+            acerSplashPlace(reinterpret_cast<volatile unsigned *>(fScanout), canvas.w,
-+                            source.w, source.h, 0, 0);
++            const char *mark = acerBootPicture(fScanout, canvas, source);
++            if (mark) {
++                // Widening the stride exposes bytes outside the GOP image. Use
++                // aligned, write-only stores, including padding between rows.
++                volatile uint64_t *dst = reinterpret_cast<volatile uint64_t *>(fScanout);
++                for (size_t i = 0; i < bytes / sizeof(*dst); ++i)
++                    dst[i] = 0;
++                acerSplashPlace(reinterpret_cast<volatile unsigned *>(fScanout), canvas.w,
++                                source.w, source.h, 0, 0);
++            }
 +            __asm__ volatile("dsb sy" ::: "memory");
 +            setProperty("AcerQuietBoot", kOSBooleanTrue);
++            setProperty("AcerBootPicture", mark ? mark : "drawn");
 +        }
 +        const char *error = acer_panel::activate(source, canvas.stride());
 +        char desc[64];
@@ -1740,7 +1776,7 @@
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -11492,8 +12074,49 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
+@@ -11492,8 +12074,51 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }
@@ -1767,9 +1803,11 @@
 +                    flip ? fDpuCtlLayer0Cur : 0x100002d, flip ? fDpuCtlLayer1Cur : 0x100002d, flip);
 +            if (!err && !fFrames && !fDpuFlips && fScanout && getProperty("AcerQuietBoot") &&
 +                fDpuMdp[0x4014 / 4] == acer_panel::base && fAcerViewport < acer_panel::presetCount) {
-+                const auto old = acer_panel::presets[fAcerViewport];
-+                acerSplashPlace(reinterpret_cast<volatile unsigned *>(fScanout), acer_panel::largest.w,
-+                                canvas.w, canvas.h, old.w, old.h);
++                if (acerBootPicture(fScanout, acer_panel::largest, canvas)) {
++                    const auto old = acer_panel::presets[fAcerViewport];
++                    acerSplashPlace(reinterpret_cast<volatile unsigned *>(fScanout), acer_panel::largest.w,
++                                    canvas.w, canvas.h, old.w, old.h);
++                }
 +                __asm__ volatile("dsb sy" ::: "memory");
 +            }
 +            if (!err && !defer)
