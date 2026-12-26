@@ -18,6 +18,11 @@
 #include <libkern/c++/OSString.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include "X1EGlSurface.h"
+
+struct proc;
+extern "C" struct proc *current_proc(void);
+extern "C" uint64_t proc_uniqueid(struct proc *);
 
 // IOGraphicsFamily's abstract accelerator class; kc-build fills the subclass's vtable from it (the JSON's "vtable").
 class IOAccelerator : public IOService {
@@ -47,6 +52,34 @@ class X1EAcceleratorChild : public IOService {
 	OSDeclareDefaultStructors(X1EAcceleratorChild)
 };
 
+// OpenGL windows (X1EGlSurface.h). One connection per window surface, plus the Metal driver's own.
+static IOLock *gGlLock;
+static x1e_gl::Table gGlSurfaces;
+
+namespace x1e_gl {
+Surface *make() { return static_cast<Surface *>(IOMallocZero(sizeof(Surface))); }
+void discard(Surface *s) { IOFree(s, sizeof(*s)); }
+void retain(void *buffer) { static_cast<OSObject *>(buffer)->retain(); }
+void release(void *buffer) { static_cast<OSObject *>(buffer)->release(); }
+}
+
+class X1EGlSurfaceClient : public IOUserClient {
+	OSDeclareDefaultStructors(X1EGlSurfaceClient)
+public:
+	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
+	IOReturn clientClose() override;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+	                        OSObject *target, void *reference) override;
+	void free() override;
+private:
+	void drop();
+	task_t fTask = nullptr;
+	uint64_t fOwner = 0;
+	uint32_t fSid = 0;
+	bool fClosed = false; // under gGlLock
+};
+
+OSDefineMetaClassAndStructors(X1EGlSurfaceClient, IOUserClient)
 OSDefineMetaClassAndStructors(X1EAcceleratorChild, IOService)
 OSDefineMetaClassAndStructors(XnuCpuMetalAccelerator, IOAccelerator)
 
@@ -71,6 +104,7 @@ static void publishPerfStats(IOService *svc, uint32_t utilPct, uint64_t allocByt
 bool XnuCpuMetalAccelerator::start(IOService *provider)
 {
 	if (!IOService::start(provider)) return false;
+	if (!gGlLock) gGlLock = IOLockAlloc();
 	// System Information (SPDisplaysReporter) discovers Apple Silicon GPUs via IOServiceNameMatching("sgx") and
 	// requires an "AAPL,phandle" OSData property plus "model" and "gpu-core-count" on that service. Naming this
 	// IOAccelerator "sgx" satisfies SPDisplaysReporter and aligns MTLDevice.registryID directly with the GPU node
@@ -176,7 +210,148 @@ IOReturn XnuCpuMetalAccelerator::newUserClient(task_t owningTask, void *security
 		                                        reinterpret_cast<void *>(static_cast<uintptr_t>(type)),
 		                                        handler);
 	}
+	// IOAccelCreateSurface opens type 0, or 0x20 for some surface modes.
+	if (type == 0 || type == 0x20) {
+		X1EGlSurfaceClient *client = OSTypeAlloc(X1EGlSurfaceClient);
+		if (!client) return kIOReturnNoMemory;
+		if (!client->initWithTask(owningTask, securityID, type, properties) || !client->attach(this)) {
+			client->release();
+			return kIOReturnNoResources;
+		}
+		if (!client->start(this)) {
+			client->detach(this);
+			client->release();
+			return kIOReturnNoResources;
+		}
+		*handler = client;
+		return kIOReturnSuccess;
+	}
 	return IOService::newUserClient(owningTask, securityID, type, properties, handler);
+}
+
+bool X1EGlSurfaceClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
+{
+	if (!gGlLock || !owningTask || owningTask != current_task() || !IOUserClient::initWithTask(owningTask, securityID, type, properties))
+		return false;
+	fTask = owningTask;
+	fOwner = proc_uniqueid(current_proc());
+	return true;
+}
+
+void X1EGlSurfaceClient::drop()
+{
+	if (!fTask) return;
+	IOLockLock(gGlLock);
+	fClosed = true;
+	gGlSurfaces.close(fOwner, this, fSid);
+	IOLockUnlock(gGlLock);
+}
+
+IOReturn X1EGlSurfaceClient::clientClose()
+{
+	drop();
+	terminate();
+	return kIOReturnSuccess;
+}
+
+void X1EGlSurfaceClient::free()
+{
+	drop();
+	IOUserClient::free();
+}
+
+IOReturn X1EGlSurfaceClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+                                            OSObject *, void *)
+{
+	using namespace x1e_gl;
+	// The connection can be handed to another process; the surfaces stay with the one that opened it.
+	if (!args || current_task() != fTask || proc_uniqueid(current_proc()) != fOwner) return kIOReturnNotPrivileged;
+	const uint64_t *in = args->scalarInput;
+	uint64_t *out = args->scalarOutput;
+	const uint32_t inCount = in ? args->scalarInputCount : 0, outCount = out ? args->scalarOutputCount : 0;
+	auto locked = [this](auto &&work) {
+		IOLockLock(gGlLock);
+		const IOReturn result = fClosed ? kIOReturnNotOpen : work();
+		IOLockUnlock(gGlLock);
+		return result;
+	};
+	auto reply = [args, out, outCount](uint64_t value) {
+		if (outCount) {
+			out[0] = value;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	};
+
+	switch (selector) {
+	case kGetState:
+		return reply(kStateIdle);
+	case kSetScale:
+	case kFlush:
+		return kIOReturnSuccess;
+	case kSetIdMode:
+		if (inCount < 2) return kIOReturnBadArgument;
+		return locked([&] { return gGlSurfaces.bind(fOwner, fSid, static_cast<uint32_t>(in[0]), static_cast<uint32_t>(in[1])); });
+	case kSetShape:
+	case kSetShapeBacking:
+	case kSetShapeBackingAndLength: {
+		// IOAccelDeviceRegion: UInt32 rectangle count, then the bounds as SInt16 x, y, w, h
+		int16_t bounds[4] = {};
+		if (args->structureInput && args->structureInputSize >= 4 + sizeof(bounds))
+			memcpy(bounds, static_cast<const uint8_t *>(args->structureInput) + 4, sizeof(bounds));
+		return locked([&] { return gGlSurfaces.shape(fOwner, fSid, bounds[2], bounds[3]); });
+	}
+	case kControl: {
+		if (inCount < 2) return kIOReturnBadArgument;
+		if (static_cast<uint32_t>(in[0]) != kControlGetIOSurfacePort) return reply(0);
+		if (!outCount || in[1] > 1) return kIOReturnBadArgument;
+		OSObject *buffer = nullptr;
+		IOReturn result = locked([&] {
+			buffer = static_cast<OSObject *>(gGlSurfaces.buffer(fOwner, fSid, in[1]));
+			return buffer ? kIOReturnSuccess : kIOReturnNotFound;
+		});
+		if (result != kIOReturnSuccess) return result;
+		mach_port_name_t port = 0;
+		result = IOUserClient::copyPortNameForObjectInTask(fTask, buffer, &port);
+		buffer->release();
+		if (result != kIOReturnSuccess || !port) return result ? result : kIOReturnNoResources;
+		return reply(port);
+	}
+	case kQuery:
+		if (inCount < 1 || outCount < 4) return kIOReturnBadArgument;
+		args->scalarOutputCount = 4;
+		return locked([&] {
+			gGlSurfaces.query(fOwner, static_cast<uint32_t>(in[0]), out);
+			return kIOReturnSuccess;
+		});
+	case kRegister: {
+		if (inCount < 4 || !outCount) return kIOReturnBadArgument;
+		OSObject *buffers[2] = {};
+		IOReturn result = kIOReturnSuccess;
+		for (int i = 0; i < 2; ++i)
+			if (IOUserClient::copyObjectForPortNameInTask(fTask, static_cast<mach_port_name_t>(in[1 + i]), &buffers[i]) != kIOReturnSuccess ||
+			    !buffers[i] || !buffers[i]->metaCast("IOSurfaceSendRight"))
+				result = kIOReturnBadArgument;
+		uint64_t token = 0;
+		if (result == kIOReturnSuccess)
+			result = locked([&] {
+				void *const both[2] = {buffers[0], buffers[1]};
+				return gGlSurfaces.attach(fOwner, this, static_cast<uint32_t>(in[0]), both, in[3], token);
+			});
+		if (result == kIOReturnSuccess) return reply(token);
+		for (OSObject *b : buffers)
+			if (b) b->release();
+		return result;
+	}
+	case kUnregister:
+		if (inCount < 2) return kIOReturnBadArgument;
+		return locked([&] {
+			gGlSurfaces.detach(fOwner, static_cast<uint32_t>(in[0]), in[1]);
+			return kIOReturnSuccess;
+		});
+	default:
+		return kIOReturnUnsupported;
+	}
 }
 
 void XnuCpuMetalAccelerator::perfTimerFired(OSObject *owner, IOTimerEventSource *sender)

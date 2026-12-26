@@ -54,6 +54,8 @@ clang++ -std=c++17 -pthread "$display/test_idle_refresh.cpp" -o "$out/test-idle-
 "$out/test-idle-refresh"
 clang++ -std=c++17 "$display/test_variable_refresh.cpp" -o "$out/test-variable-refresh"
 "$out/test-variable-refresh"
+clang++ -std=c++17 "$display/test_gl_surface.cpp" -o "$out/test-gl-surface"
+"$out/test-gl-surface"
 clang++ -std=c++17 "$display/test_power_meter.cpp" -o "$out/test-power-meter"
 "$out/test-power-meter"
 clang++ -std=c++17 "$display/test_power_policy.cpp" -o "$out/test-power-policy"
