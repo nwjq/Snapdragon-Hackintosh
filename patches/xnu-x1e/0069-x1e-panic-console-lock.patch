@@ -1,0 +1,37 @@
+Subject: [PATCH] x1e: a panic does not wait for the console lock
+
+A panic stops the other CPUs wherever they are. If one of them was writing to
+the console, it holds vcputc_lock for good: the panic text never appears and
+the restart that follows it never comes. Take the lock only while no panic is
+active.
+---
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1250,7 +1250,15 @@
+ 	}
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
+ 	if (gc_initialized && gc_enabled) {
+-		VCPUTC_LOCK_LOCK();
++#if defined(BCM2837)
++		/* A CPU that the panic stopped may hold the lock, and then never gives it back. */
++		const bool locked = !panic_active();
++#else
++		const bool locked = true;
++#endif
++		if (locked) {
++			VCPUTC_LOCK_LOCK();
++		}
+ 		if (gc_enabled) {
+ 			gc_hide_cursor(gc_x, gc_y);
+ 			gc_putchar(c);
+@@ -1259,7 +1267,9 @@
+ #if SCHED_HYGIENE_DEBUG
+ 		abandon_preemption_disable_measurement();
+ #endif /* SCHED_HYGIENE_DEBUG */
+-		VCPUTC_LOCK_UNLOCK();
++		if (locked) {
++			VCPUTC_LOCK_UNLOCK();
++		}
+ 	}
+ }
+ 

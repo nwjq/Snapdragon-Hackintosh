@@ -66,3 +66,4 @@
 0066-x1e-user-va-47-bit.patch
 0067-x1e-vm-pages-16k.patch
 0068-x1e-range-tlbi.patch
+0069-x1e-panic-console-lock.patch
