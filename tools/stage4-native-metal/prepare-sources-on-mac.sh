@@ -27,6 +27,8 @@
 #                        + patches/NativeMetal-x1e-large-dispatch.patch: more than 65535 threadgroups in one dispatch
 #                        + patches/NativeMetal-x1e-mip-writes.patch and patches/frontend-mip-writes.patch: compute writes into any mip
 #                          level, from sqlsec/Snapdragon-Hackintosh eb81bd3, which adapts 24d1597
+#                        + patches/NativeMetal-x1e-threadgroup-memory.patch and patches/frontend-threadgroup-memory.patch: threadgroup
+#                          memory slots of more than 4 KiB, from sqlsec/Snapdragon-Hackintosh 7cbb44b
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -82,6 +84,9 @@ if ! grep -q max_workgroup_count src/cpp/air-to-nir/src/air_to_nir_cabi.cpp; the
 fi
 if [ ! -f src/cpp/air-to-nir/include/air_to_nir/X1EMipWrite.hpp ]; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-mip-writes.patch"
+fi
+if [ ! -f src/cpp/air-to-nir/include/air_to_nir/X1EThreadgroup.hpp ]; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-threadgroup-memory.patch"
 fi
 
 if [ ! -d mesa ]; then

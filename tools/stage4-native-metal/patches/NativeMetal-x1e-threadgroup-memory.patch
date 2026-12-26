@@ -1,0 +1,334 @@
+diff --git b/cpp/air-to-nir/include/air_to_nir/X1EThreadgroup.hpp b/cpp/air-to-nir/include/air_to_nir/X1EThreadgroup.hpp
+new file mode 100644
+index 0000000..ace3f8d
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/X1EThreadgroup.hpp
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++
++namespace x1e_tg {
++constexpr uint32_t slots = 31;
++constexpr uint32_t limit = 32768;
++constexpr uint32_t stride = 4096;
++
++struct Layout {
++    uint32_t mask;
++    uint32_t bytes[slots];
++};
++struct Key {
++    Layout layout;
++    uint32_t dims[3], globalMask;
++};
++static_assert(sizeof(Key) == (slots + 5) * sizeof(uint32_t), "cache key must not contain padding");
++
++enum class Plan { Original, Exact, Invalid };
++
++// Inspect only active slots. Encoder lengths have already been rounded to 16 B.
++inline Plan plan(const uint32_t *indices, uint32_t count, const uint64_t *lengths,
++                 uint32_t shared, Layout &out, uint32_t &sum) {
++    out = {};
++    sum = 0;
++    if (count < 2) return Plan::Original;
++    if (!indices || !lengths || count > slots) return Plan::Invalid;
++    bool exact = false;
++    for (uint32_t i = 0; i < count; ++i) {
++        const auto index = indices[i];
++        if (index >= slots || (out.mask & (1u << index))) return Plan::Invalid;
++        const uint64_t bytes = lengths[index];
++        if ((bytes & 15u) || bytes > limit - sum) return Plan::Invalid;
++        out.mask |= 1u << index;
++        out.bytes[index] = static_cast<uint32_t>(bytes);
++        sum += out.bytes[index];
++        if (i + 1 < count ? bytes > stride : shared + bytes > limit) exact = true;
++    }
++    return exact ? Plan::Exact : Plan::Original;
++}
++
++// Patch NIR constants in declaration order. Lookup uses Metal argument indices,
++// including sparse indices and function-constant specializations.
++inline bool pack(const Layout &layout, uint64_t alignedStatic, const uint32_t *indices,
++                 uint32_t count, uint32_t *offsets, uint32_t &total) {
++    if (!indices || !offsets || count < 2 || count > slots ||
++        alignedStatic > limit || (alignedStatic & 15u)) return false;
++    uint32_t remaining = layout.mask;
++    uint32_t cursor = static_cast<uint32_t>(alignedStatic);
++    for (uint32_t i = 0; i < count; ++i) {
++        const auto index = indices[i];
++        if (index >= slots || !(remaining & (1u << index))) return false;
++        remaining &= ~(1u << index);
++        const uint32_t bytes = layout.bytes[index];
++        if ((bytes & 15u) || bytes > limit - cursor) return false;
++        offsets[i] = cursor;
++        cursor += bytes;
++    }
++    if (remaining) return false;
++    total = cursor;
++    return true;
++}
++
++// The Metal frontend calls nm_air_compile synchronously, so a thread-local request
++// reaches the compiler. The inline function gives both objects one slot.
++// Only the layout participates in cache identity. Never persist the request.
++struct Request {
++    Layout layout;
++    bool applied;
++};
++inline Request *&current() {
++    static thread_local Request *slot = nullptr;
++    return slot;
++}
++struct Scope {
++    Request *saved;
++    explicit Scope(Request &request) : saved(current()) { current() = &request; }
++    ~Scope() { current() = saved; }
++    Scope(const Scope &) = delete;
++    Scope &operator=(const Scope &) = delete;
++};
++} // namespace x1e_tg
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index f761c4e..3789d9c 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir_internal.hpp"
+ #include "air_to_nir/X1EMipWrite.hpp"
++#include "air_to_nir/X1EThreadgroup.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -651,6 +652,7 @@ private:
+     x1e_mip::Layout mipWrites_{};
+     uint8_t mipOrder_[x1e_mip::textures]{};
+     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
++    std::vector<uint32_t> dyn_tg_indices_;
+     nir_builder b_{};
+     LoweredReflectionMeta meta_;
+     NmAirStatus status_ = NM_AIR_OK;
+@@ -1103,6 +1105,20 @@ private:
+         const uint64_t raw_shared = static_cast<uint64_t>(b_.shader->info.shared_size);
+         const uint64_t static_shared = (raw_shared + 15ULL) & ~15ULL;
+         const uint64_t dyn_count = static_cast<uint64_t>(dyn_tg_base_lcs_.size());
++        // A dispatch whose lengths do not fit the fixed 4 KiB stride recompiles with exact offsets.
++        if (auto *request = x1e_tg::current(); request && entry_.stage == AirStage::Compute) {
++            uint32_t offsets[x1e_tg::slots]{}, total = 0;
++            if (dyn_count > x1e_tg::slots || dyn_tg_indices_.size() != dyn_count ||
++                !x1e_tg::pack(request->layout, static_shared, dyn_tg_indices_.data(),
++                              static_cast<uint32_t>(dyn_count), offsets, total)) {
++                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "invalid dynamic threadgroup layout");
++            }
++            for (size_t i = 0; i < dyn_count; ++i)
++                dyn_tg_base_lcs_[i]->value[0].u32 = offsets[i];
++            b_.shader->info.shared_size = total;
++            request->applied = true;
++            return true;
++        }
+         const uint64_t extra_bytes = (dyn_count - 1ULL) * 4096ULL;
+         if (static_shared > 32768ULL || extra_bytes > 32768ULL || static_shared + extra_bytes > 32768ULL) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+@@ -1761,6 +1777,7 @@ private:
+                         nir_builder_instr_insert(&b_, &base_lc->instr);
+                         av.ptr.dyn_shared_base = &base_lc->def;
+                         dyn_tg_base_lcs_.push_back(base_lc);
++                        dyn_tg_indices_.push_back(arg.location_index);
+                     }
+                     meta_.uses_shared_mem = true;
+                     record_binding(NM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index e12feed..6e2f8ac 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -7,6 +7,7 @@
+ #include "air_to_nir/mtlb_parser.hpp"
+ #include "cleanroom_sibling_mtlb_fixture.hpp"
+ 
++#include "air_to_nir/X1EMipWrite.hpp"
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -6894,6 +6895,107 @@ bool test_v24_mtlb_v22_without_mdsz() {
+     return true;
+ }
+ 
++#ifdef NM_AIR_HAS_MESA
++static bool test_compute_mip_write_tables(ir3_compiler *ir3) {
++    x1e_mip::Layout layout{};
++    if (layout.append(128, 232, 16) || layout.append(0, 232, 17) || layout.append(0, 0, 16)) return false;
++    for (uint32_t i = 0; i < 128; ++i) {
++        const auto start = i < 3 ? 232u - i * 16u : 1280u + (i - 3) * 16u;
++        if (!layout.append(i, start, 16) || layout.end() != (i < 3 ? 248u : start + 16u)) return false;
++        if (layout.append(i, x1e_mip::slot(i + 1), 16)) return false;
++    }
++    auto reordered = layout;
++    std::swap(reordered.base[0], reordered.base[1]);
++    if (reordered.matches(layout) || !layout.matches(layout)) return false;
++
++    ModBuilder mb;
++    const auto tv = mb.t_void(), ti = mb.t_int(32), ti2 = mb.t_vec(ti, 2), tf4 = mb.t_vec(mb.t_float(), 4);
++    const auto tp = mb.t_ptr(mb.t_opaque("metal.texture2d"), 1);
++    const auto fn = mb.add_func("mip_writes", mb.t_fn(tv, {tp, tp, tp, ti}), false);
++    const auto store = mb.add_func("air.write_texture_2d.v4f32", mb.t_fn(tv, {tp, ti2, tf4, ti}), true);
++    const auto coord = mb.add_const_null(ti2), color = mb.add_const_null(tf4);
++    const auto zero = mb.add_const_int(ti, 0), one = mb.add_const_int(ti, 1);
++    mb.begin_func_body(fn, 1);
++    const auto &args = mb.mod.functions[fn].arg_value_ids;
++    auto write = [&](unsigned arg, uint32_t lod) {
++        AirInst call{};
++        call.kind = InstKind::Call;
++        call.type_id = tv;
++        call.callee_val_id = mb.mod.functions[store].value_id;
++        call.operands = {args[arg], coord, color, lod};
++        mb.emit(fn, 0, call, false);
++    };
++    write(0, zero); // ordinary LOD 0 needs no table
++    write(2, args[3]);
++    write(1, one);
++    write(2, one); // reuse the first table
++    AirInst ret{};
++    ret.kind = InstKind::Ret;
++    ret.type_id = tv;
++    mb.emit(fn, 0, ret, false);
++
++    AirEntryPointMeta ep{};
++    ep.stage = AirStage::Compute;
++    ep.func_val_id = mb.mod.functions[fn].value_id;
++    ep.func_name = "mip_writes";
++    const uint32_t indices[] = {0, 3, 67};
++    for (uint32_t i = 0; i < 3; ++i) {
++        AirArgMeta t{};
++        t.arg_index = i;
++        t.kind = AirArgKind::Texture;
++        t.location_index = indices[i];
++        t.has_location_index = true;
++        t.tex_dim = 2;
++        t.access = NM_AIR_ACCESS_WRITE;
++        ep.inputs.push_back(t);
++    }
++    ep.inputs.push_back(make_sys_arg(3, AirArgKind::ThreadPosInGrid));
++    for (bool tier2 : {false, true}) {
++        LoweringOptions opts{};
++        opts.bindless = true;
++        opts.tier2_argbuf = tier2;
++        auto res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        unsigned tables = 0;
++        for (const auto &b : res.meta.bindings) {
++            if (b.kind != x1e_mip::binding) continue;
++            if (b.metal_index != (tables ? 3u : 67u) || b.desc_slot != (tables ? 216u : 232u) ||
++                b.buffer_size != 16u || b.desc_set != 0u || b.access != NM_AIR_ACCESS_WRITE) {
++                std::fprintf(stderr, "[FAIL] unexpected compute mip table %u\n", tables);
++                return false;
++            }
++            ++tables;
++        }
++        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || tables != 2u) {
++            std::fprintf(stderr, "[FAIL] compute mip write tables: %u tables, %s\n", tables, res.error_detail.c_str());
++            return false;
++        }
++        std::printf("[PASS] compute mip write tables: Tier %d, LOD 0, dynamic/repeated stores (ir3=%zuB)\n",
++                    tier2 ? 2 : 1, res.ir3_bytes.size());
++    }
++    LoweringOptions opts{};
++    opts.bindless = true;
++    auto compile = [&] { return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts); };
++    ep.inputs[2].location_index = 128;
++    if (compile().status == NM_AIR_OK) {
++        std::fprintf(stderr, "[FAIL] mip write accepted out-of-range texture\n");
++        return false;
++    }
++    ep.inputs[2].location_index = 67;
++    ep.stage = AirStage::Fragment;
++    ep.inputs[3].kind = AirArgKind::FragmentInput;
++    ep.inputs[3].interp = AirInterpMode::Flat;
++    ep.inputs[3].stage_io_tag = "user(lod)";
++    opts.fs_desc_set_1 = true;
++    const auto fs = compile();
++    if (fs.status != NM_AIR_OK || fs.ir3_bytes.empty()) return false;
++    for (const auto &b : fs.meta.bindings) {
++        if (b.kind == x1e_mip::binding) return false;
++    }
++    std::printf("[PASS] mip write bounds and unchanged fragment reflection\n");
++    return true;
++}
++#endif
++
+ int main() {
+ #ifndef NM_AIR_HAS_MESA
+     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
+@@ -7216,6 +7318,7 @@ int main() {
+         }
+     }
+ 
++    if (!test_compute_mip_write_tables(ir3)) ++failures;
+     if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
+     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
+     if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
+diff --git b/cpp/air-to-nir/tests/threadgroup_layout.cpp b/cpp/air-to-nir/tests/threadgroup_layout.cpp
+new file mode 100644
+index 0000000..d40ded4
+--- /dev/null
++++ b/cpp/air-to-nir/tests/threadgroup_layout.cpp
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: MIT
++// C++17 host regression, no Metal device required (from 7cbb44b):
++// clang++ -std=c++17 -Icpp/air-to-nir/include cpp/air-to-nir/tests/threadgroup_layout.cpp
++#include "air_to_nir/X1EThreadgroup.hpp"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <initializer_list>
++#include <thread>
++
++int main() {
++    using namespace x1e_tg;
++    const uint32_t ids[] = {7, 2, 30};
++    uint64_t lengths[slots]{};
++    lengths[0] = UINT64_MAX; // stale, unreflected
++    Layout a{}, b{};
++    uint32_t sum = 0, total = 0, offsets[slots]{};
++    lengths[7] = 4096;
++    lengths[2] = 16;
++    lengths[30] = 8192;
++    assert(plan(ids, 1, lengths, 0, a, sum) == Plan::Original);
++    assert(plan(ids, 3, lengths, 8192, a, sum) == Plan::Original);
++    lengths[7] = 6144;
++    assert(plan(ids, 3, lengths, 8192, a, sum) == Plan::Exact && sum == 14352);
++    assert(pack(a, 32, ids, 3, offsets, total) && total == sum + 32);
++    assert(offsets[0] == 32 && offsets[1] == 6176 && offsets[2] == 6192);
++    lengths[7] = 5120;
++    lengths[2] = 1040;
++    assert(plan(ids, 3, lengths, 8192, b, sum) == Plan::Exact && sum == 14352);
++    assert(std::memcmp(&a, &b, sizeof(a)) != 0);
++    assert(pack(b, 32, ids, 3, offsets, total) && offsets[1] == 5152);
++    const uint32_t duplicate[] = {7, 7};
++    const uint32_t missing[] = {7, 31};
++    assert(!pack(a, 32, duplicate, 2, offsets, total));
++    assert(!pack(a, 32, missing, 2, offsets, total));
++    assert(!pack(a, 32, ids, 2, offsets, total));
++    assert(!pack(a, 32768, ids, 3, offsets, total));
++    assert(plan(duplicate, 2, lengths, 0, b, sum) == Plan::Invalid);
++    assert(plan(missing, 2, lengths, 0, b, sum) == Plan::Invalid);
++    lengths[7] = 16;
++    lengths[2] = 32752;
++    assert(plan(ids, 2, lengths, 4096, b, sum) == Plan::Exact);
++    assert(pack(b, 0, ids, 2, offsets, total) && total == 32768);
++    assert(!pack(b, 16, ids, 2, offsets, total));
++    for (uint64_t bad : {uint64_t(32768), uint64_t(17), uint64_t(UINT64_MAX)}) {
++        lengths[2] = bad;
++        assert(plan(ids, 2, lengths, 4096, b, sum) == Plan::Invalid);
++    }
++
++    assert(!current());
++    Request first{a, false}, nested{};
++    {
++        Scope outer(first);
++        assert(current() == &first);
++        { Scope inner(nested); assert(current() == &nested); }
++        assert(current() == &first);
++        std::thread other([] { assert(!current()); });
++        other.join();
++    }
++    assert(!current());
++    std::puts("PASS dynamic threadgroup selection, exact offsets, limits and request isolation");
++}
