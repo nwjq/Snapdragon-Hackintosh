@@ -49,6 +49,18 @@ struct AudioPeriods {
     }
 };
 
+// The amplifiers take close to a watt even for digital silence, and a muted page streams that for as long as it is
+// open. They go off after two seconds of it. A period is handed over four ahead of its time, which is long enough to
+// have them up again before the first sound is due.
+struct AudioQuiet {
+    static constexpr uint32_t kPeriods = 200;
+    uint32_t run = kPeriods;                    // silent periods in a row
+
+    void start() { run = kPeriods; }            // a stream that opens with silence leaves them off
+    void note(bool sound) { run = sound ? 0 : run < kPeriods ? run + 1 : kPeriods; }
+    bool ampsWanted() const { return run < kPeriods; }
+};
+
 // Follows how far a stream is ahead of the host clock, in frames. An answer can be handled late, never early, so the
 // largest lead of a window is the true one. A starved DSP, or a clock that runs off, moves it for good.
 struct AudioLead {

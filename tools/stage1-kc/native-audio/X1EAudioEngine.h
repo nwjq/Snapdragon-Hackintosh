@@ -367,6 +367,7 @@ struct EngineState {
     uint32_t ampDiag[4] = {}; // packed (otp<<24)|(err0<<16)|(err1<<8)|paStatus0
     uint8_t  ampOtpId[4] = {};
     bool     speakersActive = false;
+    uint32_t ampStarts = 0, ampStartMs = 0;     // times they were switched on, and the longest it took
     thread_call_t doutWatchdog = nullptr;
     int32_t doutState = 0;
     uint64_t doutProgressMs = 0;
@@ -390,6 +391,7 @@ struct EngineState {
     int64_t playSlack = INT32_MAX;      // least frames the plug-in had written past a period when it was taken
     uint32_t playDelayUs = 0, capDelayUs = 0;
     AudioPeriods<kSlots> playback;
+    AudioQuiet quiet;
     AudioPeriods<kSlots> capture;
     AudioProbes probes;
     uint32_t periodErrors = 0;
@@ -1072,6 +1074,7 @@ static void setSwrPortsForPlayback(SwrMaster &swr, bool enable)
 static void enableSpeakersHardware()
 {
     if (gEng.speakersActive) return;
+    const uint64_t start = nowMs();
     // 1. Activate Master + Slave SoundWire ports atomically via Broadcast Bank Switch (PDM stream now live)
     setSwrPortsForPlayback(gEng.swr0, true);
     setSwrPortsForPlayback(gEng.swr2, true);
@@ -1095,6 +1098,9 @@ static void enableSpeakersHardware()
     }
     IOSleep(5);
     gEng.speakersActive = true;
+    const uint32_t took = (uint32_t)(nowMs() - start);
+    if (took > gEng.ampStartMs) gEng.ampStartMs = took;
+    ++gEng.ampStarts;
     sampleAmplifiers();
 }
 
@@ -1443,6 +1449,7 @@ static bool submitPlayPeriod(uint64_t n)
     gEng.playFrame += kPeriodFrames;
     if (nonzero)
         __atomic_add_fetch(&gEng.nonzeroPeriods, 1u, __ATOMIC_RELAXED);
+    gEng.quiet.note(nonzero);
     gEng.writeSent = gEng.writeSent + 1u;
     gEng.playback.submit((uint32_t)n);
     return true;
@@ -1467,6 +1474,10 @@ static void fillPeriods()
         return;
     while (gEng.spkRunning && gEng.playback.count < kInFlight && submitPlayPeriod(gEng.playNext))
         ++gEng.playNext;
+    if (gEng.spkRunning) { // with the queue full, there is time to wait for them; both return at once if they are so
+        if (gEng.quiet.ampsWanted()) enableSpeakersHardware();
+        else disableSpeakersHardware();
+    }
     while (gEng.micRunning && gEng.capture.count < kInFlight && submitCapPeriod(gEng.capAsked))
         ++gEng.capAsked;
 }
@@ -1480,10 +1491,10 @@ static void startOutputPath()
     gEng.playFrame = framesNow();
     gEng.playLead.start();
     gEng.playback = {};
+    gEng.quiet.start();
     gEng.spkRunning = 1u;
     if (gEng.ctl) __atomic_or_fetch(&gEng.ctl->state, X1EAudioOutputRunning, __ATOMIC_ACQ_REL);
     fillPeriods();
-    enableSpeakersHardware();
 }
 
 static void stopOutputPath()
@@ -1998,7 +2009,7 @@ static inline void formatStatus(char *buf, size_t cap)
         "mh=0x%x gs=0x%x spk(ok=%u,run=%u,wr=%u/%u) mic(ok=%u,run=%u,rd=%u/%u,pk=%d,mn=%d,nz=%u) "
         "gpr(rx=%u,op=0x%x,st=0x%x) hal=%u dout=%d periodErr=%u pcmNZ=%u doutFail=%u/0x%x/0x%x/0x%x "
         "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x idleWaits=%u "
-        "park=%u/%u/%u ms=%u/%u sides=%s/%s resets=%u/%u linkErr=%u/%u",
+        "ampOn=%u/%ums park=%u/%u/%u ms=%u/%u sides=%s/%s resets=%u/%u linkErr=%u/%u",
         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
@@ -2019,7 +2030,7 @@ static inline void formatStatus(char *buf, size_t cap)
         __atomic_load_n(&gEng.ampState[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[3], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
         __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gEng.idleWaits, __ATOMIC_RELAXED), gPm.entries, gPm.exits, gPm.errors, gPm.offMs, gPm.onMs,
+        __atomic_load_n(&gEng.idleWaits, __ATOMIC_RELAXED), gEng.ampStarts, gEng.ampStartMs, gPm.entries, gPm.exits, gPm.errors, gPm.offMs, gPm.onMs,
         gEng.sidesUp & 1u ? "up" : "DOWN", gEng.sidesUp & 2u ? "up" : "DOWN", gEng.sideResets[0], gEng.sideResets[1],
         gEng.linkErrors[0], gEng.linkErrors[1]);
 }

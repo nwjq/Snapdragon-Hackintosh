@@ -91,8 +91,30 @@ static void checkLead()
     assert(!lead.settled() && lead.resyncs == 2);
 }
 
+static void checkQuiet()
+{
+    AudioQuiet quiet;
+    quiet.start();
+    assert(!quiet.ampsWanted());
+    quiet.note(false);
+    assert(!quiet.ampsWanted());                // silence from the start
+    quiet.note(true);
+    assert(quiet.ampsWanted());                 // on with the first sound
+    for (uint32_t i = 1; i < AudioQuiet::kPeriods; ++i) {
+        quiet.note(false);
+        assert(quiet.ampsWanted());             // through a short pause
+    }
+    quiet.note(false);
+    assert(!quiet.ampsWanted());
+    for (uint32_t i = 0; i < 1000; ++i) quiet.note(false);
+    assert(!quiet.ampsWanted());
+    quiet.note(true);
+    assert(quiet.ampsWanted());
+}
+
 int main()
 {
+    checkQuiet();
     checkDout();
     checkLead();
     AudioProbes probes;
