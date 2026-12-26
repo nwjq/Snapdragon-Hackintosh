@@ -10,8 +10,11 @@
 #                        + patches/NativeMetal-x1e-upstream-1224.patch: fixes of pull requests 81, 92, 98, 102 and 105
 #                          (unbound color attachments, integer vertex formats, indirect argument buffers). Its
 #                          frontend half is patches/frontend-upstream-1224.patch
-#                          patches/frontend-upstream-1226.patch, also applied by build-bundle-on-mac.sh, is pull request 118
-#                          (Tinnci): waiting for a command buffer no longer commits it
+#                        + patches/NativeMetal-x1e-upstream-1226.patch: depth and stencil textures with several mip levels
+#                          and separate depth and stencil attachments, from pull request 84 (breezeczz) as split out in
+#                          sqlsec/Snapdragon-Hackintosh pull request 106 (xiexinhua2006). Its frontend half is in
+#                          patches/frontend-upstream-1226.patch, which also holds pull request 118 (Tinnci): waiting for a
+#                          command buffer no longer commits it
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -30,7 +33,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-smooth.patch,NativeMetal-x1e-upstream-1224.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-x1e-spill.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-smooth.patch,NativeMetal-x1e-upstream-1224.patch,NativeMetal-x1e-upstream-1226.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-x1e-spill.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -49,6 +52,9 @@ if ! grep -q nm_v2_device_frame_hold src/objc/NativeAdrenoMetalV2/NativeMetalV2F
 fi
 if ! grep -q NM_VTX_DST_REGID_FLOAT_CONVERT src/schema/include/native_metal/command_batch.h; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-upstream-1224.patch"
+fi
+if ! grep -q nm_v2_compute_tiled63_mip_layout src/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-upstream-1226.patch"
 fi
 
 if [ ! -d mesa ]; then
@@ -84,5 +90,5 @@ if [ ! -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a ]; then
     src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
     src/util/libmesa_util.a src/util/libmesa_util_simd.a
 fi
-echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + smooth + upstream-1224, Mesa 85fda3b + ir3 and spill fixes"
+echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + smooth + upstream-1224 + upstream-1226, Mesa 85fda3b + ir3 and spill fixes"
 REMOTE_EOF
