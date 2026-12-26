@@ -18,6 +18,9 @@
 #                        + patches/NativeMetal-x1e-surface-sync.patch: names the IOSurface behind an imported buffer to the
 #                          kernel, which then makes CPU readers wait for the GPU. Called from
 #                          patches/frontend-surface-sync.patch
+#                        + patches/NativeMetal-x1e-compiler-fixes.patch: shader compiler fixes of upstream after f884d7e: 0f69533 119cfa7
+#                          2c77683 728595e 80ef94b bd92010 c9c823b e82098e and pull request 103 (float atomics). Long function names
+#                          change the C interface, so patches/frontend-compiler-fixes.patch goes with it
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -61,6 +64,9 @@ if ! grep -q nm_v2_compute_tiled63_mip_layout src/objc/NativeAdrenoMetalV2/Nativ
 fi
 if ! grep -q nm_v2_resource_bind_surface src/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-surface-sync.patch"
+fi
+if ! grep -q ConstInlineAsm src/cpp/air-to-nir/include/air_to_nir/air_module.hpp; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-compiler-fixes.patch"
 fi
 
 if [ ! -d mesa ]; then

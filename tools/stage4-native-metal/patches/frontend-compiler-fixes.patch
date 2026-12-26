@@ -1,0 +1,15 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+index d2f5ce6..cd64bd4 100644
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -10886,8 +10886,8 @@ static BOOL nm_v2_mtlb_fn_type(MTLFunctionType fnType, uint8_t *outType) {
+     uint8_t mtype = 0u;
+     if (!nm_v2_mtlb_fn_type(fnType, &mtype)) return nil;
+     const char *nameUtf8 = (fnName.length > 0u) ? fnName.UTF8String : "__main";
+-    const size_t nameLen = strnlen(nameUtf8, 4096u);
+-    if (nameLen == 0u || nameLen >= 4096u) return nil;
++    const size_t nameLen = strnlen(nameUtf8, 65535u);
++    if (nameLen == 0u || nameLen >= 65535u) return nil;
+ 
+     auto pushLe16 = [](std::vector<uint8_t> &v, uint16_t x) {
+         v.push_back((uint8_t)(x & 0xFFu));
