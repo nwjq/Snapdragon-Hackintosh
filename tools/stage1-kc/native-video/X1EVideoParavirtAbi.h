@@ -29,6 +29,7 @@
 #define X1E_VTPV_HOST_SEL_VPU_DEC_DRAIN  12u /* in[2]: slotId, keepAlive (0/1) */
 #define X1E_VTPV_HOST_SEL_VPU_DEC_CLOSE  13u /* in[1]: slotId */
 #define X1E_VTPV_HOST_SEL_VPU_DEC_ARM    14u /* in[2]: surfaceId or 0, slotId; out[1]: raw index */
+#define X1E_VTPV_HOST_SEL_DROP_VIEWS     15u /* in[1]: clientId; unmaps its pictures, after a session ended */
 
 #define X1E_VTPV_MAX_SIDEBAND_SURFACES  5u
 #define X1E_VTPV_HOST_RX_QUEUE_BYTES    (4u * 1024u * 1024u)

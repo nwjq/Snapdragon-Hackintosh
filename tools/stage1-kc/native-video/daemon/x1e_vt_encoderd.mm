@@ -497,6 +497,8 @@ public:
     uint32_t pbPoolW = 0;
     uint32_t pbPoolH = 0;
     OSType   pbPoolFmt = 0;
+    uint64_t copyNs = 0, convertNs = 0;
+    uint32_t pictures = 0;
 
     CVPixelBufferRef allocPooledPixelBufferLocked(uint32_t w, uint32_t h, OSType fmt) {
         if (!pbPool || pbPoolW != w || pbPoolH != h || pbPoolFmt != fmt) {
@@ -602,6 +604,13 @@ public:
         if (kr != KERN_SUCCESS || outCnt < 1) return false;
         outSlot = uint32_t(out[0]);
         return true;
+    }
+
+    /* The kernel keeps an app's pictures mapped for the next frames. */
+    void dropViews(uint32_t clientId) {
+        if (!conn) return;
+        uint64_t in[1] = {clientId};
+        IOConnectCallScalarMethod(conn, X1E_VTPV_HOST_SEL_DROP_VIEWS, in, 1, nullptr, nullptr);
     }
 
     void vpuClose(uint32_t slot) {
@@ -766,6 +775,7 @@ public:
         uint64_t in[2] = {clientId, surfaceId};
         X1EVtSurfaceInfo info = {};
         size_t outSz = sizeof(info);
+        const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         kern_return_t kr = IOConnectCallMethod(
             conn, X1E_VTPV_HOST_SEL_READ_SURFACE,
             in, 2, nullptr, 0, nullptr, nullptr, &info, &outSz);
@@ -775,6 +785,7 @@ public:
             return nullptr;
         }
         if (outSrcFmt) *outSrcFmt = info.pixel_format;
+        const uint64_t copied = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
         const uint32_t w = targetW ? targetW : info.width;
         const uint32_t h = targetH ? targetH : info.height;
@@ -876,6 +887,13 @@ public:
         if (!ok) {
             CVPixelBufferRelease(pb);
             return nullptr;
+        }
+        copyNs += copied - began;
+        convertNs += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - copied;
+        if (++pictures == 600u) {
+            logMsg("pictures in: copy %.2f ms, conversion %.2f ms on average of %u", copyNs / 1e6 / pictures,
+                   convertNs / 1e6 / pictures, pictures);
+            copyNs = convertNs = pictures = 0;
         }
         return pb;
     }
@@ -2125,6 +2143,7 @@ public:
         (void)wasHw;
         if (hadAny) {
             dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            gBridge.dropViews(clientId);
             uint64_t outSnap = 0;
             double avgEnc = 0.0;
             double avgSz = 0.0;
@@ -3037,7 +3056,10 @@ static void handleGuestPacket(const X1EVtHostPacketHeader *hdr, const uint8_t *p
             }
         }
         if (doomed) doomed->stopSession();
-        if (doomedDec) doomedDec->stopSession();
+        if (doomedDec) {
+            doomedDec->stopSession();
+            gBridge.dropViews(hdr->client_id);
+        }
         return;
     }
 
@@ -3204,7 +3226,10 @@ static void handleGuestPacket(const X1EVtHostPacketHeader *hdr, const uint8_t *p
                 gDecSessions.erase(it);
             }
         }
-        if (doomed) doomed->stopSession();
+        if (doomed) {
+            doomed->stopSession();
+            gBridge.dropViews(hdr->client_id);
+        }
         return;
     }
 
