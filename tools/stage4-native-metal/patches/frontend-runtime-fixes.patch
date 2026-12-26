@@ -1,0 +1,353 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+index cd64bd4..d845c88 100644
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -2613,6 +2613,9 @@ - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
+                                           strideBytes:(uint32_t)bpr
+                                       wantGpuReadOnly:(BOOL)wantGpuReadOnly
+                                                 outRc:(int32_t *)outRc;
++- (BOOL)_hasLiveReadOnlyIoSurfaceRootAt:(uint64_t)pageAlignedBase
++                                  bytes:(uint64_t)totalPinBytes
++                            iosurfaceId:(uint32_t)iosurfaceId;
+ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root;
+ - (NMV2IoSurfaceShadowRoot *)_acquireShadowRootForDevice:(id<MTLDevice>)device
+                                                iosurface:(IOSurfaceRef)iosurface
+@@ -5270,6 +5273,25 @@ - (void)_reclaimGpuMemoryForAllocFailure {
+     }
+ }
+ 
++// The kernel refuses a read-write mapping of pages that are still mapped read-only in this VM.
++- (BOOL)_hasLiveReadOnlyIoSurfaceRootAt:(uint64_t)pageAlignedBase
++                                  bytes:(uint64_t)totalPinBytes
++                            iosurfaceId:(uint32_t)iosurfaceId {
++    const uint64_t reqEnd = pageAlignedBase + totalPinBytes;
++    BOOL found = NO;
++    [_ioSurfaceRootCond lock];
++    for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
++        if (!r || (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateImporting)) continue;
++        const BOOL overlaps = (r->_pageAlignedBase < reqEnd && pageAlignedBase < r->_pageAlignedBase + r->_totalPinBytes) ||
++                              (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
++        if (overlaps && (r->_gpuAccessMask & 2u) == 0u) {
++            found = YES;
++            break;
++        }
++    }
++    [_ioSurfaceRootCond unlock];
++    return found;
++}
+ - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
+                                             iosurface:(IOSurfaceRef)iosurface
+                                       pageAlignedBase:(uint64_t)pageAlignedBase
+@@ -7621,7 +7643,12 @@ - (BOOL)_ensureTier2HeapsLocked {
+             !_tier2TexHeap.cpu_ptr) {
+             return NO;
+         }
+-        memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
++        // Slot 0 (nil / clamped handles) and unused slots hold a legal null descriptor, not FMT6_NONE.
++        uint32_t nullTex[16]{};
++        (void)nm_a740_pack_null_texture_descriptor(nullTex);
++        for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
++            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
++        }
+         _tier2TexNextSlot = 1u;
+         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+@@ -7633,7 +7660,12 @@ - (BOOL)_ensureTier2HeapsLocked {
+             !_tier2SmpHeap.cpu_ptr) {
+             return NO;
+         }
+-        memset(_tier2SmpHeap.cpu_ptr, 0, (size_t)smpBytes);
++        uint32_t nullSmp[16]{};
++        const NmA740SamplerDescParams nullSmpParams{};
++        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
++        for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
++            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
++        }
+         _tier2SmpNextSlot = 1u;
+         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+@@ -7665,7 +7697,11 @@ - (void)_freeTier2TexSlot:(uint32_t)slot {
+     if (slot == 0u) return;
+     NMV2_LOCK_RAW(_tier2HeapLock) {
+         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && slot < 65536u) {
+-            memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
++            uint32_t nullTex[16]{};
++            (void)nm_a740_pack_null_texture_descriptor(nullTex);
++            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
++            nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                            _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+             _tier2TexFreeSlots.push_back(slot);
+         }
+     }
+@@ -7694,7 +7730,12 @@ - (void)_freeTier2SmpSlot:(uint32_t)slot {
+     if (slot == 0u) return;
+     NMV2_LOCK_RAW(_tier2HeapLock) {
+         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && slot < 4096u) {
+-            memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
++            uint32_t nullSmp[16]{};
++            const NmA740SamplerDescParams nullSmpParams{};
++            (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
++            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
++            nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
++                                            _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+             _tier2SmpFreeSlots.push_back(slot);
+         }
+     }
+@@ -12209,9 +12250,8 @@ - (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? _iosurfaceShadow
+ - (uint64_t)gpuAddress {
+     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+ }
+-- (uint64_t)gpuHandle {
+-    NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+-}
++// The Tier-2 handle is the heap slot, as for samplers. A GPU VA here is used as a descriptor index.
++- (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
+ - (MTLResourceID)gpuResourceID {
+     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
+     if (slot == 0u) {
+@@ -15188,9 +15228,11 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+             NM_V2_NOTE_UNSUPPORTED("foreign preloaded library ignored");
+             continue;
+         }
+-        NSMutableArray *libFns = [[NSMutableArray alloc] initWithCapacity:lib->_functions.count];
+-        for (NSString *name in [lib->_functions.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+-            if (NMV2Function *fn = lib->_functions[name]) [libFns addObject:fn];
++        NSMutableArray *libFns = [[NSMutableArray alloc] init];
++        @synchronized(lib->_functions) {
++            for (NSString *name in [lib->_functions.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
++                if (NMV2Function *fn = lib->_functions[name]) [libFns addObject:fn];
++            }
+         }
+         [lists addObject:libFns];
+     }
+@@ -18116,7 +18158,10 @@ - (void)_storeCachedSpecializedFunction:(NMV2Function *)fn forKey:(NSString *)ca
+ - (id<MTLDevice>)device { return _device; }
+ - (MTLLibraryType)type { return _libraryType; }
+ - (NSString *)installName { return _installName; }
+-- (NSArray<NSString *> *)functionNames { return _functions.allKeys ?: @[]; }
++// newFunctionWithName: adds to _functions on demand, so every access after construction locks it.
++- (NSArray<NSString *> *)functionNames {
++    @synchronized(_functions) { return [_functions.allKeys copy] ?: @[]; }
++}
+ - (NSArray<NSString *> *)externFunctionNames { return @[]; }
+ - (NSData *)bitcodeData { return _metallibData; }
+ - (BOOL)shaderValidationEnabled { return _shaderValidationEnabled; }
+@@ -18141,7 +18186,8 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
+     // Contract 7 strict honesty: NEVER fabricate dummy functions (#179.4).
+     if (!functionName) return nil;
+-    NMV2Function *proto = _functions[functionName];
++    NMV2Function *proto = nil;
++    @synchronized(_functions) { proto = _functions[functionName]; }
+     if (!proto && _appleLibrary && [_appleLibrary respondsToSelector:@selector(newFunctionWithName:)]) {
+         id appleFn = ((id (*)(id, SEL, NSString *))objc_msgSend)(_appleLibrary, @selector(newFunctionWithName:), functionName);
+         if (appleFn && [_device respondsToSelector:sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:")]) {
+@@ -18149,8 +18195,13 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
+                 _device, sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:"),
+                 appleFn, (MTLFunctionType)0, "NMV2Library.newFunctionWithName:");
+             if ([wrapped isKindOfClass:[NMV2Function class]]) {
+-                proto = (NMV2Function *)wrapped;
+-                _functions[functionName] = proto;
++                @synchronized(_functions) {
++                    proto = _functions[functionName];
++                    if (!proto) {
++                        proto = (NMV2Function *)wrapped;
++                        _functions[functionName] = proto;
++                    }
++                }
+             }
+         }
+     }
+@@ -18186,7 +18237,8 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
+         if (error) *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound, @"functionName is nil");
+         return nil;
+     }
+-    NMV2Function *proto = _functions[functionName];
++    NMV2Function *proto = nil;
++    @synchronized(_functions) { proto = _functions[functionName]; }
+     if (!proto) {
+         if (error) {
+             *error = nm_make_library_error(
+@@ -18655,18 +18707,26 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+         result->_pvtmemSizePerItem > 0u && !needMaskSpec && !needUboSpec) {
+         result = nil;
+     }
++    // Never replace a published entry: _fastSpecLut holds an unretained pointer that only the
++    // dictionary keeps alive, and another thread may have compiled the same key meanwhile.
++    NMV2ComputePipelineState *published = result;
++    BOOL inserted = NO;
+     NMV2_LOCK(self) {
+         auto &dict = needUboSpec ? _uboDivSpecCache : _tpgSpecCache;
+         if (!dict) {
+             dict = [[NSMutableDictionary alloc] initWithCapacity:needUboSpec ? 16 : 4];
+         }
+-        if (result) {
+-            dict[key] = result;
++        id existing = dict[key];
++        if (existing) {
++            published = [existing isKindOfClass:[NMV2ComputePipelineState class]]
++                ? (NMV2ComputePipelineState *)existing
++                : nil;
+         } else {
+-            dict[key] = [NSNull null];
++            dict[key] = result ? (id)result : (id)[NSNull null];
++            inserted = result != nil;
+         }
+     }
+-    if (result) {
++    if (inserted) {
+         const char *fnName = (_function && _function->_name) ? _function->_name.UTF8String : "<unnamed>";
+         if (needUboSpec) {
+             static std::atomic<uint32_t> sUboSpecLogs{0u};
+@@ -18687,9 +18747,8 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+                             _instrlenBlocks, result->_instrlenBlocks,
+                             _threadsizeMode, result->_threadsizeMode);
+         }
+-        return result;
+     }
+-    return self;
++    return published ? published : self;
+ }
+ - (void)dealloc {
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+@@ -18944,15 +19003,8 @@ - (void)_signalFromGpuOrCpu:(uint64_t)newValue {
+     [_cond lock];
+     if (newValue > _signaledValue) {
+         _signaledValue = newValue;
+-        if (_eventRes.cpu_ptr) {
+-            memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+-            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+-            if (dev && _eventRes.token_id != 0) {
+-                nm_v2_resource_mark_cpu_written(dev, _eventRes.token_id,
+-                                                _eventRes.token_generation,
+-                                                _eventRes.token_kind, _eventRes.token_flags);
+-            }
+-        }
++        // Never write _eventRes from the CPU: only the GPU does (CP_MEM_WRITE). A late completion
++        // callback would put an older value back under a CP_WAIT_REG_MEM, which then never passes.
+     }
+     [_cond broadcast];
+     [_cond unlock];
+@@ -19091,15 +19143,8 @@ - (void)_signalFromGpuOrCpu:(uint64_t)newValue {
+     [_cond lock];
+     if (newValue > _signaledValue) {
+         _signaledValue = newValue;
+-        if (_eventRes.cpu_ptr) {
+-            memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+-            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+-            if (dev && _eventRes.token_id != 0) {
+-                nm_v2_resource_mark_cpu_written(dev, _eventRes.token_id,
+-                                                _eventRes.token_generation,
+-                                                _eventRes.token_kind, _eventRes.token_flags);
+-            }
+-        }
++        // Never write _eventRes from the CPU: only the GPU does (CP_MEM_WRITE). A late completion
++        // callback would put an older value back under a CP_WAIT_REG_MEM, which then never passes.
+     }
+     firedVal = _signaledValue;
+     if (_listeners.count > 0) {
+@@ -27683,14 +27728,16 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                     NMV2_LOCK(origPipe) {
+                         if (origPipe->_uboDivSpecCache[candKey] != nil) {
+                             shouldTrigger = YES;
+-                        } else {
++                        } else if (origPipe->_uboDivSpecCache.count < 64u) {
+                             if (!origPipe->_uboDivSeenCounts) {
+                                 origPipe->_uboDivSeenCounts = [[NSMutableDictionary alloc] initWithCapacity:16];
+                             }
+                             NSNumber *prev = origPipe->_uboDivSeenCounts[candKey];
+-                            const uint32_t seen = (prev ? prev.unsignedIntValue : 0u) + 1u;
+-                            origPipe->_uboDivSeenCounts[candKey] = @(seen);
+-                            if (seen >= 2u) shouldTrigger = YES;
++                            if (prev != nil || origPipe->_uboDivSeenCounts.count < 256u) {
++                                const uint32_t seen = (prev ? prev.unsignedIntValue : 0u) + 1u;
++                                origPipe->_uboDivSeenCounts[candKey] = @(seen);
++                                if (seen >= 2u) shouldTrigger = YES;
++                            }
+                         }
+                     }
+                 }
+@@ -33802,8 +33849,8 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
+     }
+ 
+-    const BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+-    const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
++    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
++    BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+ 
+     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
+     // of `MTLTextureType2D` only — rejecting 1D, 1DArray, 2DArray even with arrayLength=1, multi-mip,
+@@ -34064,25 +34111,40 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+     // FAST PATH: 100% Zero-Copy Direct Import (completely untouched when all
+     // required planes satisfy A740 64B pitch & base alignment — WindowServer!)
+     // ========================================================================
++    NMV2IoSurfaceRoot *root = nil;
+     if (!p0NeedsShadow && !p1NeedsShadow) {
+         const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
+         int32_t rootRc = NM_V2_OK;
+-        NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+-                                                           iosurface:iosurface
+-                                                     pageAlignedBase:pageAlignedBase
+-                                                       totalPinBytes:totalPinBytes
+-                                                         iosurfaceId:surfId
+-                                                         pixelFormat:fmt
+-                                                               width:(uint32_t)desc.width
+-                                                              height:(uint32_t)desc.height
+-                                                         strideBytes:(uint32_t)bpr
+-                                                     wantGpuReadOnly:wantRo
+-                                                               outRc:&rootRc];
+-        if (!root) {
++        root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
++                                        iosurface:iosurface
++                                  pageAlignedBase:pageAlignedBase
++                                    totalPinBytes:totalPinBytes
++                                      iosurfaceId:surfId
++                                      pixelFormat:fmt
++                                            width:(uint32_t)desc.width
++                                           height:(uint32_t)desc.height
++                                      strideBytes:(uint32_t)bpr
++                                  wantGpuReadOnly:wantRo
++                                            outRc:&rootRc];
++        if (!root && !wantRo &&
++            [st _hasLiveReadOnlyIoSurfaceRootAt:pageAlignedBase bytes:totalPinBytes iosurfaceId:surfId]) {
++            // Still sampled through a read-only mapping: write through a shadow instead of failing.
++            const uint32_t p0Bpp = bindBiPlanarYCbCr ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
++                                                     : nm_v2_bytes_per_pixel(fmt);
++            const BOOL fits = nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, desc.width, desc.height,
++                                                                  p0Bpp, YES, &p0LastRowBytes) &&
++                (!bindBiPlanarYCbCr ||
++                 nm_v2_validate_iosurface_plane_rows(plane1Bpr, plane1Height, p1Bytes, (NSUInteger)uvW, effUvH,
++                                                     (ycbcrFmt == NM_FMT_YCBCR_P010) ? 4u : 2u, YES, &p1LastRowBytes));
++            p0NeedsShadow = fits;
++            p1NeedsShadow = fits && bindBiPlanarYCbCr;
++        }
++        if (!root && !p0NeedsShadow) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_alloc_err", desc, fmt, rootRc, st->_dev);
+             return nil;
+         }
+-
++    }
++    if (root) {
+         uint64_t viewBytes = planeBytes;
+         if (planeCount <= 1 && !bindBiPlanarYCbCr && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
+             const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
+@@ -34853,7 +34915,7 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+     }
+     // Unwrap embedded MTLB slice if wrapped in an Apple XPC/OpenCL libraryDataContents container
+     if (len >= 88u && memcmp(bytes, "MTLB", 4) != 0) {
+-        const size_t scanLimit = (len > 4096u) ? 4096u : (len - 88u);
++        const size_t scanLimit = std::min<size_t>(len - 88u, 4096u);
+         for (size_t off = 4u; off <= scanLimit; ++off) {
+             if (memcmp(bytes + off, "MTLB", 4) == 0) {
+                 const uint8_t *s = bytes + off;
+@@ -38669,7 +38731,8 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     NMV2Library *nvLib = (NMV2Library *)lib;
+     NSString *key = nm_v2_library_spec_cache_key(fnName, fcHash);
+     if (!key || [nvLib _newCachedSpecializedFunctionForKey:key] != nil) return NO;
+-    NMV2Function *proto = nvLib->_functions[fnName];
++    NMV2Function *proto = nil;
++    @synchronized(nvLib->_functions) { proto = nvLib->_functions[fnName]; }
+     if (!proto) return NO;
+     NMV2Function *compiled = nm_v2_clone_compiled_function(proto);
+     const uint32_t fakeIr3[4] = {0x11223344u, 0x03000000u, 0u, 0u};

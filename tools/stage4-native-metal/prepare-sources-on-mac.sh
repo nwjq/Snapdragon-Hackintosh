@@ -21,6 +21,9 @@
 #                        + patches/NativeMetal-x1e-compiler-fixes.patch: shader compiler fixes of upstream after f884d7e: 0f69533 119cfa7
 #                          2c77683 728595e 80ef94b bd92010 c9c823b e82098e and pull request 103 (float atomics). Long function names
 #                          change the C interface, so patches/frontend-compiler-fixes.patch goes with it
+#                        + patches/NativeMetal-x1e-runtime-fixes.patch and patches/frontend-runtime-fixes.patch: fixes of command
+#                          submission and resource lifetime, from 2c77683 6790a6d ade6b0b bd92010 dc1a084 e82098e f00ab65 and
+#                          sqlsec/Snapdragon-Hackintosh 03937b3
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -67,6 +70,9 @@ if ! grep -q nm_v2_resource_bind_surface src/objc/NativeAdrenoMetalV2/NativeMeta
 fi
 if ! grep -q ConstInlineAsm src/cpp/air-to-nir/include/air_to_nir/air_module.hpp; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-compiler-fixes.patch"
+fi
+if ! grep -q nm_a740_pack_null_texture_descriptor src/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-runtime-fixes.patch"
 fi
 
 if [ ! -d mesa ]; then

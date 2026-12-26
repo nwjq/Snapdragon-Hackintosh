@@ -55,7 +55,7 @@ python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/"{X1EMetalPackCache,X1ENpuOffload,X1EFreeWakeup}.hpp "$OBJ/"
-for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync frontend-compiler-fixes; do
+for layer in frontend-smooth frontend-upstream-1224 frontend-upstream-1226 frontend-surface-sync frontend-compiler-fixes frontend-runtime-fixes; do
   (cd "$OBJ" && git apply --check "$WORK/$layer.patch" && git apply "$WORK/$layer.patch")
 done
 PHOTOS_LDFLAGS=()
