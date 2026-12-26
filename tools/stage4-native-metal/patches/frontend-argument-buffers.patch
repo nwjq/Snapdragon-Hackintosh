@@ -1,0 +1,24 @@
+diff --git a/NativeAdrenoMetalV2.mm b/NativeAdrenoMetalV2.mm
+index d845c88..1bf2fe9 100644
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -15899,14 +15899,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (singleSampleMode) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+         }
+-        static const BOOL sTier2ArgbufEnv = []() {
++        // The argument encoder writes addresses and resource IDs, as apps do themselves. Nothing fills
++        // the fixed table slots of the other mode, which reads every such texture and buffer as zero.
++        static const BOOL sArgbufSlots = []() {
+             const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
+-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++            return (e && e[0] == '0') ? YES : NO;
+         }();
+-        id<MTLDevice> airDev = fn->_device;
+-        if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
+-            req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+-        }
++        if (!sArgbufSlots && !fn->_isOpenCL) req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+         if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
+             // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
+             // so VS [[buffer(0)]]/[[texture(0)]] and FS [[buffer(0)]]/[[texture(0)]] NEVER collide!
