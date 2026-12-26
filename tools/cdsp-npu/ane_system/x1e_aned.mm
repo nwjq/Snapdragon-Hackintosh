@@ -475,10 +475,15 @@ static GateDecision parse_gate_state(const std::string &s) {
  * the runtime fingerprint only changes with skel/compiler updates, so a
  * persisted demotion from a transient DSP outage would keep the model on CPU
  * across reboots (seen 2026-12-17 on cr_td: "alloc staging input buf failed").
- * Deterministic failures (EXEC_GRAPH execution error, layout/capacity
- * mismatches, numeric compare failures) keep the original demotion behaviour. */
+ * EXEC_GRAPH execution errors belong here as well: on 2026-12-20 one outage of
+ * seven seconds demoted twelve graphs for good, half of them after three clean
+ * passes, and text recognition took three times as long from then on. A graph
+ * that really cannot run costs one short attempt every five minutes.
+ * Deterministic failures (layout/capacity mismatches, numeric compare
+ * failures) keep the original demotion behaviour. */
 static bool is_transient_npu_error(const std::string &err) {
     static const char *const kTransient[] = {
+        "CDSP EXEC_GRAPH execution error",
         "alloc staging input buf failed",
         "alloc staging output buf failed",
         "alloc NPU procedure buffers failed",
