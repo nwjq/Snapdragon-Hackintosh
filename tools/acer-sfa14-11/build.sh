@@ -70,6 +70,8 @@ clang++ -std=c++17 tools/stage1-kc/native-gpu/test_scanout_ubwc.cpp -o "$out/tes
 "$out/test-scanout-ubwc"
 clang++ -std=c++17 tools/stage1-kc/native-gpu/test_frame_hold.cpp -o "$out/test-frame-hold"
 "$out/test-frame-hold"
+clang++ -std=c++17 tools/stage1-kc/native-gpu/test_surface_sync.cpp -o "$out/test-surface-sync"
+"$out/test-surface-sync"
 cp "$display/X1EDpuTiming.h" tools/acer-sfa14-11/{AcerDp,AcerBattery,AcerEc,AcerBlank,AcerEdpSleep,AcerVideoSleep,AcerDspSleep,AcerAdspStandby,AcerSplash,AcerRetimer}.h "$out/"
 clang++ -std=c++17 tools/acer-sfa14-11/test-edp-sleep.cpp -o "$out/test-edp-sleep"
 "$out/test-edp-sleep"

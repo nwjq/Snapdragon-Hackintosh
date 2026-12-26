@@ -36,6 +36,7 @@ enum {
     NativeAdrenoMethodSubmitManifestFlex = 21,
     NativeAdrenoMethodBindScanoutUbwc = 22,
     NativeAdrenoMethodFrameHold = 23,
+    NativeAdrenoMethodBindSurface = 24,
     NativeAdrenoAbiMaxManifestAccesses = 40,
     NativeAdrenoAbiMaxManifestFlexBuffers = 32,
     NativeAdrenoAbiMaxManifestFlexAccesses = 160,
@@ -59,7 +60,8 @@ enum {
     NativeAdrenoParamsStatusPage = 32,         /* clientMemoryForType('STAT') RO shared status page supported */
     NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21 (NativeAdrenoMethodSubmitManifestFlex) supported */
     NativeAdrenoParamsScanoutUbwc = 128,       /* Method 22 (NativeAdrenoMethodBindScanoutUbwc) supported */
-    NativeAdrenoParamsFrameHold = 256          /* Method 23 (NativeAdrenoMethodFrameHold) supported, WindowServer only */
+    NativeAdrenoParamsFrameHold = 256,         /* Method 23 (NativeAdrenoMethodFrameHold) supported, WindowServer only */
+    NativeAdrenoParamsBindSurface = 512        /* Method 24 (NativeAdrenoMethodBindSurface) supported */
 };
 enum {
     NativeAdrenoStatusPageMemoryType = 0x53544154u, /* 'STAT' */
@@ -160,6 +162,12 @@ struct NativeAdrenoAbiBindScanoutUbwc {
 /* ticket 0 opens one and returns it; any other value closes that ticket. */
 struct NativeAdrenoAbiFrameHold {
     uint64_t ticket;
+};
+/* The imported BO is the memory of this IOSurface: the kernel makes its CPU users wait for the GPU's writes from now on. */
+struct NativeAdrenoAbiBindSurface {
+    uint64_t bo_handle;
+    uint32_t iosurface_id;
+    uint32_t reserved;       /* zero */
 };
 /* M4.9 R2-1: 64-byte seqlock cache-line record at offset 0 of the RO 'STAT' shared status page. */
 struct NativeAdrenoSharedStatus {
@@ -264,6 +272,7 @@ static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8, "ABI surface gen quer
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenReply) == 8, "ABI surface gen reply layout");
 static_assert(sizeof(NativeAdrenoAbiBindScanoutUbwc) == 40, "ABI bind scanout ubwc layout");
 static_assert(sizeof(NativeAdrenoAbiFrameHold) == 8, "ABI frame hold layout");
+static_assert(sizeof(NativeAdrenoAbiBindSurface) == 16, "ABI bind surface layout");
 static_assert(sizeof(NativeAdrenoSharedStatus) == 64, "ABI shared status layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");

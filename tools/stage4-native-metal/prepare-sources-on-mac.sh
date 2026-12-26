@@ -15,6 +15,9 @@
 #                          sqlsec/Snapdragon-Hackintosh pull request 106 (xiexinhua2006). Its frontend half is in
 #                          patches/frontend-upstream-1226.patch, which also holds pull request 118 (Tinnci): waiting for a
 #                          command buffer no longer commits it
+#                        + patches/NativeMetal-x1e-surface-sync.patch: names the IOSurface behind an imported buffer to the
+#                          kernel, which then makes CPU readers wait for the GPU. Called from
+#                          patches/frontend-surface-sync.patch
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-x1e-spill.patch: spill analysis keeps live values only (pull request 102)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -33,7 +36,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-smooth.patch,NativeMetal-x1e-upstream-1224.patch,NativeMetal-x1e-upstream-1226.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-x1e-spill.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-smooth.patch,NativeMetal-x1e-upstream-1224.patch,NativeMetal-x1e-upstream-1226.patch,NativeMetal-x1e-surface-sync.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-x1e-spill.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -55,6 +58,9 @@ if ! grep -q NM_VTX_DST_REGID_FLOAT_CONVERT src/schema/include/native_metal/comm
 fi
 if ! grep -q nm_v2_compute_tiled63_mip_layout src/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h; then
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-upstream-1226.patch"
+fi
+if ! grep -q nm_v2_resource_bind_surface src/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h; then
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-surface-sync.patch"
 fi
 
 if [ ! -d mesa ]; then
@@ -90,5 +96,5 @@ if [ ! -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a ]; then
     src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
     src/util/libmesa_util.a src/util/libmesa_util_simd.a
 fi
-echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + smooth + upstream-1224 + upstream-1226, Mesa 85fda3b + ir3 and spill fixes"
+echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + smooth + upstream-1224 + upstream-1226 + surface-sync, Mesa 85fda3b + ir3 and spill fixes"
 REMOTE_EOF

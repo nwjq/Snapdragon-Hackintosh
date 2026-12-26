@@ -13,6 +13,7 @@
 #include "X1EHandleIndex.h"
 #include "X1EPlatformShared.h"
 #include "X1EScanoutUbwc.h"
+#include "X1ESurfaceCache.h"
 #include "X1ESurfaceFence.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -319,6 +320,7 @@ struct ClientBo {
     uint32_t metaLen = 0;
     char meta[NativeAdrenoAbiMetadataBytes];
     IOMemoryDescriptor *md = nullptr;
+    x1e_gpu::SurfaceWrites *writes = nullptr;   // imports the client has named the IOSurface of
 
     uint64_t writePage(uint64_t offset)
     {
@@ -334,6 +336,7 @@ struct ClientBo {
 
 struct DetachedBo {
     IOMemoryDescriptor *md = nullptr;
+    x1e_gpu::SurfaceWrites *writes = nullptr;
     uint64_t iova = 0;
     uint64_t bytes = 0;
     uint64_t allocBytes = 0;
@@ -345,6 +348,8 @@ struct DetachedBo {
 
 static void finalizeDetachedBo(const DetachedBo &d)
 {
+    if (d.writes)
+        x1e_gpu::SurfaceCaches::unbind(d.writes);
     if (!d.imported && d.bytes) {
         uint64_t cur = __atomic_load_n(&gLiveAllocBytes, __ATOMIC_RELAXED);
         while (cur > 0) {
@@ -375,6 +380,7 @@ static void finalizeDetachedBo(const DetachedBo &d)
 }
 
 } // namespace
+
 
 void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool complete,
                                   uint64_t fence, uint32_t ring)
@@ -477,6 +483,7 @@ bool NativeAdrenoGpuPublished::init(OSDictionary *dict)
         gScanoutUbwcLock = IOLockAlloc();
     if (!gFrameHoldLock)
         gFrameHoldLock = IOLockAlloc();
+    x1e_gpu::SurfaceCaches::start();
     return true;
 }
 
@@ -664,6 +671,7 @@ void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
     out = DetachedBo{};
     if (!bo || !bo->inUse) return;
     out.md         = bo->md;
+    out.writes     = bo->writes;
     out.iova       = bo->iova;
     out.bytes      = bo->bytes;
     out.allocBytes = bo->allocBytes;
@@ -963,6 +971,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                             NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed |
                             NativeAdrenoParamsSubmitManifestFlex | NativeAdrenoParamsScanoutUbwc |
                             (fIsWindowServer && gFrameHoldLock ? NativeAdrenoParamsFrameHold : 0u) |
+                            (x1e_gpu::SurfaceCaches::ready() ? NativeAdrenoParamsBindSurface : 0u) |
                             (x1eGpuGetStatusPageMd() ? NativeAdrenoParamsStatusPage : 0u);
         const uint64_t effMaxBo = (fVaSize >= 6ULL * 1024ULL * 1024ULL * 1024ULL) ? kMaxBoBytesBigVa : kMaxBoBytes;
         out->max_bo_bytes = effMaxBo;
@@ -1364,6 +1373,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         const NativeAdrenoAbiSubmitAccess *accesses = nullptr;
         uint32_t accessCount = 0;
         bool writesComplete = false;
+        bool writesSurface = false;
         if (selector == NativeAdrenoMethodSubmitManifestFlex) {
             if (args->structureInputSize < sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) ||
                 args->structureOutputSize < sizeof(NativeAdrenoAbiSubmitReply) ||
@@ -1447,6 +1457,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                     continue;
                 }
                 ++bo->surfaceGen;
+                writesSurface |= bo->writes != nullptr;
                 const uint64_t page = bo->writePage(static_cast<uint64_t>(access.offset_pages) << 12);
                 if (page && writeCount < NativeAdrenoAbiMaxManifestFlexAccesses)
                     writePas[writeCount++] = page;
@@ -1487,6 +1498,17 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         IOReturn ret = x1eGpuSubmitIbs(iovas, dwords, bufferCount, &fence, queueId, effPriority,
                                      &ringIdx, writePas, writeCount, writesComplete);
         if (ret == kIOReturnSuccess) {
+            if (writesSurface) {
+                IOLockLock(fLock);
+                for (uint32_t index = 0; index < accessCount; ++index) {
+                    if (!(accesses[index].pages_and_flags & NativeAdrenoAccessWrite))
+                        continue;
+                    const ClientBo *bo = findBoLocked(accesses[index].handle);
+                    if (bo && bo->writes)
+                        x1e_gpu::SurfaceCaches::written(bo->writes, ringIdx, fence);
+                }
+                IOLockUnlock(fLock);
+            }
             scanWatchWrites(writePas, writeCount);
             if (ringIdx != 0u || writeCount == 0u)
                 x1eGmuNotifyCompute();
@@ -1645,6 +1667,26 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
         static_cast<NativeAdrenoAbiFrameHold *>(args->structureOutput)->ticket = opened;
         args->structureOutputSize = sizeof(NativeAdrenoAbiFrameHold);
         return kIOReturnSuccess;
+    }
+
+    case NativeAdrenoMethodBindSurface: {
+        if (args->structureInputSize != sizeof(NativeAdrenoAbiBindSurface) || !args->structureInput)
+            return kIOReturnBadArgument;
+        const auto *in = static_cast<const NativeAdrenoAbiBindSurface *>(args->structureInput);
+        if (!in->iosurface_id || in->reserved)
+            return kIOReturnBadArgument;
+        x1e_gpu::SurfaceWrites *writes = x1e_gpu::SurfaceCaches::bind(getProvider(), in->iosurface_id, fTask);
+        if (!writes)
+            return kIOReturnNotFound;
+        IOLockLock(fLock);
+        ClientBo *bo = findBoLocked(in->bo_handle);
+        const bool fits = bo && bo->imported && !bo->readOnly && !bo->writes;
+        if (fits)
+            bo->writes = writes;
+        IOLockUnlock(fLock);
+        if (!fits)
+            x1e_gpu::SurfaceCaches::unbind(writes);
+        return fits ? kIOReturnSuccess : kIOReturnBadArgument;
     }
 
     case NativeAdrenoMethodBindScanoutUbwc: {
@@ -1810,6 +1852,24 @@ static int x1eGpuOppSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     __atomic_store_n(static_cast<volatile int32_t *>(arg1), static_cast<int32_t>(value), __ATOMIC_RELEASE);
     return 0;
 }
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_sync, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  const_cast<int32_t *>(&x1e_gpu::gX1ESurfaceSync), (0 << 16) | 1, x1eGpuDcvsSysctl, "I",
+                  "locking an IOSurface for the CPU waits for the GPU writes to it (0=off, 1=on)");
+
+// bound: surfaces that a client can draw to now. waits: locks that came before the drawing was done. deferred: presents that did.
+static int sysctl_x1e_surface_sync_stats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const auto s = x1e_gpu::SurfaceCaches::stats();
+    char text[160];
+    snprintf(text, sizeof(text), "bound=%u writes=%llu waits=%llu avgUs=%llu maxUs=%llu signals=%llu deferred=%llu", s.bound,
+             (unsigned long long)s.writes, (unsigned long long)s.waits,
+             (unsigned long long)(s.waits ? s.waitNs / s.waits / 1000 : 0), (unsigned long long)(s.waitMaxNs / 1000),
+             (unsigned long long)s.signals, (unsigned long long)s.deferred);
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_sync_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, sysctl_x1e_surface_sync_stats, "A", "CPU users of IOSurfaces that waited for the GPU");
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_opp_lock,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -2139,6 +2199,8 @@ void x1eAdrenoServicePublish()
     if (!gGpuSysctlsRegistered) {
         sysctl_register_oid(&sysctl__debug_x1e_gpu_opp_lock);
         sysctl_register_oid(&sysctl__debug_x1e_frame_hold);
+        sysctl_register_oid(&sysctl__debug_x1e_surface_sync);
+        sysctl_register_oid(&sysctl__debug_x1e_surface_sync_stats);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_dcvs_target);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_dcvs_swap_opp);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_anim_opp);

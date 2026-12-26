@@ -1,0 +1,138 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index dee3c9e..91edc97 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -1045,6 +1045,10 @@ uint32_t nm_v2_block_height(uint16_t pixel_format);
+ uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt);
+ uint32_t nm_v2_device_scanout_ubwc_enabled(NmV2Device *dev);
+ uint64_t nm_v2_device_frame_hold(NmV2Device *dev, uint64_t ticket);
++int32_t nm_v2_resource_bind_surface(NmV2Device *dev,
++                                    uint64_t token_id, uint32_t token_gen,
++                                    uint16_t token_kind, uint16_t token_flags,
++                                    uint32_t iosurface_id);
+ int32_t nm_v2_resource_bind_scanout_ubwc(NmV2Device *dev,
+                                          uint64_t token_id, uint32_t token_gen,
+                                          uint16_t token_kind, uint16_t token_flags,
+diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
+index 7db2fb4..49fa29a 100644
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -48,6 +48,7 @@ pub mod method {
+     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+     pub const BIND_SCANOUT_UBWC: u32 = 22;
+     pub const FRAME_HOLD: u32 = 23;
++    pub const BIND_SURFACE: u32 = 24;
+ }
+ 
+ pub mod params_flags {
+@@ -61,6 +62,7 @@ pub mod params_flags {
+     pub const SUBMIT_MANIFEST_FLEX: u32 = 64;
+     pub const SCANOUT_UBWC: u32 = 128;
+     pub const FRAME_HOLD: u32 = 256;
++    pub const BIND_SURFACE: u32 = 512;
+ }
+ 
+ pub mod manifest_flags {
+@@ -296,8 +298,17 @@ pub struct NativeAdrenoAbiBindScanoutUbwc {
+ 
+ const _: () = {
+     assert!(size_of::<NativeAdrenoAbiBindScanoutUbwc>() == 40);
++    assert!(size_of::<NativeAdrenoAbiBindSurface>() == 16);
+ };
+ 
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoAbiBindSurface {
++    pub bo_handle: u64,
++    pub iosurface_id: u32,
++    pub reserved: u32,
++}
++
+ #[repr(C)]
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub struct NativeAdrenoAbiSurfaceGenQuery {
+@@ -575,6 +586,7 @@ unsafe impl AbiWirePod for NativeAdrenoAbiSubmitAccess {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifest {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifestFlexHdr {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiBindScanoutUbwc {}
++unsafe impl AbiWirePod for NativeAdrenoAbiBindSurface {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenQuery {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenReply {}
+ unsafe impl AbiWirePod for NativeAdrenoSharedStatus {}
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 114c0bb..a1025b6 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -29,7 +29,7 @@ use crate::abi::{
+     NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiPriority,
+     NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
+     NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
+-    NativeAdrenoAbiBindScanoutUbwc, NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr,
++    NativeAdrenoAbiBindScanoutUbwc, NativeAdrenoAbiBindSurface, NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr,
+     NativeAdrenoAbiSubmitReply,
+     NativeAdrenoAbiSubmitScoped,
+     NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus, NgpMode,
+@@ -695,6 +695,21 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         Ok(())
+     }
+ 
++    /// Names the IOSurface whose memory `token` imports. From then on the kernel lets CPU users of that surface wait for
++    /// what the GPU still has to write to it.
++    pub fn bind_surface(&mut self, token: NmResourceToken, iosurface_id: u32) -> Result<(), XnuAdrenoError> {
++        if (self.params.flags & params_flags::BIND_SURFACE) == 0 {
++            return Err(XnuAdrenoError::UnsupportedMethod(method::BIND_SURFACE));
++        }
++        let bo = self.bos.get(&token.id).ok_or(XnuAdrenoError::InvalidBoHandle)?;
++        if !bo.is_imported || bo.handle == 0 {
++            return Err(XnuAdrenoError::InvalidBoHandle);
++        }
++        let req = NativeAdrenoAbiBindSurface { bo_handle: bo.handle, iosurface_id, reserved: 0 };
++        self.transport.call_tunnel(method::BIND_SURFACE, as_bytes(&req), &mut [])?;
++        Ok(())
++    }
++
+     /// Announces a frame whose last submission is still to come (`ticket == 0`, returns the new ticket), or
+     /// closes one once that submission is in the kernel. The display waits for open tickets before scanout.
+     pub fn frame_hold(&mut self, ticket: u64) -> Result<u64, XnuAdrenoError> {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index cefbbd4..65c97af 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2853,6 +2853,37 @@ pub extern "C" fn nm_v2_device_frame_hold(dev: *mut NmV2Device, ticket: u64) ->
+     }
+ }
+ 
++/// `token` imports the memory of this IOSurface and may be written by the GPU: see `bind_surface`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_bind_surface(
++    dev: *mut NmV2Device,
++    token_id: u64,
++    token_gen: u32,
++    token_kind: u16,
++    token_flags: u16,
++    iosurface_id: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || token_id == 0 || iosurface_id == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let dev_ref = unsafe { &*dev };
++        let mut g = match dev_ref.inner.lock() {
++            Ok(g) => g,
++            Err(_) => return NM_V2_ERR_BACKEND,
++        };
++        let tok = NmResourceToken { id: token_id, generation: token_gen, kind: token_kind, flags: token_flags };
++        if g.registry.get_live(tok).is_err() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let root = g.root_bo_token(tok);
++        match g.backend.bind_surface(root, iosurface_id) {
++            Ok(()) => NM_V2_OK,
++            Err(_) => NM_V2_ERR_BACKEND,
++        }
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_resource_bind_scanout_ubwc(
+     dev: *mut NmV2Device,

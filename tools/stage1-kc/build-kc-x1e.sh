@@ -740,6 +740,7 @@ compile_obj(gpu_fw_c, gpu_fw_obj, is_c=True)
     "start": "_x1e_adreno_probe_start",
     "stop": "_x1e_adreno_probe_stop",
     "libraries": {
+        "com.apple.iokit.IOSurface": "1.0",
         "com.apple.kpi.iokit": "18.0.0",
         "com.apple.kpi.libkern": "18.0.0",
         "com.apple.kpi.mach": "18.0.0",
