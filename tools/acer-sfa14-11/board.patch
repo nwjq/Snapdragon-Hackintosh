@@ -117,8 +117,8 @@
      IOCommandGate *fDpuRefreshGate = nullptr;
      uint32_t fDpuRateWinStartFrame = 0;
      uint64_t fDpuRateWinStartNs = 0;
-@@ -899,7 +950,7 @@ private:
-     void holdForScan(uint64_t at, uint32_t seq);
+@@ -903,7 +954,7 @@ public:
+ private:
      void keepPanelPhase_gated();
      void waitPanelSlew();
 -    bool dpuRateSwitching() const { return __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE) == 1; }
@@ -512,7 +512,7 @@
          uint32_t typecPan = 0;
          PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
          if (typecPan > 3u) typecPan = 2u;
-@@ -5100,14 +5286,16 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+@@ -5209,18 +5396,20 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
          IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
      }
      gX1ECursorSysctlsRegistered = true;
@@ -533,6 +533,10 @@
  }
  
  #include "X1EExternalDisplay.h"
+ 
+ bool XnuDisplay::start(IOService *provider)
+ {
+     if (fPanel) return startExternalHead(provider);
 @@ -4939,18 +5115,11 @@ bool XnuDisplay::start(IOService *provider)
      if (fRefreshHz < 30 || fRefreshHz > 240)
          fRefreshHz = 90;
@@ -556,7 +560,7 @@
      fVBLHold = 0;
      PE_parse_boot_argn("xnudisplay-vbl-hold", &fVBLHold, sizeof(fVBLHold));
      {
-@@ -4992,8 +5161,17 @@ bool XnuDisplay::start(IOService *provider)
+@@ -5283,8 +5497,17 @@ bool XnuDisplay::start(IOService *provider)
          IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
          return false;
      }
@@ -576,7 +580,7 @@
      if (memory) {
          // Bare-metal X1E80100 UEFI GOP framebuffer: write-only Write-Combining mapping.
          // Gunyah EL2 maps 0xe4800000 non-cacheable, so never read from fScanout; diff against
-@@ -5006,6 +5184,33 @@ bool XnuDisplay::start(IOService *provider)
+@@ -5297,6 +5520,33 @@ bool XnuDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -690,8 +694,8 @@
  }
  
  void XnuDisplay::setDpuUbwcMode(int mode)
-@@ -6048,9 +6280,29 @@ void XnuDisplay::vblFired(OSObject *owner)
-     display->vblTick(began);
+@@ -6031,9 +6263,29 @@ void XnuDisplay::vblFired(OSObject *owner)
+     display->vblTick(0);
  }
  
 +void XnuDisplay::restoreBacklight(uint16_t raw)
@@ -972,9 +976,9 @@
                                 preUbwc.totalBytes > kDpuSmmuSlotBytes))
              releasePreUbwc();
          if (fGpu.ready()) {
-@@ -7647,6 +8024,7 @@ void XnuDisplay::copyLoop()
-             if (waitedOk && seq && appearAt && gX1EVariable.on())
-                 holdForScan(appearAt, seq);
+@@ -7580,6 +7957,7 @@ void XnuDisplay::copyLoop()
+                 if (frameGpuWaitUs > gSlowMaxUs[screen]) gSlowMaxUs[screen] = frameGpuWaitUs;
+             }
              const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
 +            if (!waitedOk) acerInc(acerStats.timeouts);
              if (!waitedOk || (seq && active != seq) || (refresh && active)) {
@@ -1160,7 +1164,7 @@
  }
  
  // G5-1: Read-only dump of DPU INTF_5 and eDP controller (0x0AEA0000) timing/MSA registers (zero MMIO writes).
-@@ -8189,18 +8614,25 @@ void XnuDisplay::dumpDpuEdpTimingReadOnly()
+@@ -8256,18 +8732,25 @@ void XnuDisplay::dumpDpuEdpTimingReadOnly()
      setProperty("X1EG51TimingDump", prop);
  }
  
@@ -1168,11 +1172,11 @@
 +bool XnuDisplay::triggerDpuHighHzSwitch(bool toHigh)
  {
 -    if (!fDpu90HzMode || !fDpuVsyncActive || !fDpuMdp || !fDpu90HzCall)
--        return false;
--    int expected = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
--    if (expected == 1)
 +    if (!fAcer120Hz || !fDpuVsyncActive || !fDpuMdp || !fDpuHighHzCall)
          return false;
+-    int expected = __atomic_load_n(&fDpu90HzState, __ATOMIC_ACQUIRE);
+-    if (expected == 1)
+-        return false;
 -    if (to90 && expected == -1)
 +    int expected = __atomic_load_n(&fDpuHighHzState, __ATOMIC_SEQ_CST);
 +    if (expected == 1) {
@@ -1736,7 +1740,7 @@
          } else if (hz != fRefreshHz) {
              fRefreshHz = hz;
              fVBLDue = 0;
-@@ -11004,8 +11516,49 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
+@@ -11492,8 +12074,49 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
          iomfbSetDisplayRefreshProperties(this);
          IOLog("XnuDisplay: refresh rate switched to %u Hz (timing %u)\n", fRefreshHz, timingID);
      }

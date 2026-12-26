@@ -9,7 +9,6 @@ cd "$ROOT"
 : "${X1E_QCOM_FW_DIR:?Set X1E_QCOM_FW_DIR to the Qualcomm firmware directory}"
 : "${X1E_WIFI_FW_DIR:?Set X1E_WIFI_FW_DIR to the Wi-Fi firmware directory}"
 export X1E_KC_PROFILE="${X1E_KC_PROFILE:-legacy}" X1E_MACOS_BUILD=custom KERNEL_CONFIG=DEVELOPMENT
-export X1E_ADAPTIVE_PANEL="${X1E_ADAPTIVE_PANEL:-1}"
 out=build/acer-sfa14-11
 kernel=build/xnu-x1e
 case "$X1E_KC_PROFILE" in
@@ -44,7 +43,6 @@ fi
 mkdir -p "$out"
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/restore-mode.m -o "$out/restore-mode"
-codesign -f -s - -i org.x1e.acer.restore-mode --entitlements tools/acer-sfa14-11/restore-mode.entitlements "$out/restore-mode"
 clang -arch arm64 -fobjc-arc -O2 -framework Cocoa -framework IOKit \
   tools/acer-sfa14-11/check-hidpi.m -o "$out/check-hidpi"
 cp tools/acer-sfa14-11/install-mode.sh tools/macos/x1e-powerlog.sh "$out/"
@@ -52,8 +50,6 @@ cp tools/acer-sfa14-11/AcerPwm.h tools/acer-sfa14-11/AcerPanel.h tools/acer-sfa1
 display=tools/stage1-kc/native-display
 clang++ -std=c++17 -pthread "$display/test_idle_refresh.cpp" -o "$out/test-idle-refresh"
 "$out/test-idle-refresh"
-clang++ -std=c++17 "$display/test_variable_refresh.cpp" -o "$out/test-variable-refresh"
-"$out/test-variable-refresh"
 clang++ -std=c++17 "$display/test_gl_surface.cpp" -o "$out/test-gl-surface"
 "$out/test-gl-surface"
 clang++ -std=c++17 "$display/test_power_meter.cpp" -o "$out/test-power-meter"
@@ -147,7 +143,6 @@ if [[ ! -s build/ath12k/obj/objects.json ]]; then
 fi
 CLANG=clang NM=nm python3 -I tools/stage5-wifi/build-ath12k-objs.py --incremental
 cp build/efi/kc-x1e.macho.trustcache "$out/"
-python3 -I tools/acer-sfa14-11/trust.py "$out/kc-x1e.macho.trustcache" "$out/restore-mode"
 bash "$out/build.sh"
 bash tools/stage5-wifi/build-supplicant-macos.sh
 bundle="$ROOT/build/stage5-wifi/bundle"

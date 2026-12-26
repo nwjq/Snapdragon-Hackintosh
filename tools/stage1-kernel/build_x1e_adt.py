@@ -347,10 +347,6 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
                 ("ane-type", u32(0xd0)),
             ],
         ))
-    # X1E_ADAPTIVE_PANEL=1: MobileGestalt and the display driver look here whether the built-in screen is an adaptive one. The window server goes by the
-    # model instead, tools/acer-sfa14-11/restore-mode.m is for that one.
-    if os.environ.get("X1E_ADAPTIVE_PANEL") == "1":
-        devices.append(adt_node("disp0", properties=[("supports-apt", u32(1))]))
     arm_io_node = adt_node(
         "arm-io",
         properties=[
